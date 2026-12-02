@@ -1,0 +1,13 @@
+/target
+**/target
+node_modules
+dist
+.svelte-kit
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.obsidian/
+.DS_Store
+Thumbs.db

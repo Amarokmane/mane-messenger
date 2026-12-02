@@ -1,0 +1,371 @@
+@import "tailwindcss";
+
+/*
+ * Токены — контракт §12. Единственный источник цвета в интерфейсе.
+ * Тема задаётся атрибутом data-theme="dark|light" на <html>.
+ */
+:root {
+  /* Геометрия — контракт §12 */
+  --radius: 10px;
+  --radius-card: 12px;
+  --rail: 64px;
+  --list: 280px;
+  --list-narrow: 240px;
+  --header: 56px;
+  --row: 64px;
+
+  /* Плотность и движение */
+  --row-settings: 48px;
+  --row-session: 56px;
+  --folder-bar: 40px;
+  --t: 120ms;
+  --ease: cubic-bezier(0.2, 0, 0.2, 1);
+  --font: "Inter", "Segoe UI Variable Text", system-ui, -apple-system,
+    "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", "Segoe UI Mono", Consolas,
+    "Liberation Mono", monospace;
+
+  /* Тёмная тема — по умолчанию до применения data-theme */
+  color-scheme: dark;
+  --bg: #0b0c0f;
+  --surface: #121418;
+  --surface-2: #181b21;
+  --border: #242830;
+  --text: #e8eaed;
+  --muted: #8a919e;
+  --accent: #5b8cff;
+  --danger: #e5484d;
+  --warning: #d29922;
+  --success: #3fb950;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0c0f;
+  --surface: #121418;
+  --surface-2: #181b21;
+  --border: #242830;
+  --text: #e8eaed;
+  --muted: #8a919e;
+  --accent: #5b8cff;
+  --danger: #e5484d;
+  --warning: #d29922;
+  --success: #3fb950;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #eef1f6;
+  --border: #dde2ea;
+  --text: #14181f;
+  --muted: #5c6673;
+  --accent: #2f6fed;
+  --danger: #d13438;
+  --warning: #9a6700;
+  --success: #1a7f37;
+}
+
+/* Те же токены для утилит Tailwind 4: bg-surface, text-muted, rounded-panel… */
+@theme static {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-border: var(--border);
+  --color-text: var(--text);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-danger: var(--danger);
+  --color-warning: var(--warning);
+  --color-success: var(--success);
+
+  --font-sans: var(--font);
+
+  /* Имена не пересекаются с токенами контракта --radius / --radius-card */
+  --radius-control: 10px;
+  --radius-panel: 12px;
+}
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #app {
+    height: 100%;
+  }
+
+  /* Мобильные браузеры: высота с учётом динамической панели и клавиатуры. */
+  @supports (height: 100dvh) {
+    html,
+    body,
+    #app {
+      height: 100dvh;
+    }
+  }
+
+  html {
+    background: var(--bg);
+  }
+
+  body {
+    margin: 0;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  button,
+  input,
+  textarea {
+    font: inherit;
+    color: inherit;
+  }
+
+  button {
+    padding: 0;
+    border: 0;
+    background: none;
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: default;
+  }
+
+  a {
+    color: var(--accent);
+    text-decoration: none;
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--accent) 35%, transparent);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
+  /* Заголовки секций: 11/600 uppercase */
+  .section-label {
+    margin: 0;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    line-height: 1.2;
+    text-transform: uppercase;
+  }
+
+  .num {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .scroll-area {
+    scrollbar-color: var(--border) transparent;
+    scrollbar-width: thin;
+  }
+
+  .scroll-area::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .scroll-area::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .scroll-area::-webkit-scrollbar-thumb {
+    border: 2px solid transparent;
+    border-radius: 8px;
+    background: var(--border);
+    background-clip: content-box;
+  }
+
+  .scroll-area::-webkit-scrollbar-thumb:hover {
+    background: var(--muted);
+    background-clip: content-box;
+  }
+
+  .auth-screen {
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    width: 100%;
+    height: 100%;
+    padding: 24px;
+    overflow-y: auto;
+    background: var(--bg);
+  }
+
+  .auth-column {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: 360px;
+    max-width: 100%;
+    margin: auto 0;
+  }
+
+  .auth-brand {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-bottom: 8px;
+  }
+
+  .auth-title {
+    margin: 0;
+    font-size: 24px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    line-height: 1.25;
+  }
+
+  .auth-sub {
+    margin: 0;
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  .auth-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .auth-label {
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.3;
+  }
+
+  .auth-input {
+    width: 100%;
+    height: 40px;
+    padding: 0 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 14px;
+    outline: none;
+    transition: border-color var(--t) var(--ease);
+  }
+
+  .auth-input:focus-visible {
+    border-color: var(--accent);
+    outline: none;
+  }
+
+  .auth-input::placeholder {
+    color: var(--muted);
+  }
+
+  .auth-error {
+    margin: 0;
+    color: var(--danger);
+    font-size: 13px;
+    line-height: 1.3;
+  }
+
+  .auth-hint {
+    margin: 0;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.3;
+  }
+
+  .auth-button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    height: 40px;
+    border-radius: var(--radius);
+    background: var(--accent);
+    color: var(--bg);
+    font-size: 14px;
+    font-weight: 500;
+    transition: opacity var(--t) var(--ease);
+  }
+
+  .auth-button:disabled {
+    opacity: 0.6;
+  }
+
+  .auth-link {
+    align-self: center;
+    color: var(--accent);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.3;
+  }
+
+  .auth-panel {
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.4;
+  }
+
+  .auth-spinner {
+    width: 14px;
+    height: 14px;
+    border: 2px solid color-mix(in srgb, var(--bg) 30%, transparent);
+    border-top-color: var(--bg);
+    border-radius: 999px;
+    animation: auth-spin 700ms linear infinite;
+  }
+
+  .auth-skeleton-block {
+    border-radius: var(--radius);
+    background: var(--surface-2);
+  }
+}
+
+@keyframes auth-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Мобильная база: страница не скроллится горизонтально. */
+@media (max-width: 720px) {
+  #app {
+    overflow: hidden;
+  }
+
+  .auth-screen {
+    padding: 16px;
+  }
+
+  .auth-column {
+    width: 100%;
+  }
+
+  .auth-input {
+    height: 44px;
+  }
+
+  .auth-button {
+    min-height: 44px;
+  }
+}

@@ -1,0 +1,263 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { auth } from '../auth.svelte';
+  import { errorText } from '../ipc';
+
+  let email = $state('');
+  let displayName = $state('');
+  let password = $state('');
+  let confirm = $state('');
+  let code = $state('');
+
+  let localErrors = $state<{
+    email?: string;
+    displayName?: string;
+    password?: string;
+    confirm?: string;
+    code?: string;
+  }>({});
+
+  const config = $derived(auth.config);
+  const codeVisible = $derived(
+    !!config &&
+      (config.signup_code_required ||
+        config.bootstrap_required ||
+        config.registration === 'invite'),
+  );
+  const loading = $derived(
+    auth.configLoading || (!auth.config && !auth.configError),
+  );
+  const closed = $derived(
+    auth.config?.registration === 'closed' || auth.error?.code === 'registration_closed',
+  );
+
+  const serverCode = $derived(auth.error?.code ?? '');
+  const emailServerError = $derived(
+    serverCode === 'email_taken' ? 'Этот email уже зарегистрирован' : '',
+  );
+  const codeServerError = $derived(
+    serverCode === 'invalid_signup_code'
+      ? 'Неверный код'
+      : serverCode === 'invalid_invite'
+        ? 'Инвайт недействителен или уже использован'
+        : '',
+  );
+  const fieldServerCodes = ['email_taken', 'invalid_signup_code', 'invalid_invite'];
+  const generalError = $derived(
+    auth.error && !fieldServerCodes.includes(serverCode) && serverCode !== 'registration_closed'
+      ? errorText(auth.error)
+      : '',
+  );
+
+  const emailError = $derived(localErrors.email || emailServerError);
+  const codeError = $derived(localErrors.code || codeServerError);
+
+  function validate(): boolean {
+    const errors: typeof localErrors = {};
+    const mail = email.trim();
+    const name = displayName.trim();
+
+    if (!mail) errors.email = 'Укажите email';
+    else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(mail)) errors.email = 'Некорректный email';
+
+    if (!name) errors.displayName = 'Укажите имя';
+    else if (name.length > 64) errors.displayName = 'Максимум 64 символа';
+
+    if (password.length < 10) errors.password = 'Минимум 10 символов';
+    else if (password.length > 128) errors.password = 'Максимум 128 символов';
+
+    if (password !== confirm) errors.confirm = 'Пароли не совпадают';
+    if (codeVisible && !code.trim()) errors.code = 'Укажите код';
+
+    localErrors = errors;
+    return Object.keys(errors).length === 0;
+  }
+
+  function clearLocal(field: keyof typeof localErrors): void {
+    if (localErrors[field]) localErrors = { ...localErrors, [field]: undefined };
+    auth.clearError();
+  }
+
+  function submit(event: SubmitEvent): void {
+    event.preventDefault();
+    if (auth.busy) return;
+    auth.clearError();
+    if (!validate()) return;
+
+    void auth.register({
+      email,
+      displayName,
+      password,
+      code: codeVisible ? code : undefined,
+    });
+  }
+
+  onMount(() => {
+    void auth.loadConfig();
+  });
+</script>
+
+{#if loading}
+  <div class="auth-screen">
+    <div class="auth-column">
+      <div class="auth-brand">
+        <h1 class="auth-title">Mane Messenger</h1>
+        <p class="auth-sub">Создание аккаунта</p>
+      </div>
+      <div class="auth-skeleton-block" style:height="40px"></div>
+      <div class="auth-skeleton-block" style:height="40px"></div>
+      <div class="auth-skeleton-block" style:height="40px"></div>
+      <div class="auth-skeleton-block" style:height="40px"></div>
+      <div class="auth-skeleton-block" style:height="40px"></div>
+    </div>
+  </div>
+{:else if closed}
+  <div class="auth-screen">
+    <div class="auth-column">
+      <div class="auth-brand">
+        <h1 class="auth-title">Mane Messenger</h1>
+        <p class="auth-sub">Создание аккаунта</p>
+      </div>
+      <p class="auth-panel">Регистрация закрыта</p>
+      <button type="button" class="auth-link" onclick={() => auth.setView('login')}>
+        У меня есть аккаунт
+      </button>
+    </div>
+  </div>
+{:else if auth.configError}
+  <div class="auth-screen">
+    <div class="auth-column">
+      <div class="auth-brand">
+        <h1 class="auth-title">Mane Messenger</h1>
+        <p class="auth-sub">Создание аккаунта</p>
+      </div>
+      <p class="auth-error" role="alert">{errorText(auth.configError)}</p>
+      <button type="button" class="auth-link" onclick={() => void auth.loadConfig()}>
+        Повторить
+      </button>
+      <button type="button" class="auth-link" onclick={() => auth.setView('login')}>
+        У меня есть аккаунт
+      </button>
+    </div>
+  </div>
+{:else}
+  <div class="auth-screen">
+    <form class="auth-column" onsubmit={submit} novalidate>
+      <div class="auth-brand">
+        <h1 class="auth-title">Mane Messenger</h1>
+        <p class="auth-sub">Создание аккаунта</p>
+      </div>
+
+      <label class="auth-field">
+        <span class="auth-label">Email</span>
+        <input
+          bind:value={email}
+          class="auth-input"
+          type="email"
+          name="email"
+          autocomplete="username"
+          spellcheck="false"
+          placeholder="you@example.com"
+          aria-label="Email"
+          aria-invalid={!!emailError}
+          oninput={() => clearLocal('email')}
+        />
+        {#if emailError}<p class="auth-error">{emailError}</p>{/if}
+      </label>
+
+      <label class="auth-field">
+        <span class="auth-label">Имя</span>
+        <input
+          bind:value={displayName}
+          class="auth-input"
+          type="text"
+          name="display_name"
+          autocomplete="name"
+          maxlength="64"
+          aria-label="Имя"
+          aria-invalid={!!localErrors.displayName}
+          oninput={() => clearLocal('displayName')}
+        />
+        {#if localErrors.displayName}
+          <p class="auth-error">{localErrors.displayName}</p>
+        {/if}
+      </label>
+
+      <label class="auth-field">
+        <span class="auth-label">Пароль</span>
+        <input
+          bind:value={password}
+          class="auth-input"
+          type="password"
+          name="new-password"
+          autocomplete="new-password"
+          maxlength="128"
+          aria-label="Пароль"
+          aria-invalid={!!localErrors.password}
+          oninput={() => clearLocal('password')}
+        />
+        {#if localErrors.password}
+          <p class="auth-error">{localErrors.password}</p>
+        {/if}
+      </label>
+
+      <label class="auth-field">
+        <span class="auth-label">Повторите пароль</span>
+        <input
+          bind:value={confirm}
+          class="auth-input"
+          type="password"
+          name="confirm-password"
+          autocomplete="new-password"
+          maxlength="128"
+          aria-label="Повторите пароль"
+          aria-invalid={!!localErrors.confirm}
+          oninput={() => clearLocal('confirm')}
+        />
+        {#if localErrors.confirm}
+          <p class="auth-error">{localErrors.confirm}</p>
+        {/if}
+      </label>
+
+      {#if codeVisible}
+        <label class="auth-field">
+          <span class="auth-label">Код</span>
+          <input
+            bind:value={code}
+            class="auth-input"
+            type="text"
+            name="code"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Код приглашения"
+            aria-label="Код приглашения"
+            aria-invalid={!!codeError}
+            oninput={() => clearLocal('code')}
+          />
+          {#if codeError}<p class="auth-error">{codeError}</p>{/if}
+        </label>
+      {/if}
+
+      {#if !codeVisible && codeError}
+        <p class="auth-error">{codeError}</p>
+      {/if}
+
+      {#if generalError}
+        <p class="auth-error" role="alert">{generalError}</p>
+      {/if}
+
+      <button
+        type="submit"
+        class="auth-button"
+        disabled={auth.busy || !email.trim() || !displayName.trim() || !password || !confirm}
+      >
+        {#if auth.busy}<span class="auth-spinner" aria-hidden="true"></span>{/if}
+        Создать аккаунт
+      </button>
+
+      <button type="button" class="auth-link" onclick={() => auth.setView('login')}>
+        У меня есть аккаунт
+      </button>
+    </form>
+  </div>
+{/if}

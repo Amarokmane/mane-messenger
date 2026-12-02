@@ -1,0 +1,14 @@
+target
+**/target
+data
+.git
+.github
+.obsidian
+client
+Docs
+*.db
+*.db-wal
+*.db-shm
+.env
+.DS_Store
+Thumbs.db

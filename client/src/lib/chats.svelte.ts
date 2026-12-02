@@ -1,0 +1,984 @@
+import type { ConversationDto, MessageDto, StreamEvent } from './api-types';
+import { auth } from './auth.svelte';
+import { attachmentLabel, attachmentOf, sendWithAttachment } from './chats/attachments';
+import { connection } from './connection.svelte';
+import { toAppError } from './ipc';
+import { layout } from './layout.svelte';
+import { notifications } from './notifications.svelte';
+import { route } from './route.svelte';
+import { transport, type DeleteScope } from './transport';
+import type {
+  AppErrorBody,
+  Attachment,
+  Conversation,
+  Message,
+  MessageStatus,
+  User,
+  UserFolder,
+} from './types';
+
+const STORAGE_KEY = 'mm.chats-state';
+const PAGE_SIZE = 50;
+/** Сколько страниц истории тянуть фоном за одно открытие беседы. */
+const PREFETCH_PAGES = 20;
+const TYPING_MS = 3000;
+/** Не чаще одного `typing` в 2 с на беседу. */
+const TYPING_THROTTLE_MS = 2000;
+const DELETED_PREVIEW = 'Сообщение удалено';
+
+interface StoredChatMeta {
+  folderId: string | null;
+  archived: boolean;
+}
+
+interface StoredState {
+  folders: UserFolder[];
+  conversations: Record<string, StoredChatMeta>;
+}
+
+const STATUS_RANK: Record<MessageStatus, number> = {
+  sending: 0,
+  sent: 1,
+  delivered: 2,
+  read: 3,
+  failed: 4,
+};
+
+const typingTimers = new Map<string, number>();
+
+function initialsOf(name: string): string {
+  return name
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => Array.from(part)[0]?.toUpperCase() ?? '')
+    .join('');
+}
+
+function isPending(message: Message): boolean {
+  return message.id.startsWith('pending-');
+}
+
+/** Окно и вкладка видимы и в фокусе: уведомлять не нужно. */
+function isWindowFocused(): boolean {
+  if (typeof document === 'undefined') return true;
+  return !document.hidden && document.hasFocus();
+}
+
+function statusOf(message: MessageDto): MessageStatus {
+  if (message.failed_at !== null || message.status === 'failed') return 'failed';
+  if (message.read_at !== null || message.status === 'read') return 'read';
+  if (message.delivered_at !== null || message.status === 'delivered') return 'delivered';
+  return 'sent';
+}
+
+function toMessage(message: MessageDto, myId: string): Message {
+  const deleted = message.deleted === true || message.deleted_at != null;
+
+  return {
+    id: message.id,
+    text: deleted ? '' : (message.body ?? ''),
+    sentAt: message.sent_at,
+    own: message.sender_id === myId,
+    status: statusOf(message),
+    failReason: message.fail_reason,
+    deleted,
+    attachment: deleted ? null : attachmentOf(message),
+  };
+}
+
+function previewOf(message: MessageDto): string {
+  if (message.deleted === true || message.deleted_at != null) return DELETED_PREVIEW;
+
+  const body = message.body ?? '';
+  if (body) return body;
+
+  const attachment = attachmentOf(message);
+  return attachment ? attachmentLabel(attachment) : '';
+}
+
+function messagePreview(message: Message): string {
+  if (message.deleted) return DELETED_PREVIEW;
+  return message.text || (message.attachment ? attachmentLabel(message.attachment) : '');
+}
+
+function sortMessages(messages: Message[]): Message[] {  const real = messages.filter((message) => !isPending(message));
+  const pending = messages.filter(isPending);
+  real.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  pending.sort((a, b) => a.sentAt - b.sentAt);
+  return [...real, ...pending];
+}
+
+function toConversation(dto: ConversationDto, myId: string): Conversation {
+  const name = dto.peer.display_name || dto.peer.email;
+  const last = dto.last_message;
+
+  return {
+    id: dto.id,
+    peerId: dto.peer.id,
+    peerEmail: dto.peer.email,
+    avatarUrl: dto.peer.avatar_url ?? null,
+    username: dto.peer.username ?? null,
+    name,
+    initials: initialsOf(name),
+    preview: last ? previewOf(last) : '',
+    unread: dto.unread,
+    online: dto.peer.online === true,
+    lastSeen: dto.peer.last_seen ?? null,
+    folderId: null,
+    archived: false,
+    deleteName: name,
+    memberSince: dto.peer.created_at,
+    sharedChats: 1,
+    messages: [],
+    updatedAt: dto.updated_at,
+    hasMore: false,
+    oldestId: null,
+    prefetched: [],
+    loaded: false,
+    loading: false,
+    loadingOlder: false,
+    typing: false,
+    lastReadUpTo: null,
+    peerDeleted: dto.peer.deleted_at != null,
+  };
+}
+
+class ChatsStore {
+  conversations = $state<Conversation[]>([]);
+  folders = $state<UserFolder[]>([]);
+  activeId = $state<string | null>(null);
+  /** 'all', 'archive' или id пользовательской папки. */
+  folder = $state<string>('all');
+  /** На узком окне список и чат показываются по очереди. */
+  mobileOpen = $state(false);
+  profileOpen = $state(false);
+  pendingDeleteId = $state<string | null>(null);
+  deleteError = $state<string | null>(null);
+  deleting = $state(false);
+  loading = $state(false);
+  error = $state<AppErrorBody | null>(null);
+
+  private started = false;
+  private unsubEvent: (() => void) | null = null;
+  private unsubState: (() => void) | null = null;
+  private pendingSeq = 0;
+  private refreshing: Promise<void> | null = null;
+  private prefetching = new Set<string>();
+  private lastTypingAt = new Map<string, number>();
+
+  constructor() {
+    this.restore();
+  }
+
+  get filtered(): Conversation[] {
+    if (this.folder === 'archive') {
+      return this.conversations.filter((conversation) => conversation.archived);
+    }
+
+    if (this.folder !== 'all') {
+      return this.conversations.filter(
+        (conversation) =>
+          !conversation.archived && conversation.folderId === this.folder,
+      );
+    }
+
+    return this.conversations.filter((conversation) => !conversation.archived);
+  }
+
+  get unreadTotal(): number {
+    return this.conversations
+      .filter((conversation) => !conversation.archived)
+      .reduce((sum, conversation) => sum + conversation.unread, 0);
+  }
+
+  get active(): Conversation | null {
+    return this.conversations.find((item) => item.id === this.activeId) ?? null;
+  }
+
+  get activeMessages(): Message[] {
+    return this.active?.messages ?? [];
+  }
+
+  get pendingDelete(): Conversation | null {
+    return (
+      this.conversations.find((item) => item.id === this.pendingDeleteId) ?? null
+    );
+  }
+
+  /** Подключение к ядру: поток событий, начальная загрузка списка. */
+  async start(): Promise<void> {
+    if (this.started) return;
+    this.started = true;
+
+    this.unsubEvent = transport.onEvent((event) => this.handleEvent(event));
+    this.unsubState = transport.onState((state) => connection.fromCore(state));
+    connection.start();
+
+    try {
+      const state = await transport.streamStart();
+      connection.fromCore(state);
+    } catch (error) {
+      connection.failed();
+      this.error = toAppError(error);
+    }
+
+    await this.loadConversations();
+
+    if (this.activeId) void this.open(this.activeId);
+  }
+
+  async stop(): Promise<void> {
+    this.started = false;
+    this.unsubEvent?.();
+    this.unsubState?.();
+    this.unsubEvent = null;
+    this.unsubState = null;
+    this.conversations = [];
+    this.activeId = null;
+    this.mobileOpen = false;
+    this.profileOpen = false;
+    this.error = null;
+
+    try {
+      await transport.streamStop();
+    } catch {
+      // Сокета уже нет — выходить из аккаунта это не мешает.
+    }
+  }
+
+  async retry(): Promise<void> {
+    connection.start();
+
+    try {
+      const state = await transport.streamStart();
+      connection.fromCore(state);
+      await this.loadConversations();
+    } catch (error) {
+      connection.failed();
+      this.error = toAppError(error);
+    }
+  }
+
+  async loadConversations(options: { silent?: boolean } = {}): Promise<void> {
+    const silent = options.silent === true;
+    if (!silent) {
+      this.loading = true;
+      this.error = null;
+    }
+
+    try {
+      const items = await transport.listConversations();
+      this.merge(items);
+    } catch (error) {
+      if (!silent) this.error = toAppError(error);
+      connection.noteError(error);
+    } finally {
+      if (!silent) this.loading = false;
+    }
+  }
+
+  /**
+   * Тихое обновление по фокусу окна: список и аватары догоняют сервер.
+   * Не трогает `loading`, прокрутку и черновик композера; параллельные вызовы схлопываются.
+   */
+  async refresh(): Promise<void> {
+    if (!this.started) return;
+    if (this.refreshing) return;
+
+    this.refreshing = this.loadConversations({ silent: true });
+
+    try {
+      await this.refreshing;
+    } finally {
+      this.refreshing = null;
+    }
+
+    if (this.activeId) await this.markRead(this.activeId);
+  }
+
+  /** Открытие чата: догрузка страницы (если ещё не было) и отметка прочитанного. */
+  async open(id: string): Promise<void> {
+    await this.ensureLoaded(id);
+    await this.markRead(id);
+  }
+
+  async ensureLoaded(id: string): Promise<void> {
+    const conversation = this.find(id);
+    if (!conversation || conversation.loaded || conversation.loading) return;
+
+    conversation.loading = true;
+
+    try {
+      const page = await transport.pageMessages(id, { limit: PAGE_SIZE });
+      const myId = this.myId();
+      conversation.messages = sortMessages(
+        page.items.map((message) => toMessage(message, myId)),
+      );
+      conversation.hasMore = page.has_more;
+      conversation.oldestId = page.items[0]?.id ?? null;
+      conversation.loaded = true;
+
+      const last = conversation.messages[conversation.messages.length - 1];
+      if (last) {
+        conversation.preview = last.text;
+        conversation.updatedAt = Math.max(conversation.updatedAt, last.sentAt);
+      }
+    } catch (error) {
+      this.error = toAppError(error);
+      connection.noteError(error);
+    } finally {
+      conversation.loading = false;
+    }
+
+    void this.prefetchHistory(id);
+  }
+
+  /**
+   * Фоновая догрузка истории после открытия: до `PREFETCH_PAGES` страниц.
+   * Кладёт их в `prefetched`, а не в DOM, поэтому прокрутка и позиция не меняются.
+   * Останавливается, если беседу закрыли или историю уже всю подтянули.
+   */
+  private async prefetchHistory(id: string): Promise<void> {
+    if (this.prefetching.has(id)) return;
+    this.prefetching.add(id);
+
+    try {
+      const conversation = this.find(id);
+      if (!conversation || !conversation.hasMore || !conversation.oldestId) return;
+
+      for (let pages = 0; pages < PREFETCH_PAGES; pages += 1) {
+        if (this.activeId !== id) return;
+
+        const before = conversation.oldestId;
+        if (!before || !conversation.hasMore) return;
+
+        const page = await transport.pageMessages(id, { before, limit: PAGE_SIZE });
+        const seen = new Set(
+          [...conversation.prefetched, ...conversation.messages].map((message) => message.id),
+        );
+        const myId = this.myId();
+        const older = page.items
+          .filter((message) => !seen.has(message.id))
+          .map((message) => toMessage(message, myId));
+
+        if (older.length > 0) {
+          conversation.prefetched = [...older, ...conversation.prefetched];
+          conversation.oldestId = older[0].id;
+        }
+
+        conversation.hasMore = page.has_more;
+
+        // Пустая страница (дубликаты после параллельной догрузки) — дальше не крутимся.
+        if (older.length === 0 || !conversation.hasMore) return;
+      }
+    } catch (error) {
+      connection.noteError(error);
+    } finally {
+      this.prefetching.delete(id);
+    }
+  }
+
+  /** Догрузка истории вверх. Возвращает true, если сообщения добавились. */
+  async loadOlder(): Promise<boolean> {
+    const conversation = this.active;
+    if (!conversation || !conversation.loaded) return false;
+    if (conversation.loadingOlder) return false;
+
+    // Сначала отдаём то, что уже принесла фоновая догрузка — без сети.
+    if (conversation.prefetched.length > 0) {
+      const chunk = conversation.prefetched.splice(-PAGE_SIZE);
+      conversation.messages = sortMessages([...chunk, ...conversation.messages]);
+      return chunk.length > 0;
+    }
+
+    if (!conversation.hasMore) return false;
+
+    const before =
+      conversation.oldestId ??
+      conversation.messages.find((message) => !isPending(message))?.id ??
+      null;
+    if (!before) return false;
+
+    conversation.loadingOlder = true;
+
+    try {
+      const page = await transport.pageMessages(conversation.id, {
+        before,
+        limit: PAGE_SIZE,
+      });
+      const seen = new Set(conversation.messages.map((message) => message.id));
+      const myId = this.myId();
+      const older = page.items
+        .filter((message) => !seen.has(message.id))
+        .map((message) => toMessage(message, myId));
+
+      if (older.length > 0) {
+        conversation.messages = sortMessages([...older, ...conversation.messages]);
+        conversation.oldestId = older[0].id;
+      }
+
+      conversation.hasMore = page.has_more;
+
+      return older.length > 0;
+    } catch (error) {
+      this.error = toAppError(error);
+      connection.noteError(error);
+      return false;
+    } finally {
+      conversation.loadingOlder = false;
+    }
+  }
+
+  async markRead(id: string): Promise<void> {
+    const conversation = this.find(id);
+    if (!conversation || !conversation.loaded) return;
+
+    const last = [...conversation.messages].reverse().find((message) => !isPending(message));
+    conversation.unread = 0;
+    if (!last || conversation.lastReadUpTo === last.id) return;
+
+    conversation.lastReadUpTo = last.id;
+
+    try {
+      await transport.markRead(id, last.id);
+    } catch (error) {
+      connection.noteError(error);
+    }
+  }
+
+  /** `typing` в поток: не чаще одного кадра в 2 с на беседу. */
+  notifyTyping(): void {
+    const conversation = this.active;
+    if (!conversation) return;
+
+    const now = Date.now();
+    const last = this.lastTypingAt.get(conversation.id) ?? 0;
+    if (now - last < TYPING_THROTTLE_MS) return;
+
+    this.lastTypingAt.set(conversation.id, now);
+    void transport.sendTyping(conversation.id).catch((error) => connection.noteError(error));
+  }
+
+  /**
+   * Удаление сообщения: `me` — скрыть только у себя, `all` — пометить удалённым
+   * у обоих (текст заменяется на «Сообщение удалено»).
+   */
+  async deleteMessage(id: string, scope: DeleteScope): Promise<void> {
+    const conversation = this.active;
+    if (!conversation) return;
+
+    const message = conversation.messages.find((item) => item.id === id);
+    if (!message) return;
+
+    await transport.deleteMessage(id, scope);
+
+    if (scope === 'all') {
+      message.deleted = true;
+      message.text = '';
+    } else {
+      conversation.messages = conversation.messages.filter((item) => item.id !== id);
+    }
+
+    const last = conversation.messages[conversation.messages.length - 1];
+    if (last) {
+      conversation.preview = last.deleted
+        ? DELETED_PREVIEW
+        : last.text || (last.attachment ? attachmentLabel(last.attachment) : '');
+    } else {
+      conversation.preview = '';
+    }
+  }
+
+  /**
+   * Отправка: текст — подпись, может быть пустым, если есть вложение.
+   * Загрузка к этому моменту завершена, передаётся только `attachment_id`.
+   */
+  async send(text: string, attachment: Attachment | null = null): Promise<void> {
+    const conversation = this.active;
+    const body = text.trim();
+    if (!conversation || (!body && !attachment)) return;
+
+    const preview = body || (attachment ? attachmentLabel(attachment) : '');
+
+    this.pendingSeq += 1;
+    const pending: Message = {
+      id: `pending-${this.pendingSeq}`,
+      text: body,
+      sentAt: Date.now(),
+      own: true,
+      status: 'sending',
+      attachment,
+    };
+
+    conversation.messages.push(pending);
+    conversation.preview = preview;
+    conversation.updatedAt = pending.sentAt;
+    this.sort();
+
+    try {
+      const sent = await sendWithAttachment(conversation.id, body, attachment?.id);
+      conversation.messages = conversation.messages.filter(
+        (message) => message.id !== pending.id,
+      );
+      this.upsert(conversation, toMessage(sent, this.myId()));
+    } catch (error) {
+      const failed = conversation.messages.find((message) => message.id === pending.id);
+      const failure = toAppError(error);
+      if (failed) {
+        failed.status = 'failed';
+        failed.failReason = failure.message;
+      }
+      connection.noteError(error);
+    }
+  }
+
+  /** Открыть (или создать) чат с найденным пользователем. */
+  async openWith(user: User): Promise<void> {
+    const dto = await transport.openConversation(user.email || user.id);
+    this.mergeOne(dto);
+    this.select(dto.id);
+    await this.open(dto.id);
+  }
+
+  private myId(): string {
+    return auth.user?.id ?? '';
+  }
+
+  private find(id: string): Conversation | null {
+    return this.conversations.find((item) => item.id === id) ?? null;
+  }
+
+  private merge(items: ConversationDto[]): void {
+    const existing = new Map(this.conversations.map((item) => [item.id, item]));
+    const myId = this.myId();
+    const next: Conversation[] = [];
+
+    for (const dto of items) {
+      const previous = existing.get(dto.id);
+      if (previous) {
+        this.applyDto(previous, dto);
+        next.push(previous);
+      } else {
+        next.push(toConversation(dto, myId));
+      }
+    }
+
+    this.conversations = next;
+    this.applyLocalMeta();
+    this.sort();
+
+    if (this.activeId && !this.find(this.activeId)) {
+      this.activeId = this.conversations[0]?.id ?? null;
+    }
+
+    if (!this.activeId) {
+      this.activeId = this.conversations[0]?.id ?? null;
+    }
+  }
+
+  private mergeOne(dto: ConversationDto): void {
+    const existing = this.find(dto.id);
+    if (existing) {
+      this.applyDto(existing, dto);
+    } else {
+      this.conversations.push(toConversation(dto, this.myId()));
+    }
+
+    this.sort();
+  }
+
+  private applyDto(conversation: Conversation, dto: ConversationDto): void {
+    const name = dto.peer.display_name || dto.peer.email;
+
+    conversation.peerId = dto.peer.id;
+    conversation.peerEmail = dto.peer.email;
+    conversation.avatarUrl = dto.peer.avatar_url ?? null;
+    conversation.username = dto.peer.username ?? null;
+    conversation.online = dto.peer.online === true;
+    conversation.lastSeen = dto.peer.last_seen ?? null;
+    conversation.name = name;
+    conversation.initials = initialsOf(name);
+    conversation.deleteName = name;
+    conversation.peerDeleted = dto.peer.deleted_at != null;
+    conversation.memberSince = dto.peer.created_at;
+    conversation.updatedAt = dto.updated_at;
+
+    if (conversation.id !== this.activeId) {
+      conversation.unread = dto.unread;
+    }
+
+    if (!conversation.loaded) {
+      conversation.preview = dto.last_message ? previewOf(dto.last_message) : '';
+    }
+  }
+
+  private upsert(conversation: Conversation, message: Message): void {
+    const index = conversation.messages.findIndex((item) => item.id === message.id);
+
+    if (index >= 0) {
+      conversation.messages[index] = { ...conversation.messages[index], ...message };
+    } else {
+      conversation.messages.push(message);
+    }
+
+    conversation.messages = sortMessages(conversation.messages);
+    conversation.preview = messagePreview(message);
+    conversation.updatedAt = Math.max(conversation.updatedAt, message.sentAt);
+    this.sort();
+  }
+
+  private handleEvent(event: StreamEvent): void {
+    connection.online();
+
+    switch (event.t) {
+      case 'message.new':
+        this.onMessageNew(event.message);
+        break;
+      case 'message.delivered':
+        this.onDelivered(event.conversation_id, event.ids);
+        break;
+      case 'message.read':
+        this.onRead(event.conversation_id, event.up_to);
+        break;
+      case 'message.failed':
+        this.onFailed(event.conversation_id, event.id, event.reason);
+        break;
+      case 'presence':
+        this.onPresence(event.user_id, event.online);
+        break;
+      case 'typing':
+        this.onTyping(event.conversation_id, event.user_id);
+        break;
+      default:
+        break;
+    }
+  }
+
+  private onMessageNew(dto: MessageDto): void {
+    const conversation = this.find(dto.conversation_id);
+
+    if (!conversation) {
+      void this.loadConversations();
+      return;
+    }
+
+    const myId = this.myId();
+    const message = toMessage(dto, myId);
+    const wasActive = conversation.id === this.activeId;
+    const focused = isWindowFocused();
+
+    this.upsert(conversation, message);
+
+    if (message.own) {
+      conversation.messages = conversation.messages.filter((item) => {
+        if (!isPending(item)) return true;
+        if (message.attachment) return item.attachment?.id !== message.attachment.id;
+        return item.text !== message.text;
+      });
+    } else if (wasActive && focused) {
+      conversation.unread = 0;
+      void this.markRead(conversation.id);
+    } else {
+      conversation.unread += 1;
+    }
+
+    if (!message.own) {
+      void transport.sendDelivered([dto.id]).catch((error) => connection.noteError(error));
+      if (!wasActive || !focused) this.notifyIncoming(conversation, dto);
+    }
+  }
+
+  /** Тост о чужом сообщении; клик открывает беседу. */
+  private notifyIncoming(conversation: Conversation, dto: MessageDto): void {
+    const id = conversation.id;
+
+    notifications.notify({
+      key: dto.id,
+      title: conversation.name,
+      body: previewOf(dto).slice(0, 120),
+      onClick: () => {
+        layout.setTab('chats');
+        if (route.isAdmin) route.navigate('/chats');
+        this.select(id);
+        if (typeof window !== 'undefined') window.focus();
+      },
+    });
+  }
+
+  private onDelivered(conversationId: string, ids: string[]): void {
+    const conversation = this.find(conversationId);
+    if (!conversation) return;
+
+    const set = new Set(ids);
+
+    for (const message of conversation.messages) {
+      if (!set.has(message.id) || message.status === 'failed') continue;
+      if (STATUS_RANK[message.status ?? 'sent'] < STATUS_RANK.delivered) {
+        message.status = 'delivered';
+      }
+    }
+  }
+
+  private onRead(conversationId: string, upTo: string): void {
+    const conversation = this.find(conversationId);
+    if (!conversation) return;
+
+    for (const message of conversation.messages) {
+      if (!message.own || isPending(message) || message.id > upTo) continue;
+      if (message.status !== 'failed') message.status = 'read';
+    }
+  }
+
+  private onFailed(conversationId: string, id: string, reason: string): void {
+    const conversation = this.find(conversationId);
+    if (!conversation) return;
+
+    const message = conversation.messages.find((item) => item.id === id);
+    if (!message) return;
+
+    message.status = 'failed';
+    message.failReason = reason;
+  }
+
+  private onPresence(userId: string, online: boolean): void {
+    for (const conversation of this.conversations) {
+      if (conversation.peerId !== userId) continue;
+      conversation.online = online;
+      if (!online) conversation.lastSeen = Date.now();
+    }
+  }
+
+  private onTyping(conversationId: string, userId: string): void {
+    const conversation = this.find(conversationId);
+    if (!conversation || conversation.peerId !== userId) return;
+
+    conversation.typing = true;
+
+    const current = typingTimers.get(conversationId);
+    if (current) window.clearTimeout(current);
+
+    typingTimers.set(
+      conversationId,
+      window.setTimeout(() => {
+        conversation.typing = false;
+        typingTimers.delete(conversationId);
+      }, TYPING_MS),
+    );
+  }
+
+  private sort(): void {
+    this.conversations = [...this.conversations].sort(
+      (a, b) => b.updatedAt - a.updatedAt,
+    );
+  }
+
+  private restore(): void {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+
+      const data = JSON.parse(raw) as Partial<StoredState>;
+
+      if (Array.isArray(data.folders)) {
+        this.folders = data.folders.filter(
+          (folder) =>
+            folder &&
+            typeof folder.id === 'string' &&
+            typeof folder.name === 'string' &&
+            folder.name.trim().length >= 1 &&
+            folder.name.trim().length <= 24,
+        );
+      }
+    } catch {
+      // Повреждённое состояние папок не мешает работать с чатами.
+    }
+  }
+
+  /** Локальные папки и архив живут только на этом компьютере. */
+  private persist(): void {
+    try {
+      const conversations: Record<string, StoredChatMeta> = {};
+
+      for (const conversation of this.conversations) {
+        conversations[conversation.id] = {
+          folderId: conversation.folderId,
+          archived: conversation.archived,
+        };
+      }
+
+      const state: StoredState = { folders: this.folders, conversations };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // Настройки не сохранились — текущая сессия продолжает работать.
+    }
+  }
+
+  /** Применить сохранённые папки/архив к пришедшим с сервера диалогам. */
+  applyLocalMeta(): void {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+
+      const data = JSON.parse(raw) as Partial<StoredState>;
+      const meta = data.conversations;
+      if (!meta || typeof meta !== 'object') return;
+
+      const folderIds = new Set(this.folders.map((folder) => folder.id));
+
+      for (const conversation of this.conversations) {
+        const saved = meta[conversation.id];
+        if (!saved) continue;
+        conversation.archived = saved.archived === true;
+        conversation.folderId =
+          typeof saved.folderId === 'string' && folderIds.has(saved.folderId)
+            ? saved.folderId
+            : null;
+      }
+    } catch {
+      // Ничего: папки просто останутся пустыми.
+    }
+  }
+
+  setFolder(folder: string): void {
+    this.folder = folder;
+    this.profileOpen = false;
+
+    if (this.activeId && !this.filtered.some((item) => item.id === this.activeId)) {
+      this.activeId = this.filtered[0]?.id ?? null;
+    }
+  }
+
+  createFolder(name: string): boolean {
+    const trimmed = name.trim();
+    if (trimmed.length < 1 || trimmed.length > 24) return false;
+    if (
+      this.folders.some(
+        (folder) => folder.name.toLocaleLowerCase('ru-RU') === trimmed.toLocaleLowerCase('ru-RU'),
+      )
+    ) {
+      return false;
+    }
+
+    const id = `folder-${Date.now()}`;
+    this.folders.push({ id, name: trimmed });
+    this.persist();
+    this.setFolder(id);
+    return true;
+  }
+
+  renameFolder(id: string, name: string): boolean {
+    const trimmed = name.trim();
+    if (trimmed.length < 1 || trimmed.length > 24) return false;
+
+    const folder = this.folders.find((item) => item.id === id);
+    if (!folder) return false;
+
+    const duplicate = this.folders.some(
+      (item) =>
+        item.id !== id &&
+        item.name.toLocaleLowerCase('ru-RU') === trimmed.toLocaleLowerCase('ru-RU'),
+    );
+    if (duplicate) return false;
+
+    folder.name = trimmed;
+    this.persist();
+    return true;
+  }
+
+  deleteFolder(id: string): void {
+    this.folders = this.folders.filter((folder) => folder.id !== id);
+
+    for (const conversation of this.conversations) {
+      if (conversation.folderId === id) conversation.folderId = null;
+    }
+
+    if (this.folder === id) this.setFolder('all');
+    this.persist();
+  }
+
+  select(id: string): void {
+    this.activeId = id;
+    this.mobileOpen = true;
+    this.profileOpen = false;
+
+    const conversation = this.find(id);
+    if (conversation) conversation.unread = 0;
+
+    void this.open(id);
+  }
+
+  back(): void {
+    this.mobileOpen = false;
+    this.profileOpen = false;
+  }
+
+  toggleArchive(id: string): void {
+    const conversation = this.find(id);
+    if (!conversation) return;
+
+    const index = this.filtered.findIndex((item) => item.id === id);
+    conversation.archived = !conversation.archived;
+
+    if (this.activeId === id && !this.filtered.some((item) => item.id === id)) {
+      const next = this.filtered[index] ?? this.filtered[index - 1] ?? this.filtered[0];
+      this.activeId = next?.id ?? null;
+      this.profileOpen = false;
+    }
+
+    this.persist();
+  }
+
+  askDelete(id: string): void {
+    this.pendingDeleteId = id;
+    this.deleteError = null;
+  }
+
+  cancelDelete(): void {
+    this.pendingDeleteId = null;
+    this.deleteError = null;
+  }
+
+  async confirmDelete(): Promise<void> {
+    const id = this.pendingDeleteId;
+    if (!id || this.deleting) return;
+
+    this.deleting = true;
+    this.deleteError = null;
+
+    try {
+      await transport.deleteConversation(id);
+      this.pendingDeleteId = null;
+      this.remove(id);
+    } catch (error) {
+      // Беседа остаётся: сервер её не скрыл.
+      this.deleteError = toAppError(error).message;
+      connection.noteError(error);
+    } finally {
+      this.deleting = false;
+    }
+  }
+
+  remove(id: string): void {
+    const index = this.filtered.findIndex((item) => item.id === id);
+    this.conversations = this.conversations.filter((item) => item.id !== id);
+
+    if (this.activeId === id) {
+      const next = this.filtered[index] ?? this.filtered[index - 1] ?? this.filtered[0];
+      this.activeId = next?.id ?? null;
+      this.profileOpen = false;
+    }
+
+    this.persist();
+  }
+
+  openProfile(): void {
+    if (this.active) this.profileOpen = true;
+  }
+
+  closeProfile(): void {
+    this.profileOpen = false;
+  }
+}
+
+export const chats = new ChatsStore();

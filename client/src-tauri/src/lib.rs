@@ -1,0 +1,114 @@
+mod admin;
+mod api;
+mod auth;
+mod commands;
+mod files;
+mod model;
+mod settings;
+mod store;
+mod stream;
+
+use tauri::{Emitter, Manager};
+use tauri_plugin_notification::NotificationExt;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let settings = settings::load();
+    let client = mm_api::Client::new(settings.server_url.clone());
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .manage(commands::AppState::new(client, settings))
+        .invoke_handler(tauri::generate_handler![
+            auth::auth_save_token,
+            auth::auth_load_token,
+            auth::auth_clear_token,
+            commands::auth_config,
+            commands::auth_login,
+            commands::auth_register,
+            commands::auth_logout,
+            commands::auth_me,
+            commands::me_update,
+            commands::auth_restore,
+            commands::settings_get,
+            commands::settings_set_server_url,
+            commands::conversations_list,
+            commands::conversation_open,
+            commands::messages_page,
+            commands::message_send,
+            commands::conversation_read,
+            commands::conversation_delete,
+            commands::message_delete,
+            commands::avatar_upload,
+            files::attachment_upload,
+            files::attachment_upload_bytes,
+            files::attachment_path,
+            files::attachment_download,
+            files::attachment_thumb,
+            files::attachment_open,
+            files::attachment_save_as,
+            files::attachment_save_dialog,
+            commands::users_search,
+            commands::contact_code_create,
+            commands::contact_code_resolve,
+            commands::stream_start,
+            commands::stream_stop,
+            commands::stream_typing,
+            commands::stream_delivered,
+            commands::password_change,
+            commands::sessions_list,
+            commands::session_revoke,
+            admin::admin_users,
+            admin::admin_user_disable,
+            admin::admin_user_reset_password,
+            admin::admin_user_delete,
+            admin::admin_sessions,
+            admin::admin_session_revoke,
+            admin::admin_invites,
+            admin::admin_invite_create,
+            admin::admin_stats,
+            admin::admin_audit,
+            admin::admin_user_conversations,
+            admin::admin_conversation_messages,
+            admin::admin_blobs,
+            admin::admin_blob_delete,
+            admin::admin_uploads,
+            admin::admin_upload_cancel
+        ])
+        .setup(|app| {
+            if cfg!(debug_assertions) {
+                app.handle().plugin(
+                    tauri_plugin_log::Builder::default()
+                        .level(log::LevelFilter::Info)
+                        .build(),
+                )?;
+            }
+
+            // Клик по тосту: поднять окно и открыть беседу в UI.
+            let handle = app.handle().clone();
+            app.notification().on_action(move |performed| {
+                if performed.action_id() != "tap" {
+                    return;
+                }
+
+                let action_key = performed
+                    .notification()
+                    .and_then(|notification| notification.extra().get("actionKey"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+
+                if let Some(window) = handle.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+
+                let _ = handle.emit("notification-action", action_key);
+            })?;
+
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while building tauri application");
+}

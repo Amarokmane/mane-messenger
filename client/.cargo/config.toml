@@ -1,0 +1,5 @@
+# Сборка кладётся в client/target, а не в client/src-tauri/target.
+# Иначе dev-вотчер Tauri смотрит в собственную папку сборки и сыплет
+# «EBUSY: resource busy or locked» на файлах, которые пишет компилятор.
+[build]
+target-dir = "target"

@@ -1,0 +1,62 @@
+services:
+  mm:
+    build: .
+    image: mm:0.2.0
+    container_name: mm
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8081:8080"
+      - "192.168.1.10:8081:8080"
+    volumes:
+      - ./data:/data
+      - ./client/dist:/app/static:ro
+    environment:
+      MM_DB: /data/mm.db
+      MM_BIND: 0.0.0.0:8080
+      MM_STATIC_DIR: /app/static
+      MM_PUBLIC_URL: ${MM_PUBLIC_URL:-http://192.168.1.10:8081}
+      MM_INVITE: example-invite
+      MM_LOG: info
+      MM_LOG_FORMAT: pretty
+      MM_COOKIE_SECURE: ${MM_COOKIE_SECURE:-false}
+      MM_TRUST_PROXY: ${MM_TRUST_PROXY:-false}
+      MM_ALLOWED_ORIGINS: ${MM_ALLOWED_ORIGINS:-}
+      MM_REGISTRATION: ${MM_REGISTRATION:-open}
+      MM_SIGNUP_CODE: ""
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    mem_limit: 512m
+    security_opt:
+      - "no-new-privileges:true"
+
+  # Публикация наружу. Запускается только с профилем prod:
+  #   docker compose --profile prod up -d --build
+  caddy:
+    profiles: ["prod"]
+    build:
+      context: ./deploy
+      dockerfile: caddy.Dockerfile
+    image: mm-caddy:latest
+    container_name: mm-caddy
+    restart: unless-stopped
+    ports:
+      - "${MM_HTTPS_PORT:-443}:${MM_HTTPS_PORT:-443}"
+    environment:
+      MM_DOMAIN: ${MM_DOMAIN:-mane-messanger.duckdns.org}
+      MM_HTTPS_PORT: ${MM_HTTPS_PORT:-443}
+      DUCKDNS_TOKEN: ${DUCKDNS_TOKEN:-}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - mm
+    mem_limit: 256m
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,366 @@
+//! Типы протокола для IPC-границы.
+//!
+//! Дублируют форму объектов [[CONTRACT|Контракт]] §6, но добавляют
+//! клиентский статус `sending`, которого в API нет ([[CONTRACT|Контракт]] §10).
+//! Разбор HTTP-ответов идёт в эти же типы, чтобы UI получал ровно то, что
+//! описано в контракте, независимо от внутренних типов `mm-api`.
+
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize};
+
+/// Роль пользователя.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Admin,
+    #[default]
+    User,
+}
+
+/// Полный пользователь (поле `peer` беседы).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct User {
+    pub id: String,
+    #[serde(default)]
+    pub email: String,
+    pub display_name: String,
+    /// Публичный ник: `null` — не задан ([[CONTRACT|Контракт]] §3).
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub role: Role,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_seen: Option<i64>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
+/// Публичные поля пользователя: поиск и коды контактов.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserPublic {
+    pub id: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub last_seen: Option<i64>,
+}
+
+impl From<User> for UserPublic {
+    fn from(user: User) -> Self {
+        Self {
+            id: user.id,
+            username: user.username,
+            display_name: user.display_name,
+            avatar_url: user.avatar_url,
+            online: true,
+            last_seen: user.last_seen,
+        }
+    }
+}
+
+/// Тип беседы.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ConversationKind {
+    #[default]
+    Direct,
+    Group,
+}
+
+/// Тип сообщения.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageKind {
+    #[default]
+    Text,
+    System,
+    #[serde(other)]
+    Other,
+}
+
+impl MessageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MessageKind::Text => "text",
+            MessageKind::System => "system",
+            MessageKind::Other => "other",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "text" => MessageKind::Text,
+            "system" => MessageKind::System,
+            _ => MessageKind::Other,
+        }
+    }
+}
+
+/// Состояние сообщения. `sending` существует только на клиенте.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageStatus {
+    Sending,
+    #[default]
+    Sent,
+    Delivered,
+    Read,
+    Failed,
+}
+
+/// Вложение ([[CONTRACT|Контракт]] §6, SPEC-FILES §5).
+///
+/// UI знает адрес блоба как `sha`; JSON отдаёт и `blob_sha` (контракт),
+/// и `sha` (удобное имя для кэша и URL).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "AttachmentWire")]
+pub struct Attachment {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: i64,
+    pub kind: String,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub blob_sha: String,
+    pub thumb: Option<String>,
+    pub expired: bool,
+}
+
+#[derive(Deserialize)]
+struct AttachmentWire {
+    id: String,
+    name: String,
+    mime: String,
+    size: i64,
+    kind: String,
+    #[serde(default)]
+    width: Option<i64>,
+    #[serde(default)]
+    height: Option<i64>,
+    #[serde(default)]
+    duration_ms: Option<i64>,
+    blob_sha: String,
+    #[serde(default)]
+    thumb: Option<String>,
+    #[serde(default)]
+    expired: bool,
+}
+
+impl From<AttachmentWire> for Attachment {
+    fn from(wire: AttachmentWire) -> Self {
+        Self {
+            id: wire.id,
+            name: wire.name,
+            mime: wire.mime,
+            size: wire.size,
+            kind: wire.kind,
+            width: wire.width,
+            height: wire.height,
+            duration_ms: wire.duration_ms,
+            blob_sha: wire.blob_sha,
+            thumb: wire.thumb,
+            expired: wire.expired,
+        }
+    }
+}
+
+impl From<mm_api::Attachment> for Attachment {
+    fn from(value: mm_api::Attachment) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+            mime: value.mime,
+            size: value.size,
+            kind: value.kind,
+            width: value.width,
+            height: value.height,
+            duration_ms: value.duration_ms,
+            blob_sha: value.blob_sha,
+            thumb: value.thumb,
+            expired: value.expired,
+        }
+    }
+}
+
+impl Serialize for Attachment {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut state = serializer.serialize_struct("Attachment", 12)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("name", &self.name)?;
+        state.serialize_field("mime", &self.mime)?;
+        state.serialize_field("size", &self.size)?;
+        state.serialize_field("kind", &self.kind)?;
+        state.serialize_field("width", &self.width)?;
+        state.serialize_field("height", &self.height)?;
+        state.serialize_field("duration_ms", &self.duration_ms)?;
+        state.serialize_field("blob_sha", &self.blob_sha)?;
+        state.serialize_field("sha", &self.blob_sha)?;
+        state.serialize_field("thumb", &self.thumb)?;
+        state.serialize_field("expired", &self.expired)?;
+        state.end()
+    }
+}
+
+/// Сообщение из [[CONTRACT|Контракт]] §6.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: String,
+    pub conversation_id: String,
+    pub sender_id: String,
+    #[serde(default)]
+    pub kind: MessageKind,
+    pub body: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub status: MessageStatus,
+    pub sent_at: i64,
+    #[serde(default)]
+    pub delivered_at: Option<i64>,
+    #[serde(default)]
+    pub read_at: Option<i64>,
+    #[serde(default)]
+    pub failed_at: Option<i64>,
+    #[serde(default)]
+    pub fail_reason: Option<String>,
+    #[serde(default)]
+    pub attachment: Option<Attachment>,
+}
+
+/// Беседа из [[CONTRACT|Контракт]] §6.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conversation {
+    pub id: String,
+    #[serde(default)]
+    pub kind: ConversationKind,
+    pub peer: User,
+    #[serde(default)]
+    pub last_message: Option<Message>,
+    #[serde(default)]
+    pub unread: u32,
+    pub updated_at: i64,
+}
+
+/// Ответ со списком.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Items<T> {
+    pub items: Vec<T>,
+}
+
+/// Ответ страницы сообщений.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessagePage {
+    pub items: Vec<Message>,
+    pub has_more: bool,
+}
+
+/// Ответ создания кода контакта.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContactCode {
+    pub code: String,
+    pub expires_at: i64,
+}
+
+/// Сессия пользователя из [[CONTRACT|Контракт]] §6.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub user_id: String,
+    #[serde(default)]
+    pub ua: Option<String>,
+    #[serde(default)]
+    pub ip: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    #[serde(default)]
+    pub current: bool,
+}
+
+/// Ответ `stream_start`: текущее состояние канала.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamState {
+    pub state: String,
+}
+
+/// Конверт `{"user":{...}}` для публичных полей.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PublicUserEnvelope {
+    pub user: UserPublic,
+}
+
+impl Message {
+    /// Вычисляет статус по временам доставки ([[CONTRACT|Контракт]] §10).
+    pub fn status_from_times(
+        delivered_at: Option<i64>,
+        read_at: Option<i64>,
+        failed_at: Option<i64>,
+    ) -> MessageStatus {
+        if failed_at.is_some() {
+            MessageStatus::Failed
+        } else if read_at.is_some() {
+            MessageStatus::Read
+        } else if delivered_at.is_some() {
+            MessageStatus::Delivered
+        } else {
+            MessageStatus::Sent
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_follows_timestamps() {
+        assert_eq!(
+            Message::status_from_times(None, None, None),
+            MessageStatus::Sent
+        );
+        assert_eq!(
+            Message::status_from_times(Some(2), None, None),
+            MessageStatus::Delivered
+        );
+        assert_eq!(
+            Message::status_from_times(Some(2), Some(3), None),
+            MessageStatus::Read
+        );
+        assert_eq!(
+            Message::status_from_times(Some(2), Some(3), Some(4)),
+            MessageStatus::Failed
+        );
+    }
+
+    #[test]
+    fn parses_message_with_unknown_kind() {
+        let raw = r#"{"id":"01J","conversation_id":"01C","sender_id":"01S",
+            "kind":"image","body":"","client_id":"01K","status":"sent","sent_at":1}"#;
+        let message: Message = serde_json::from_str(raw).expect("decode");
+        assert_eq!(message.kind, MessageKind::Other);
+    }
+
+    #[test]
+    fn sending_serializes_lowercase() {
+        assert_eq!(
+            serde_json::to_string(&MessageStatus::Sending).expect("encode"),
+            "\"sending\""
+        );
+    }
+}

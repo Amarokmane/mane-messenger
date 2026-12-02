@@ -1,0 +1,418 @@
+//! HTTP-слой M2: беседы, сообщения, поиск, коды контактов.
+//!
+//! `mm-api` пока не знает про эти эндпоинты (их добавляет параллельная
+//! ветка), поэтому вызовы собраны здесь через `reqwest`. Как только методы
+//! появятся в `mm_api::Client`, этот модуль можно свести к тонкой обёртке —
+//! IPC-команды от этого не меняются.
+//!
+//! Cookie `mm_session` берётся из `mm_api::Client::token()` при каждом
+//! запросе: токен живёт в ядре и в UI не попадает.
+
+use std::time::Duration;
+
+use mm_api::{Client, SESSION_COOKIE};
+use reqwest::{Method, StatusCode};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::auth::AppError;
+use crate::model::{
+    ContactCode, Conversation, Items, Message, MessagePage, PublicUserEnvelope, Session, UserPublic,
+};
+
+/// Таймаут одного запроса: UI не должен ждать дольше.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+/// Таймаут установки соединения.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Общий `reqwest`-клиент с ограниченными таймаутами.
+pub struct Http {
+    http: reqwest::Client,
+}
+
+impl Http {
+    pub fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .unwrap_or_else(|err| {
+                log::error!("reqwest builder failed: {err}");
+                reqwest::Client::new()
+            });
+
+        Self { http }
+    }
+
+    async fn send(
+        &self,
+        client: &Client,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<Value>,
+    ) -> Result<Value, AppError> {
+        let url = format!("{}{}", client.base_url(), path);
+        let needs_csrf = method == Method::POST || method == Method::DELETE;
+        let mut request = self.http.request(method, url).query(query);
+
+        if needs_csrf {
+            request = request.header("X-Requested-With", "mm");
+        }
+
+        if let Some(token) = client.token() {
+            request = request.header(reqwest::header::COOKIE, format!("{SESSION_COOKIE}={token}"));
+        }
+
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+
+        let response = request.send().await.map_err(|err| {
+            if err.is_timeout() {
+                AppError::network("Сервер не ответил вовремя")
+            } else {
+                AppError::network(format!("Нет соединения с сервером: {err}"))
+            }
+        })?;
+
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| AppError::network(format!("Не удалось прочитать ответ: {err}")))?;
+
+        if !status.is_success() {
+            return Err(decode_error(status, &bytes));
+        }
+
+        if bytes.is_empty() {
+            return Ok(Value::Null);
+        }
+
+        serde_json::from_slice(&bytes)
+            .map_err(|err| AppError::internal(format!("Некорректный ответ сервера: {err}")))
+    }
+
+    async fn get_json<T: DeserializeOwned>(
+        &self,
+        client: &Client,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<T, AppError> {
+        let value = self.send(client, Method::GET, path, query, None).await?;
+        decode_value(value)
+    }
+
+    async fn post_json<T: DeserializeOwned>(
+        &self,
+        client: &Client,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<T, AppError> {
+        let value = self.send(client, Method::POST, path, &[], body).await?;
+        decode_value(value)
+    }
+
+    async fn post_empty(
+        &self,
+        client: &Client,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(), AppError> {
+        self.send(client, Method::POST, path, &[], body).await?;
+        Ok(())
+    }
+
+    async fn delete_empty(&self, client: &Client, path: &str) -> Result<(), AppError> {
+        self.send(client, Method::DELETE, path, &[], None).await?;
+        Ok(())
+    }
+
+    // --- беседы -------------------------------------------------------------
+
+    pub async fn conversations_list(&self, client: &Client) -> Result<Vec<Conversation>, AppError> {
+        let page: Items<Conversation> = self.get_json(client, "/api/v1/conversations", &[]).await?;
+        let base = client.base_url().to_string();
+        let items = page
+            .items
+            .into_iter()
+            .map(|mut conversation| {
+                conversation.peer.avatar_url =
+                    absolute_avatar(&base, conversation.peer.avatar_url.take());
+                conversation
+            })
+            .collect();
+        Ok(items)
+    }
+
+    /// Открывает диалог с `peer`: `@ник`, ULID или email.
+    pub async fn conversation_open(
+        &self,
+        client: &Client,
+        peer: &str,
+    ) -> Result<Conversation, AppError> {
+        let peer = peer.trim();
+
+        if peer.is_empty() {
+            return Err(AppError::validation("Укажите собеседника"));
+        }
+
+        let body = if peer.starts_with('@') {
+            let user = self.resolve_username(client, peer).await?;
+            json!({ "peer_id": user.id })
+        } else if is_ulid(peer) {
+            json!({ "peer_id": peer })
+        } else if peer.contains('@') {
+            json!({ "peer_email": peer })
+        } else {
+            let user = self.resolve_username(client, &format!("@{peer}")).await?;
+            json!({ "peer_id": user.id })
+        };
+
+        #[derive(serde::Deserialize)]
+        struct ConversationEnvelope {
+            conversation: Conversation,
+        }
+
+        let envelope: ConversationEnvelope = self
+            .post_json(client, "/api/v1/conversations", Some(body))
+            .await?;
+        let mut conversation = envelope.conversation;
+        conversation.peer.avatar_url =
+            absolute_avatar(client.base_url(), conversation.peer.avatar_url.take());
+        Ok(conversation)
+    }
+
+    async fn resolve_username(&self, client: &Client, query: &str) -> Result<UserPublic, AppError> {
+        let items = self.users_search(client, query).await?;
+
+        items
+            .into_iter()
+            .next()
+            .ok_or_else(|| AppError::new("not_found", "Пользователь не найден"))
+    }
+
+    // --- сообщения ----------------------------------------------------------
+
+    pub async fn messages_page(
+        &self,
+        client: &Client,
+        conversation_id: &str,
+        before: Option<&str>,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<MessagePage, AppError> {
+        if before.is_some() && after.is_some() {
+            return Err(AppError::new(
+                "invalid_cursor",
+                "before и after взаимоисключающи",
+            ));
+        }
+
+        let mut query = vec![("limit", limit.to_string())];
+        if let Some(before) = before {
+            query.push(("before", before.to_string()));
+        }
+        if let Some(after) = after {
+            query.push(("after", after.to_string()));
+        }
+
+        let path = format!(
+            "/api/v1/conversations/{}/messages",
+            encode_segment(conversation_id)
+        );
+        self.get_json(client, &path, &query).await
+    }
+
+    pub async fn message_send(
+        &self,
+        client: &Client,
+        conversation_id: &str,
+        client_id: &str,
+        text: &str,
+        attachment_id: Option<&str>,
+    ) -> Result<Message, AppError> {
+        let path = format!(
+            "/api/v1/conversations/{}/messages",
+            encode_segment(conversation_id)
+        );
+        let mut body = json!({ "client_id": client_id, "body": text });
+        if let Some(attachment_id) = attachment_id {
+            body["attachment_id"] = json!(attachment_id);
+        }
+        self.post_json(client, &path, Some(body)).await
+    }
+
+    pub async fn conversation_read(
+        &self,
+        client: &Client,
+        conversation_id: &str,
+        up_to: &str,
+    ) -> Result<(), AppError> {
+        let path = format!(
+            "/api/v1/conversations/{}/read",
+            encode_segment(conversation_id)
+        );
+        self.post_empty(client, &path, Some(json!({ "up_to": up_to })))
+            .await
+    }
+
+    // --- аккаунт ------------------------------------------------------------
+
+    pub async fn password_change(
+        &self,
+        client: &Client,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<(), AppError> {
+        let body = json!({
+            "current_password": current_password,
+            "new_password": new_password,
+        });
+        self.post_empty(client, "/api/v1/auth/password", Some(body))
+            .await
+    }
+
+    pub async fn sessions_list(&self, client: &Client) -> Result<Vec<Session>, AppError> {
+        let page: Items<Session> = self.get_json(client, "/api/v1/auth/sessions", &[]).await?;
+        Ok(page.items)
+    }
+
+    pub async fn session_revoke(&self, client: &Client, session_id: &str) -> Result<(), AppError> {
+        let path = format!("/api/v1/auth/sessions/{}", encode_segment(session_id));
+        self.delete_empty(client, &path).await
+    }
+
+    // --- контакты -----------------------------------------------------------
+
+    pub async fn users_search(
+        &self,
+        client: &Client,
+        query: &str,
+    ) -> Result<Vec<UserPublic>, AppError> {
+        let query = query.trim();
+        let query = if query.starts_with('@') {
+            query.to_string()
+        } else {
+            format!("@{query}")
+        };
+
+        let page: Items<UserPublic> = self
+            .get_json(client, "/api/v1/users/search", &[("q", query)])
+            .await?;
+        let base = client.base_url().to_string();
+        let items = page
+            .items
+            .into_iter()
+            .map(|mut user| {
+                user.avatar_url = absolute_avatar(&base, user.avatar_url.take());
+                user
+            })
+            .collect();
+        Ok(items)
+    }
+
+    pub async fn contact_code_create(&self, client: &Client) -> Result<ContactCode, AppError> {
+        self.post_json(client, "/api/v1/contact-codes", None).await
+    }
+
+    pub async fn contact_code_resolve(
+        &self,
+        client: &Client,
+        code: &str,
+    ) -> Result<UserPublic, AppError> {
+        let code = code.trim().to_ascii_uppercase();
+
+        if code.is_empty() {
+            return Err(AppError::validation("Введите код"));
+        }
+
+        let path = format!("/api/v1/contact-codes/{}/resolve", encode_segment(&code));
+        let envelope: PublicUserEnvelope = self.post_json(client, &path, None).await?;
+        let mut user = envelope.user;
+        user.avatar_url = absolute_avatar(client.base_url(), user.avatar_url.take());
+        Ok(user)
+    }
+}
+
+/// Относительный путь аватара → абсолютный по адресу сервера.
+fn absolute_avatar(base: &str, path: Option<String>) -> Option<String> {
+    path.map(|value| {
+        if value.starts_with("http://") || value.starts_with("https://") {
+            value
+        } else {
+            format!("{}{}", base.trim_end_matches('/'), value)
+        }
+    })
+}
+
+fn decode_value<T: DeserializeOwned>(value: Value) -> Result<T, AppError> {
+    serde_json::from_value(value)
+        .map_err(|err| AppError::internal(format!("Некорректный ответ сервера: {err}")))
+}
+
+fn decode_error(status: StatusCode, bytes: &[u8]) -> AppError {
+    if let Ok(envelope) = serde_json::from_slice::<mm_api::ErrorEnvelope>(bytes) {
+        return AppError::api(
+            envelope.error.code,
+            envelope.error.message,
+            envelope.error.request_id,
+        );
+    }
+
+    let code = match status.as_u16() {
+        400 => "validation_failed",
+        401 => "unauthenticated",
+        403 => "forbidden",
+        404 => "not_found",
+        409 => "conflict",
+        413 => "payload_too_large",
+        429 => "rate_limited",
+        _ => "internal",
+    };
+
+    AppError::api(code, format!("HTTP {}", status.as_u16()), None)
+}
+
+/// ULID: 26 символов Crockford base32 в верхнем регистре.
+pub fn is_ulid(value: &str) -> bool {
+    value.len() == 26
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase())
+}
+
+/// Процентное кодирование одного сегмента пути.
+fn encode_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_ulid() {
+        assert!(is_ulid("01J8ZQ8Q8Q8Q8Q8Q8Q8Q8Q8Q8Q"));
+        assert!(!is_ulid("01j8zq8q8q8q8q8q8q8q8q8q8q"));
+        assert!(!is_ulid("user@example.com"));
+        assert!(!is_ulid("01J8ZQ"));
+    }
+
+    #[test]
+    fn encodes_path_segments() {
+        assert_eq!(encode_segment("01J/abc"), "01J%2Fabc");
+        assert_eq!(encode_segment("ABCDEF"), "ABCDEF");
+    }
+}

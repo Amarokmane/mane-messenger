@@ -1,0 +1,1261 @@
+//! Беседы, сообщения и чтение.
+//!
+//! Все значения — из Docs/CONTRACT.md §5, §6, §8, §14 и Docs/SPEC-PROTOCOL.md
+//! §5.11–§5.15. Запись сообщений идёт только через HTTP: WS — односторонний
+//! канал событий.
+
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use rand::{thread_rng, RngCore};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::{FromRow, SqlitePool};
+use std::sync::{Mutex, OnceLock};
+use ulid::{Generator, Ulid};
+
+use crate::{
+    audit,
+    auth::AuthUser,
+    error::{AppError, RequestId},
+    files::{Attachment, AttachmentData, Storage},
+    http::{ApiJson, AppState},
+};
+
+const MAX_TEXT_BODY: usize = 4096;
+const MAX_REQUEST_BODY: usize = 64 * 1024;
+const MAX_KIND_LEN: usize = 16;
+const DEFAULT_LIMIT: i64 = 50;
+const MAX_LIMIT: i64 = 100;
+const MAX_EMAIL: usize = 254;
+const ULID_LEN: usize = 26;
+
+/// Маршруты чата: беседы, сообщения, чтение.
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/v1/conversations",
+            get(list_conversations).post(create_conversation),
+        )
+        .route(
+            "/api/v1/conversations/{id}/messages",
+            get(list_messages).post(send_message),
+        )
+        .route("/api/v1/conversations/{id}", delete(hide_conversation))
+        .route("/api/v1/conversations/{id}/read", post(mark_read))
+        .route("/api/v1/messages/{id}", delete(delete_message))
+}
+
+/// Собеседник в публичной форме: без email, роли, флагов и дат регистрации.
+#[derive(Debug, Serialize)]
+pub struct Peer {
+    pub id: String,
+    pub display_name: String,
+    pub username: Option<String>,
+    pub avatar_url: Option<String>,
+    pub online: bool,
+    pub last_seen: Option<i64>,
+}
+
+/// Сообщение в форме контракта §6.
+///
+/// `body` — `None` для удалённого «у всех» сообщения: текст остаётся в БД,
+/// но клиенту не отдаётся.
+#[derive(Debug, Clone, Serialize)]
+pub struct Message {
+    pub id: String,
+    pub conversation_id: String,
+    pub sender_id: String,
+    pub kind: String,
+    pub body: Option<String>,
+    pub padding: Option<String>,
+    pub client_id: String,
+    pub status: &'static str,
+    pub sent_at: i64,
+    pub delivered_at: Option<i64>,
+    pub read_at: Option<i64>,
+    pub failed_at: Option<i64>,
+    pub fail_reason: Option<String>,
+    pub deleted: bool,
+    pub attachment: Option<Attachment>,
+}
+
+#[derive(Debug, FromRow)]
+struct MessageRow {
+    id: String,
+    conversation_id: String,
+    sender_id: String,
+    kind: String,
+    body: Vec<u8>,
+    padding: Option<Vec<u8>>,
+    client_id: String,
+    sent_at: i64,
+    delivered_at: Option<i64>,
+    read_at: Option<i64>,
+    failed_at: Option<i64>,
+    fail_reason: Option<String>,
+    deleted_at: Option<i64>,
+    att_id: Option<String>,
+    att_name: Option<String>,
+    att_mime: Option<String>,
+    att_size: Option<i64>,
+    att_kind: Option<String>,
+    att_width: Option<i64>,
+    att_height: Option<i64>,
+    att_duration_ms: Option<i64>,
+    att_blob_sha: Option<String>,
+    att_blob_present: Option<String>,
+    att_thumb_present: Option<String>,
+}
+
+impl MessageRow {
+    /// Собирает вложение из колонок `LEFT JOIN`, если оно привязано.
+    async fn attachment(&self, storage: &Storage) -> Option<Attachment> {
+        let (Some(id), Some(name), Some(mime), Some(size), Some(kind), Some(blob_sha)) = (
+            self.att_id.clone(),
+            self.att_name.clone(),
+            self.att_mime.clone(),
+            self.att_size,
+            self.att_kind.clone(),
+            self.att_blob_sha.clone(),
+        ) else {
+            return None;
+        };
+        let file_exists = storage.blob_exists(&blob_sha).await;
+        Some(Attachment::from_parts(
+            AttachmentData {
+                id,
+                name,
+                mime,
+                size,
+                kind,
+                width: self.att_width,
+                height: self.att_height,
+                duration_ms: self.att_duration_ms,
+                blob_sha,
+            },
+            self.att_blob_present.is_some(),
+            self.att_thumb_present.is_some(),
+            file_exists,
+        ))
+    }
+}
+
+impl Message {
+    async fn from_row(storage: &Storage, row: MessageRow) -> Self {
+        let status = if row.failed_at.is_some() {
+            "failed"
+        } else if row.read_at.is_some() {
+            "read"
+        } else if row.delivered_at.is_some() {
+            "delivered"
+        } else {
+            "sent"
+        };
+        let deleted = row.deleted_at.is_some();
+        let body = if deleted {
+            None
+        } else {
+            Some(String::from_utf8_lossy(&row.body).into_owned())
+        };
+        let attachment = row.attachment(storage).await;
+        let padding = row.padding.as_deref().map(|bytes| STANDARD.encode(bytes));
+        Self {
+            id: row.id,
+            conversation_id: row.conversation_id,
+            sender_id: row.sender_id,
+            kind: row.kind,
+            body,
+            padding,
+            client_id: row.client_id,
+            status,
+            sent_at: row.sent_at,
+            delivered_at: row.delivered_at,
+            read_at: row.read_at,
+            failed_at: row.failed_at,
+            fail_reason: row.fail_reason,
+            deleted,
+            attachment,
+        }
+    }
+}
+
+/// Паддинг тела до кратности бакету: случайные байты длиной
+/// `bucket - (body_len % bucket)`. Сумма `len(body) + len(padding)` всегда
+/// кратна бакету и не меньше одного бакета. `0` отключает паддинг.
+fn message_padding(bucket: usize, body_len: usize) -> Option<Vec<u8>> {
+    if bucket == 0 {
+        return None;
+    }
+    let len = bucket - body_len % bucket;
+    let mut padding = vec![0u8; len];
+    thread_rng().fill_bytes(&mut padding);
+    Some(padding)
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Conversation {
+    id: String,
+    kind: String,
+    peer: Peer,
+    last_message: Option<Message>,
+    unread: i64,
+    updated_at: i64,
+}
+
+#[derive(Debug, FromRow)]
+pub(crate) struct ConversationRow {
+    id: String,
+    kind: String,
+    updated_at: i64,
+    peer_id: String,
+    peer_display_name: String,
+    peer_username: Option<String>,
+    peer_avatar_updated_at: Option<i64>,
+    peer_last_seen: Option<i64>,
+}
+
+impl ConversationRow {
+    fn into_conversation(
+        self,
+        last_message: Option<Message>,
+        unread: i64,
+        online: bool,
+    ) -> Conversation {
+        let avatar_url = self
+            .peer_avatar_updated_at
+            .map(|_| format!("/api/v1/users/{}/avatar", self.peer_id));
+        Conversation {
+            id: self.id,
+            kind: self.kind,
+            peer: Peer {
+                id: self.peer_id,
+                display_name: self.peer_display_name,
+                username: self.peer_username,
+                avatar_url,
+                online,
+                last_seen: self.peer_last_seen,
+            },
+            last_message,
+            unread,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+const CONVERSATION_SELECT: &str = "SELECT c.id AS id, c.kind AS kind, c.updated_at AS updated_at, \
+     u.id AS peer_id, u.display_name AS peer_display_name, u.username AS peer_username, \
+     u.avatar_updated_at AS peer_avatar_updated_at, u.last_seen AS peer_last_seen \
+     FROM conversations c \
+     JOIN conversation_members other ON other.conversation_id = c.id \
+      AND other.user_id = (SELECT MIN(m.user_id) FROM conversation_members m \
+                           WHERE m.conversation_id = c.id AND m.user_id <> ?) \
+     JOIN users u ON u.id = other.user_id";
+
+const MESSAGE_SELECT: &str = "SELECT messages.id AS id, \
+     messages.conversation_id AS conversation_id, messages.sender_id AS sender_id, \
+     messages.kind AS kind, messages.body AS body, messages.padding AS padding, \
+     messages.client_id AS client_id, \
+     messages.sent_at AS sent_at, messages.delivered_at AS delivered_at, \
+     messages.read_at AS read_at, messages.failed_at AS failed_at, \
+     messages.fail_reason AS fail_reason, messages.deleted_at AS deleted_at, \
+     a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, \
+     a.kind AS att_kind, a.width AS att_width, a.height AS att_height, \
+     a.duration_ms AS att_duration_ms, a.blob_sha AS att_blob_sha, \
+     b.sha256 AS att_blob_present, t.sha256 AS att_thumb_present \
+     FROM messages \
+     LEFT JOIN attachments a ON a.id = \
+       (SELECT id FROM attachments WHERE message_id = messages.id ORDER BY id LIMIT 1) \
+     LEFT JOIN blobs b ON b.sha256 = a.blob_sha \
+     LEFT JOIN thumbs t ON t.sha256 = a.blob_sha";
+
+/// `GET /api/v1/conversations`
+async fn list_conversations(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<Value>, AppError> {
+    let items = conversations_for_user(
+        &state.pool,
+        &state.storage,
+        &auth.user.id,
+        &auth.request_id,
+        |id| state.hub.is_online(id),
+        true,
+    )
+    .await?;
+    Ok(Json(json!({ "items": items })))
+}
+
+/// Все беседы пользователя с `peer`, `unread` и `last_message`.
+///
+/// Скрытые этим пользователем сообщения не попадают ни в `last_message`,
+/// ни в `unread`. При `respect_hidden` скрытые через
+/// `DELETE /api/v1/conversations/{id}` беседы не попадают в список; админ
+/// вызывает с `false` и видит всё. Используется в `GET /api/v1/conversations`
+/// и в админском `GET /api/v1/admin/users/{id}/conversations`.
+pub(crate) async fn conversations_for_user(
+    pool: &SqlitePool,
+    storage: &Storage,
+    user_id: &str,
+    request_id: &RequestId,
+    online: impl Fn(&str) -> bool,
+    respect_hidden: bool,
+) -> Result<Vec<Conversation>, AppError> {
+    let hidden_filter = if respect_hidden {
+        " AND NOT EXISTS (SELECT 1 FROM conversation_hidden h \
+          WHERE h.conversation_id = c.id AND h.user_id = ?)"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "{CONVERSATION_SELECT} \
+         WHERE EXISTS (SELECT 1 FROM conversation_members me \
+                       WHERE me.conversation_id = c.id AND me.user_id = ?){hidden_filter} \
+         ORDER BY c.updated_at DESC, c.id DESC"
+    );
+    let mut query = sqlx::query_as::<_, ConversationRow>(&sql)
+        .bind(user_id)
+        .bind(user_id);
+    if respect_hidden {
+        query = query.bind(user_id);
+    }
+    let rows: Vec<ConversationRow> = query
+        .fetch_all(pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "list conversations"))?;
+
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let last_message = fetch_last_message(pool, storage, &row.id, user_id, request_id).await?;
+        let unread = unread_count(pool, &row.id, user_id, request_id).await?;
+        let online = online(&row.peer_id);
+        items.push(row.into_conversation(last_message, unread, online));
+    }
+    Ok(items)
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateConversationRequest {
+    #[serde(default)]
+    peer_id: Option<String>,
+    #[serde(default)]
+    peer_email: Option<String>,
+}
+
+/// `POST /api/v1/conversations`
+async fn create_conversation(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ApiJson(request): ApiJson<CreateConversationRequest>,
+) -> Result<Response, AppError> {
+    let request_id = &auth.request_id;
+    let peer_id = request
+        .peer_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let peer_email = request
+        .peer_email
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let peer = if let Some(peer_id) = peer_id {
+        sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE id = ?")
+            .bind(peer_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|err| db_error(err, request_id, "conversation peer by id"))?
+    } else if let Some(peer_email) = peer_email {
+        let email = peer_email.to_lowercase();
+        if !(3..=MAX_EMAIL).contains(&email.len()) {
+            return Err(AppError::validation_failed(request_id.clone()));
+        }
+        sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE email = ?")
+            .bind(&email)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|err| db_error(err, request_id, "conversation peer by email"))?
+    } else {
+        return Err(AppError::validation_failed(request_id.clone()));
+    };
+
+    let Some(peer_id) = peer else {
+        return Err(AppError::not_found(request_id.clone()));
+    };
+    if peer_id == auth.user.id {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+
+    let direct_key = direct_key(&auth.user.id, &peer_id);
+    let now = now_ms();
+    let new_id = new_ulid();
+
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|err| db_error(err, request_id, "conversation begin"))?;
+
+    let inserted = sqlx::query(
+        "INSERT INTO conversations (id, kind, direct_key, created_at, updated_at) \
+         VALUES (?, 'direct', ?, ?, ?)",
+    )
+    .bind(&new_id)
+    .bind(&direct_key)
+    .bind(now)
+    .bind(now)
+    .execute(&mut *tx)
+    .await;
+
+    let (conversation_id, created) = match inserted {
+        Ok(_) => {
+            for member in [&auth.user.id, &peer_id] {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO conversation_members (conversation_id, user_id) \
+                     VALUES (?, ?)",
+                )
+                .bind(&new_id)
+                .bind(member)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| db_error(err, request_id, "conversation member insert"))?;
+            }
+            tx.commit()
+                .await
+                .map_err(|err| db_error(err, request_id, "conversation commit"))?;
+            (new_id, true)
+        }
+        Err(err) if is_unique_violation(&err) => {
+            tx.rollback()
+                .await
+                .map_err(|err| db_error(err, request_id, "conversation rollback"))?;
+            let existing: Option<String> =
+                sqlx::query_scalar("SELECT id FROM conversations WHERE direct_key = ?")
+                    .bind(&direct_key)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .map_err(|err| db_error(err, request_id, "conversation existing"))?;
+            let Some(existing) = existing else {
+                return Err(AppError::internal(request_id.clone()));
+            };
+            (existing, false)
+        }
+        Err(err) => return Err(db_error(err, request_id, "conversation insert")),
+    };
+
+    let row: Option<ConversationRow> = sqlx::query_as(&format!(
+        "{CONVERSATION_SELECT} WHERE c.id = ? AND EXISTS (SELECT 1 FROM conversation_members me \
+         WHERE me.conversation_id = c.id AND me.user_id = ?)"
+    ))
+    .bind(&auth.user.id)
+    .bind(&conversation_id)
+    .bind(&auth.user.id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "conversation load"))?;
+
+    let Some(row) = row else {
+        return Err(AppError::internal(request_id.clone()));
+    };
+    let last_message = fetch_last_message(
+        &state.pool,
+        &state.storage,
+        &row.id,
+        &auth.user.id,
+        request_id,
+    )
+    .await?;
+    let unread = unread_count(&state.pool, &row.id, &auth.user.id, request_id).await?;
+    let online = state.hub.is_online(&row.peer_id);
+    let conversation = row.into_conversation(last_message, unread, online);
+
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(json!({ "conversation": conversation }))).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct MessagesQuery {
+    #[serde(default)]
+    before: Option<String>,
+    #[serde(default)]
+    after: Option<String>,
+    #[serde(default)]
+    limit: Option<String>,
+}
+
+/// `GET /api/v1/conversations/{id}/messages`
+async fn list_messages(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(conversation_id): Path<String>,
+    Query(query): Query<MessagesQuery>,
+) -> Result<Json<Value>, AppError> {
+    let request_id = &auth.request_id;
+    let limit = match query.limit.as_deref() {
+        None => DEFAULT_LIMIT,
+        Some(raw) => {
+            let parsed = raw
+                .parse::<i64>()
+                .map_err(|_| AppError::limit_out_of_range(request_id.clone()))?;
+            if !(1..=MAX_LIMIT).contains(&parsed) {
+                return Err(AppError::limit_out_of_range(request_id.clone()));
+            }
+            parsed
+        }
+    };
+
+    if query.before.is_some() && query.after.is_some() {
+        return Err(AppError::invalid_cursor(request_id.clone()));
+    }
+    let before = query
+        .before
+        .as_deref()
+        .map(|raw| parse_cursor(raw, request_id))
+        .transpose()?;
+    let after = query
+        .after
+        .as_deref()
+        .map(|raw| parse_cursor(raw, request_id))
+        .transpose()?;
+
+    ensure_member(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
+
+    let fetch = limit + 1;
+    let mut rows: Vec<MessageRow> = match (before.as_deref(), after.as_deref()) {
+        (Some(cursor), None) => sqlx::query_as(&format!(
+            "{MESSAGE_SELECT} WHERE messages.conversation_id = ? AND messages.id < ? \
+             AND NOT EXISTS (SELECT 1 FROM message_hidden h \
+                             WHERE h.message_id = messages.id AND h.user_id = ?) \
+             ORDER BY messages.id DESC LIMIT ?"
+        ))
+        .bind(&conversation_id)
+        .bind(cursor)
+        .bind(&auth.user.id)
+        .bind(fetch)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "messages before"))?,
+        (None, Some(cursor)) => sqlx::query_as(&format!(
+            "{MESSAGE_SELECT} WHERE messages.conversation_id = ? AND messages.id > ? \
+             AND NOT EXISTS (SELECT 1 FROM message_hidden h \
+                             WHERE h.message_id = messages.id AND h.user_id = ?) \
+             ORDER BY messages.id ASC LIMIT ?"
+        ))
+        .bind(&conversation_id)
+        .bind(cursor)
+        .bind(&auth.user.id)
+        .bind(fetch)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "messages after"))?,
+        _ => sqlx::query_as(&format!(
+            "{MESSAGE_SELECT} WHERE messages.conversation_id = ? \
+             AND NOT EXISTS (SELECT 1 FROM message_hidden h \
+                             WHERE h.message_id = messages.id AND h.user_id = ?) \
+             ORDER BY messages.id DESC LIMIT ?"
+        ))
+        .bind(&conversation_id)
+        .bind(&auth.user.id)
+        .bind(fetch)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "messages latest"))?,
+    };
+
+    let has_more = rows.len() as i64 > limit;
+    if has_more {
+        rows.truncate(limit as usize);
+    }
+    if after.is_none() {
+        rows.reverse();
+    }
+
+    let mut items: Vec<Message> = Vec::with_capacity(rows.len());
+    for row in rows {
+        items.push(Message::from_row(&state.storage, row).await);
+    }
+    Ok(Json(json!({ "items": items, "has_more": has_more })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SendMessageRequest {
+    client_id: String,
+    body: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    attachment_id: Option<String>,
+}
+
+const ATTACHMENT_LOOKUP_SELECT: &str = "SELECT a.id AS id, a.name AS name, a.mime AS mime, \
+     a.size AS size, a.kind AS kind, a.width AS width, a.height AS height, \
+     a.duration_ms AS duration_ms, a.blob_sha AS blob_sha, a.owner_id AS owner_id, \
+     a.message_id AS message_id, b.sha256 AS blob_present, t.sha256 AS thumb_present \
+     FROM attachments a \
+     LEFT JOIN blobs b ON b.sha256 = a.blob_sha \
+     LEFT JOIN thumbs t ON t.sha256 = a.blob_sha";
+
+/// Вложение, выбранное для привязки к новому сообщению.
+#[derive(Debug, FromRow)]
+struct AttachmentLookup {
+    id: String,
+    name: String,
+    mime: String,
+    size: i64,
+    kind: String,
+    width: Option<i64>,
+    height: Option<i64>,
+    duration_ms: Option<i64>,
+    blob_sha: String,
+    owner_id: String,
+    message_id: Option<String>,
+    blob_present: Option<String>,
+    thumb_present: Option<String>,
+}
+
+impl AttachmentLookup {
+    async fn into_attachment(self, storage: &Storage) -> Attachment {
+        let file_exists = storage.blob_exists(&self.blob_sha).await;
+        Attachment::from_parts(
+            AttachmentData {
+                id: self.id,
+                name: self.name,
+                mime: self.mime,
+                size: self.size,
+                kind: self.kind,
+                width: self.width,
+                height: self.height,
+                duration_ms: self.duration_ms,
+                blob_sha: self.blob_sha,
+            },
+            self.blob_present.is_some(),
+            self.thumb_present.is_some(),
+            file_exists,
+        )
+    }
+}
+
+/// `POST /api/v1/conversations/{id}/messages`
+async fn send_message(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(conversation_id): Path<String>,
+    ApiJson(request): ApiJson<SendMessageRequest>,
+) -> Result<Response, AppError> {
+    let request_id = &auth.request_id;
+
+    if request.body.len() > MAX_REQUEST_BODY {
+        return Err(AppError::payload_too_large(request_id.clone()));
+    }
+    if !is_ulid(&request.client_id) {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+    let explicit_kind = match request.kind.as_deref() {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_KIND_LEN {
+                return Err(AppError::validation_failed(request_id.clone()));
+            }
+            Some(trimmed)
+        }
+    };
+
+    ensure_member(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
+
+    if let Some(existing) = find_by_client_id(&state.pool, &request.client_id, request_id).await? {
+        if existing.conversation_id != conversation_id {
+            return Err(AppError::validation_failed(request_id.clone()));
+        }
+        let message = Message::from_row(&state.storage, existing).await;
+        return Ok((StatusCode::OK, Json(json!({ "message": message }))).into_response());
+    }
+
+    let attachment = match request.attachment_id.as_deref() {
+        None => None,
+        Some(attachment_id) => {
+            let row: Option<AttachmentLookup> =
+                sqlx::query_as(&format!("{ATTACHMENT_LOOKUP_SELECT} WHERE a.id = ?"))
+                    .bind(attachment_id)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .map_err(|err| db_error(err, request_id, "message attachment"))?;
+            let Some(row) = row else {
+                return Err(AppError::validation_failed(request_id.clone()));
+            };
+            if row.owner_id != auth.user.id || row.message_id.is_some() {
+                return Err(AppError::validation_failed(request_id.clone()));
+            }
+            Some(row.into_attachment(&state.storage).await)
+        }
+    };
+
+    let kind = match (explicit_kind, attachment.as_ref()) {
+        (Some(kind), _) if kind != "text" => kind.to_string(),
+        (_, Some(attachment)) => attachment.kind().to_string(),
+        _ => "text".to_string(),
+    };
+
+    let body_bytes = if attachment.is_some() {
+        // Подпись к вложению: обычный текст, может быть пустой.
+        if request.body.len() > MAX_TEXT_BODY {
+            return Err(AppError::validation_failed(request_id.clone()));
+        }
+        request.body.as_bytes().to_vec()
+    } else if kind == "text" {
+        if request.body.is_empty() || request.body.len() > MAX_TEXT_BODY {
+            return Err(AppError::validation_failed(request_id.clone()));
+        }
+        request.body.as_bytes().to_vec()
+    } else {
+        if request.body.is_empty() {
+            return Err(AppError::validation_failed(request_id.clone()));
+        }
+        STANDARD
+            .decode(&request.body)
+            .map_err(|_| AppError::validation_failed(request_id.clone()))?
+    };
+
+    let recipient: Option<(Option<i64>, bool)> = sqlx::query_as(
+        "SELECT u.deleted_at, u.disabled FROM conversation_members cm \
+         JOIN users u ON u.id = cm.user_id \
+         WHERE cm.conversation_id = ? AND cm.user_id <> ? LIMIT 1",
+    )
+    .bind(&conversation_id)
+    .bind(&auth.user.id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "message recipient"))?;
+
+    let Some((recipient_deleted, recipient_disabled)) = recipient else {
+        return Err(AppError::not_found(request_id.clone()));
+    };
+    let recipient_id: Option<String> = sqlx::query_scalar(
+        "SELECT user_id FROM conversation_members WHERE conversation_id = ? AND user_id <> ? LIMIT 1",
+    )
+    .bind(&conversation_id)
+    .bind(&auth.user.id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "message recipient id"))?;
+
+    let now = now_ms();
+    let fail_reason = if recipient_deleted.is_some() {
+        Some("recipient_deleted")
+    } else if recipient_disabled {
+        Some("recipient_disabled")
+    } else {
+        None
+    };
+
+    let message_id = new_ulid();
+    let padding = message_padding(state.config.pad_bucket, body_bytes.len());
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|err| db_error(err, request_id, "message begin"))?;
+
+    let inserted = sqlx::query(
+        "INSERT INTO messages (id, conversation_id, sender_id, kind, body, client_id, sent_at, \
+         failed_at, fail_reason, padding) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&message_id)
+    .bind(&conversation_id)
+    .bind(&auth.user.id)
+    .bind(&kind)
+    .bind(&body_bytes)
+    .bind(&request.client_id)
+    .bind(now)
+    .bind(fail_reason.map(|_| now))
+    .bind(fail_reason)
+    .bind(padding.as_deref())
+    .execute(&mut *tx)
+    .await;
+
+    let message = match inserted {
+        Ok(_) => {
+            // Новое сообщение возвращает беседу в список и отправителю, и
+            // получателю, даже если кто-то из них её скрывал.
+            sqlx::query(
+                "DELETE FROM conversation_hidden \
+                 WHERE conversation_id = ? AND user_id IN (?, ?)",
+            )
+            .bind(&conversation_id)
+            .bind(&auth.user.id)
+            .bind(recipient_id.as_deref())
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| db_error(err, request_id, "conversation unhide"))?;
+
+            if let Some(attachment) = attachment.as_ref() {
+                let bound = sqlx::query(
+                    "UPDATE attachments SET message_id = ? \
+                     WHERE id = ? AND message_id IS NULL AND owner_id = ?",
+                )
+                .bind(&message_id)
+                .bind(attachment.id())
+                .bind(&auth.user.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| db_error(err, request_id, "message attachment bind"))?
+                .rows_affected();
+                if bound != 1 {
+                    tx.rollback()
+                        .await
+                        .map_err(|err| db_error(err, request_id, "message attachment rollback"))?;
+                    return Err(AppError::validation_failed(request_id.clone()));
+                }
+            }
+            sqlx::query("UPDATE conversations SET updated_at = ? WHERE id = ?")
+                .bind(now)
+                .bind(&conversation_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| db_error(err, request_id, "message conversation touch"))?;
+            tx.commit()
+                .await
+                .map_err(|err| db_error(err, request_id, "message commit"))?;
+            Message {
+                id: message_id,
+                conversation_id: conversation_id.clone(),
+                sender_id: auth.user.id.clone(),
+                kind: kind.clone(),
+                body: Some(request.body.clone()),
+                padding: padding.as_deref().map(|bytes| STANDARD.encode(bytes)),
+                client_id: request.client_id.clone(),
+                status: if fail_reason.is_some() {
+                    "failed"
+                } else {
+                    "sent"
+                },
+                sent_at: now,
+                delivered_at: None,
+                read_at: None,
+                failed_at: fail_reason.map(|_| now),
+                fail_reason: fail_reason.map(str::to_string),
+                deleted: false,
+                attachment,
+            }
+        }
+        Err(err) if is_unique_violation(&err) => {
+            tx.rollback()
+                .await
+                .map_err(|err| db_error(err, request_id, "message rollback"))?;
+            let Some(existing) =
+                find_by_client_id(&state.pool, &request.client_id, request_id).await?
+            else {
+                return Err(AppError::internal(request_id.clone()));
+            };
+            if existing.conversation_id != conversation_id {
+                return Err(AppError::validation_failed(request_id.clone()));
+            }
+            let message = Message::from_row(&state.storage, existing).await;
+            return Ok((StatusCode::OK, Json(json!({ "message": message }))).into_response());
+        }
+        Err(err) => return Err(db_error(err, request_id, "message insert")),
+    };
+
+    let frame = json!({ "t": "message.new", "message": message }).to_string();
+    state.hub.send_to(&auth.user.id, &frame);
+    if let Some(recipient_id) = recipient_id.as_deref() {
+        state.hub.send_to(recipient_id, &frame);
+    }
+    if let Some(reason) = message.fail_reason.as_deref() {
+        let failed = json!({
+            "t": "message.failed",
+            "conversation_id": message.conversation_id,
+            "id": message.id,
+            "reason": reason,
+        })
+        .to_string();
+        state.hub.send_to(&auth.user.id, &failed);
+    }
+
+    Ok((StatusCode::CREATED, Json(json!({ "message": message }))).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct ReadRequest {
+    up_to: String,
+}
+
+/// `POST /api/v1/conversations/{id}/read`
+async fn mark_read(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(conversation_id): Path<String>,
+    ApiJson(request): ApiJson<ReadRequest>,
+) -> Result<Response, AppError> {
+    let request_id = &auth.request_id;
+    let up_to = parse_cursor(&request.up_to, request_id)?;
+
+    ensure_member(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
+
+    let exists: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM messages WHERE id = ? AND conversation_id = ?")
+            .bind(&up_to)
+            .bind(&conversation_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|err| db_error(err, request_id, "read message lookup"))?;
+    if exists.is_none() {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+
+    let now = now_ms();
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|err| db_error(err, request_id, "read begin"))?;
+
+    sqlx::query(
+        "UPDATE messages SET read_at = ? \
+         WHERE conversation_id = ? AND sender_id <> ? AND id <= ? AND read_at IS NULL",
+    )
+    .bind(now)
+    .bind(&conversation_id)
+    .bind(&auth.user.id)
+    .bind(&up_to)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| db_error(err, request_id, "read messages"))?;
+
+    let advanced = sqlx::query(
+        "UPDATE conversation_members SET last_read_id = ? \
+         WHERE conversation_id = ? AND user_id = ? \
+         AND (last_read_id IS NULL OR last_read_id < ?)",
+    )
+    .bind(&up_to)
+    .bind(&conversation_id)
+    .bind(&auth.user.id)
+    .bind(&up_to)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| db_error(err, request_id, "read member"))?
+    .rows_affected();
+
+    tx.commit()
+        .await
+        .map_err(|err| db_error(err, request_id, "read commit"))?;
+
+    if advanced > 0 {
+        let frame = json!({
+            "t": "message.read",
+            "conversation_id": conversation_id,
+            "up_to": up_to,
+        })
+        .to_string();
+        let peers: Vec<String> = sqlx::query_scalar(
+            "SELECT user_id FROM conversation_members WHERE conversation_id = ? AND user_id <> ?",
+        )
+        .bind(&conversation_id)
+        .bind(&auth.user.id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "read peers"))?;
+        for peer in peers {
+            state.hub.send_to(&peer, &frame);
+        }
+    }
+
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `DELETE /api/v1/conversations/{id}`
+///
+/// Скрывает беседу только у текущего пользователя: идемпотентная строка в
+/// `conversation_hidden`. Членство и сообщения не трогаются. Не участник
+/// получает 404.
+async fn hide_conversation(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(conversation_id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    let request_id = &auth.request_id;
+    ensure_member(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
+
+    let now = now_ms();
+    sqlx::query(
+        "INSERT OR IGNORE INTO conversation_hidden (conversation_id, user_id, hidden_at) \
+         VALUES (?, ?, ?)",
+    )
+    .bind(&conversation_id)
+    .bind(&auth.user.id)
+    .bind(now)
+    .execute(&state.pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "conversation hide"))?;
+
+    audit::record(
+        &state.pool,
+        Some(&auth.user.id),
+        "conversation.hidden",
+        "ok",
+        Some(&conversation_id),
+        Some(&auth.ip),
+        now,
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteScope {
+    Me,
+    All,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteMessageRequest {
+    scope: String,
+}
+
+/// `DELETE /api/v1/messages/{id}`
+///
+/// `me` — скрыть сообщение только у себя (идемпотентная строка в
+/// `message_hidden`). `all` — пометить удалённым для всех; текст в БД
+/// остаётся, меняются только `deleted_at` и `deleted_by`. Повторный вызов
+/// тоже отдаёт 204.
+async fn delete_message(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(message_id): Path<String>,
+    ApiJson(request): ApiJson<DeleteMessageRequest>,
+) -> Result<StatusCode, AppError> {
+    let request_id = &auth.request_id;
+    let scope = match request.scope.as_str() {
+        "me" => DeleteScope::Me,
+        "all" => DeleteScope::All,
+        _ => return Err(AppError::validation_failed(request_id.clone())),
+    };
+
+    let row: Option<(String, String, Option<i64>)> =
+        sqlx::query_as("SELECT conversation_id, sender_id, deleted_at FROM messages WHERE id = ?")
+            .bind(&message_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|err| db_error(err, request_id, "message lookup"))?;
+
+    let Some((conversation_id, sender_id, deleted_at)) = row else {
+        return Err(AppError::not_found(request_id.clone()));
+    };
+
+    let is_admin = auth.user.role == "admin";
+    let membership: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?",
+    )
+    .bind(&conversation_id)
+    .bind(&auth.user.id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "message membership"))?;
+    let is_member = membership.is_some();
+
+    // Админ может удалить чужое сообщение «для всех» без членства в беседе;
+    // во всех остальных случаях посторонний получает 404.
+    if !is_member && !(is_admin && scope == DeleteScope::All) {
+        return Err(AppError::not_found(request_id.clone()));
+    }
+
+    let now = now_ms();
+    match scope {
+        DeleteScope::Me => {
+            sqlx::query(
+                "INSERT OR IGNORE INTO message_hidden (message_id, user_id, hidden_at) \
+                 VALUES (?, ?, ?)",
+            )
+            .bind(&message_id)
+            .bind(&auth.user.id)
+            .bind(now)
+            .execute(&state.pool)
+            .await
+            .map_err(|err| db_error(err, request_id, "message hide"))?;
+        }
+        DeleteScope::All => {
+            if !is_admin && sender_id != auth.user.id {
+                return Err(AppError::forbidden(request_id.clone()));
+            }
+            if deleted_at.is_none() {
+                sqlx::query(
+                    "UPDATE messages SET deleted_at = ?, deleted_by = ? \
+                     WHERE id = ? AND deleted_at IS NULL",
+                )
+                .bind(now)
+                .bind(&auth.user.id)
+                .bind(&message_id)
+                .execute(&state.pool)
+                .await
+                .map_err(|err| db_error(err, request_id, "message delete"))?;
+            }
+        }
+    }
+
+    audit::record(
+        &state.pool,
+        Some(&auth.user.id),
+        "message.deleted",
+        "ok",
+        Some(&message_id),
+        Some(&auth.ip),
+        now,
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn ensure_member(
+    pool: &SqlitePool,
+    conversation_id: &str,
+    user_id: &str,
+    request_id: &RequestId,
+) -> Result<(), AppError> {
+    let member: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?",
+    )
+    .bind(conversation_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "membership lookup"))?;
+    if member.is_none() {
+        return Err(AppError::not_found(request_id.clone()));
+    }
+    Ok(())
+}
+
+async fn fetch_last_message(
+    pool: &SqlitePool,
+    storage: &Storage,
+    conversation_id: &str,
+    user_id: &str,
+    request_id: &RequestId,
+) -> Result<Option<Message>, AppError> {
+    let row: Option<MessageRow> = sqlx::query_as(&format!(
+        "{MESSAGE_SELECT} WHERE messages.conversation_id = ? \
+         AND NOT EXISTS (SELECT 1 FROM message_hidden h \
+                         WHERE h.message_id = messages.id AND h.user_id = ?) \
+         ORDER BY messages.id DESC LIMIT 1"
+    ))
+    .bind(conversation_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "last message"))?;
+    match row {
+        Some(row) => Ok(Some(Message::from_row(storage, row).await)),
+        None => Ok(None),
+    }
+}
+
+pub(crate) async fn unread_count(
+    pool: &SqlitePool,
+    conversation_id: &str,
+    user_id: &str,
+    request_id: &RequestId,
+) -> Result<i64, AppError> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM messages \
+         WHERE conversation_id = ? AND sender_id <> ? AND read_at IS NULL \
+         AND deleted_at IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM message_hidden h \
+                         WHERE h.message_id = messages.id AND h.user_id = ?)",
+    )
+    .bind(conversation_id)
+    .bind(user_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "unread count"))
+}
+
+/// Вложение сообщения для админской выдачи.
+pub(crate) async fn attachment_for_message(
+    pool: &SqlitePool,
+    storage: &Storage,
+    message_id: &str,
+) -> Result<Option<Attachment>, sqlx::Error> {
+    let row: Option<AttachmentLookup> = sqlx::query_as(&format!(
+        "{ATTACHMENT_LOOKUP_SELECT} WHERE a.message_id = ? ORDER BY a.id LIMIT 1"
+    ))
+    .bind(message_id)
+    .fetch_optional(pool)
+    .await?;
+    match row {
+        Some(row) => Ok(Some(row.into_attachment(storage).await)),
+        None => Ok(None),
+    }
+}
+
+async fn find_by_client_id(
+    pool: &SqlitePool,
+    client_id: &str,
+    request_id: &RequestId,
+) -> Result<Option<MessageRow>, AppError> {
+    sqlx::query_as(&format!("{MESSAGE_SELECT} WHERE messages.client_id = ?"))
+        .bind(client_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "message by client id"))
+}
+
+fn direct_key(a: &str, b: &str) -> String {
+    if a <= b {
+        format!("{a}:{b}")
+    } else {
+        format!("{b}:{a}")
+    }
+}
+
+fn parse_cursor(raw: &str, request_id: &RequestId) -> Result<String, AppError> {
+    if is_ulid(raw) {
+        Ok(raw.to_string())
+    } else {
+        Err(AppError::invalid_cursor(request_id.clone()))
+    }
+}
+
+fn is_ulid(value: &str) -> bool {
+    value.len() == ULID_LEN && Ulid::from_string(value).is_ok()
+}
+
+/// Монотонный ULID: `id` — курсор пагинации, порядок строк обязан совпадать
+/// с порядком вставки даже внутри одной миллисекунды.
+fn new_ulid() -> String {
+    static GENERATOR: OnceLock<Mutex<Generator>> = OnceLock::new();
+    let mutex = GENERATOR.get_or_init(|| Mutex::new(Generator::new()));
+    let mut generator = mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    generator
+        .generate()
+        .map_or_else(|_| Ulid::new().to_string(), |ulid| ulid.to_string())
+}
+
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db) if db.is_unique_violation())
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as i64)
+}
+
+fn db_error(err: sqlx::Error, request_id: &RequestId, context: &'static str) -> AppError {
+    tracing::error!(error = %err, context, "database error");
+    AppError::internal(request_id.clone())
+}

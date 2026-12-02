@@ -1,0 +1,7 @@
+{
+  "name": "messenger",
+  "private": true,
+  "scripts": {
+    "check:ipc": "node scripts/check-ipc.mjs"
+  }
+}

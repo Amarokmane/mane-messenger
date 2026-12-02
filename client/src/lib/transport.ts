@@ -1,0 +1,606 @@
+import { listen } from '@tauri-apps/api/event';
+import { convertFileSrc } from '@tauri-apps/api/core';
+import type {
+  AttachmentDto,
+  ConnectionState,
+  ContactCode,
+  ConversationDto,
+  MessageDto,
+  MessagePage,
+  StreamEvent,
+  UserDto,
+} from './api-types';
+import type {
+  AdminAuditResponse,
+  AdminBlobsResponse,
+  AdminInvite,
+  AdminInvitesResponse,
+  AdminSessionsResponse,
+  AdminStats,
+  AdminUploadsResponse,
+  AdminUsersResponse,
+  ResetToken,
+} from './admin/types';
+import { hasTauriBridge, invoke } from './ipc';
+import type { AuthConfig, AuthSession, SettingsView, User } from './types';
+import { WebTransport } from './web-transport';
+
+/**
+ * Единственный путь UI к ядру. Компоненты и сторы не вызывают invoke/fetch сами.
+ * В Tauri методы уходят в Rust-команды, в браузере — в HTTP/WebSocket того же origin.
+ */
+
+interface ItemsResponse<T> {
+  items: T[];
+}
+
+export interface PageOptions {
+  before?: string;
+  after?: string;
+  limit?: number;
+}
+
+/** Контракт §6: «у себя» скрывает только у текущего пользователя, «у всех» — у обоих. */
+export type DeleteScope = 'me' | 'all';
+
+export interface AuthRegisterInput {
+  email: string;
+  displayName: string;
+  password: string;
+  code?: string;
+}
+
+/** `PATCH /api/v1/me`: отсутствующее поле не меняется (контракт §5). */
+export interface ProfileUpdate {
+  displayName?: string;
+  username?: string;
+}
+
+/** Контракт §6 / SPEC-FILES §5: вложение в ответе `complete` и в сообщении. */
+export type { AttachmentDto } from './api-types';
+
+/** Прогресс чанковой загрузки: `sent`/`total` в байтах. */
+export type UploadProgressHandler = (sent: number, total: number) => void;
+
+export interface Transport {
+  // auth
+  authConfig(): Promise<AuthConfig>;
+  authLogin(email: string, password: string): Promise<User>;
+  authRegister(input: AuthRegisterInput): Promise<User>;
+  authMe(): Promise<User>;
+  updateMe(input: ProfileUpdate): Promise<User>;
+  authRestore(): Promise<User | null>;
+  authLogout(): Promise<void>;
+  authSessions(): Promise<AuthSession[]>;
+  authSessionRevoke(sessionId: string): Promise<void>;
+  authPasswordChange(currentPassword: string, newPassword: string): Promise<void>;
+
+  // settings
+  settingsGet(): Promise<SettingsView>;
+  settingsSetServerUrl(url: string): Promise<SettingsView>;
+
+  // chat
+  listConversations(): Promise<ConversationDto[]>;
+  openConversation(peer: string): Promise<ConversationDto>;
+  pageMessages(conversationId: string, options?: PageOptions): Promise<MessagePage>;
+  sendMessage(conversationId: string, body: string, attachmentId?: string): Promise<MessageDto>;
+  markRead(conversationId: string, upTo: string): Promise<void>;
+  deleteConversation(conversationId: string): Promise<void>;
+  deleteMessage(messageId: string, scope: DeleteScope): Promise<void>;
+  sendDelivered(ids: string[]): Promise<void>;
+  sendTyping(conversationId: string): Promise<void>;
+  uploadAvatar(bytes: Uint8Array, contentType: string): Promise<string | null>;
+
+  // files (SPEC-FILES §4, §8)
+  uploadAttachment(file: File, onProgress?: UploadProgressHandler): Promise<AttachmentDto>;
+  attachmentPath(sha: string): Promise<string | null>;
+  attachmentDownload(sha: string): Promise<unknown>;
+  attachmentOpen(sha: string): Promise<unknown>;
+  attachmentSaveAs(sha: string, dest?: string | null): Promise<unknown>;
+  attachmentSave(sha: string, name: string): Promise<string | null>;
+  blobUrl(sha: string): string | Promise<string | null>;
+  thumbUrl(sha: string): string | Promise<string | null>;
+  searchUsers(query: string): Promise<UserDto[]>;
+  createContactCode(): Promise<ContactCode>;
+  resolveContactCode(code: string): Promise<UserDto>;
+
+  // admin
+  adminUsers(query: string, before: string | null, limit: number): Promise<AdminUsersResponse>;
+  adminUserDisable(userId: string, disabled: boolean, confirmPassword: string): Promise<void>;
+  adminUserResetPassword(userId: string, confirmPassword: string): Promise<ResetToken>;
+  adminUserDelete(userId: string, confirmEmail: string, confirmPassword: string): Promise<void>;
+  adminSessions(): Promise<AdminSessionsResponse>;
+  adminSessionRevoke(sessionId: string, confirmPassword: string): Promise<void>;
+  adminUserConversations(userId: string): Promise<ConversationDto[]>;
+  adminConversationMessages(
+    conversationId: string,
+    before?: string,
+    limit?: number,
+  ): Promise<MessagePage>;
+  adminInvites(): Promise<AdminInvitesResponse>;
+  adminInviteCreate(confirmPassword: string): Promise<AdminInvite>;
+  adminStats(): Promise<AdminStats>;
+  adminAudit(before: string | null, limit: number): Promise<AdminAuditResponse>;
+  adminBlobs(before: string | null, limit: number): Promise<AdminBlobsResponse>;
+  adminBlobDelete(sha: string, confirmPassword: string): Promise<void>;
+  adminUploads(): Promise<AdminUploadsResponse>;
+  adminUploadCancel(id: string, confirmPassword: string): Promise<void>;
+
+  // stream
+  streamStart(): Promise<ConnectionState>;
+  streamStop(): Promise<void>;
+  onEvent(handler: (event: StreamEvent) => void): () => void;
+  onState(handler: (state: ConnectionState) => void): () => void;
+}
+
+function itemsOf<T>(raw: ItemsResponse<T> | T[] | null | undefined): T[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw;
+  return Array.isArray(raw.items) ? raw.items : [];
+}
+
+function unwrap<T>(raw: T | { [key: string]: unknown }, key: string): T {
+  if (raw && typeof raw === 'object' && key in raw) {
+    return (raw as Record<string, T>)[key];
+  }
+
+  return raw as T;
+}
+
+function parsePayload<T>(payload: unknown): T | null {
+  if (typeof payload === 'string') {
+    try {
+      return JSON.parse(payload) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  if (payload && typeof payload === 'object') return payload as T;
+  return null;
+}
+
+const CONNECTION_STATES: ConnectionState[] = [
+  'disconnected',
+  'connecting',
+  'online',
+  'reconnecting',
+  'offline',
+];
+
+function stateOf(payload: unknown): ConnectionState | null {
+  const parsed = parsePayload<{ state?: unknown } | string>(payload);
+  const value = typeof parsed === 'string' ? parsed : parsed?.state;
+
+  return typeof value === 'string' && CONNECTION_STATES.includes(value as ConnectionState)
+    ? (value as ConnectionState)
+    : null;
+}
+
+/** base64 для запасного пути: файл выбран в webview, пути на диске нет. */
+function toBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
+  }
+  return btoa(binary);
+}
+
+/** Сервер отдаёт `blob_sha`; UI адресует файл по `sha`. */
+function withSha(raw: AttachmentDto): AttachmentDto {
+  return { ...raw, sha: raw.sha ?? raw.blob_sha };
+}
+
+/** Подписка на событие окна; возвращает функцию отписки. Без Tauri — no-op. */
+function subscribe<T>(event: string, handler: (payload: T) => void): () => void {
+  let unlisten: (() => void) | null = null;
+  let cancelled = false;
+
+  try {
+    void listen<T>(event, (message) => handler(message.payload))
+      .then((stop) => {
+        if (cancelled) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {
+        // Событий нет — приложение продолжает работать на командах.
+      });
+  } catch {
+    // Мост событий недоступен (браузер, тесты).
+  }
+
+  return () => {
+    cancelled = true;
+    unlisten?.();
+  };
+}
+
+class TauriTransport implements Transport {
+  authConfig(): Promise<AuthConfig> {
+    return invoke<AuthConfig>('auth_config');
+  }
+
+  authLogin(email: string, password: string): Promise<User> {
+    return invoke<User>('auth_login', { email, password });
+  }
+
+  authRegister(input: AuthRegisterInput): Promise<User> {
+    return invoke<User>('auth_register', {
+      email: input.email.trim(),
+      password: input.password,
+      displayName: input.displayName.trim(),
+      code: input.code?.trim() || undefined,
+    });
+  }
+
+  authMe(): Promise<User> {
+    return invoke<User>('auth_me');
+  }
+
+  updateMe(input: ProfileUpdate): Promise<User> {
+    return invoke<User>('me_update', {
+      displayName: input.displayName ?? null,
+      username: input.username ?? null,
+    });
+  }
+
+  authRestore(): Promise<User | null> {
+    return invoke<User | null>('auth_restore');
+  }
+
+  async authLogout(): Promise<void> {
+    await invoke<null>('auth_logout');
+  }
+
+  async authSessions(): Promise<AuthSession[]> {
+    const raw = await invoke<ItemsResponse<AuthSession> | AuthSession[]>('sessions_list');
+    return itemsOf(raw);
+  }
+
+  async authSessionRevoke(sessionId: string): Promise<void> {
+    await invoke<null>('session_revoke', { sessionId });
+  }
+
+  async authPasswordChange(currentPassword: string, newPassword: string): Promise<void> {
+    await invoke<null>('password_change', { currentPassword, newPassword });
+  }
+
+  settingsGet(): Promise<SettingsView> {
+    return invoke<SettingsView>('settings_get');
+  }
+
+  settingsSetServerUrl(url: string): Promise<SettingsView> {
+    return invoke<SettingsView>('settings_set_server_url', { url });
+  }
+
+  async listConversations(): Promise<ConversationDto[]> {
+    const raw = await invoke<ItemsResponse<ConversationDto> | ConversationDto[]>(
+      'conversations_list',
+    );
+    return itemsOf(raw);
+  }
+
+  async openConversation(peer: string): Promise<ConversationDto> {
+    const raw = await invoke<ConversationDto | { conversation: ConversationDto }>(
+      'conversation_open',
+      { peerEmail: peer },
+    );
+    return unwrap<ConversationDto>(raw, 'conversation');
+  }
+
+  async pageMessages(
+    conversationId: string,
+    options: PageOptions = {},
+  ): Promise<MessagePage> {
+    const raw = await invoke<MessagePage>('messages_page', {
+      conversationId,
+      before: options.before,
+      after: options.after,
+      limit: options.limit ?? 50,
+    });
+
+    return {
+      items: itemsOf(raw?.items),
+      has_more: raw?.has_more === true,
+    };
+  }
+
+  async sendMessage(
+    conversationId: string,
+    body: string,
+    attachmentId?: string,
+  ): Promise<MessageDto> {
+    const raw = await invoke<MessageDto | { message: MessageDto }>('message_send', {
+      conversationId,
+      text: body,
+      attachmentId: attachmentId ?? null,
+    });
+    return unwrap<MessageDto>(raw, 'message');
+  }
+
+  async markRead(conversationId: string, upTo: string): Promise<void> {
+    await invoke<null>('conversation_read', { conversationId, upTo });
+  }
+
+  async deleteConversation(conversationId: string): Promise<void> {
+    await invoke<null>('conversation_delete', { conversationId });
+  }
+
+  async deleteMessage(messageId: string, scope: DeleteScope): Promise<void> {
+    await invoke<null>('message_delete', { messageId, scope });
+  }
+
+  async sendDelivered(ids: string[]): Promise<void> {
+    await invoke<null>('stream_delivered', { ids });
+  }
+
+  async sendTyping(conversationId: string): Promise<void> {
+    await invoke<null>('stream_typing', { conversationId });
+  }
+
+  async uploadAvatar(bytes: Uint8Array, contentType: string): Promise<string | null> {
+    let binary = '';
+    const chunk = 0x8000;
+    for (let offset = 0; offset < bytes.length; offset += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
+    }
+    const raw = await invoke<{ avatar_url?: string | null } | string | null>('avatar_upload', {
+      base64: btoa(binary),
+      contentType,
+    });
+
+    if (typeof raw === 'string') return raw;
+    if (raw && typeof raw === 'object' && 'avatar_url' in raw) return raw.avatar_url ?? null;
+    return null;
+  }
+
+  async uploadAttachment(
+    file: File,
+    onProgress?: UploadProgressHandler,
+  ): Promise<AttachmentDto> {
+    let uploadId: string | null = null;
+    const stop = onProgress
+      ? subscribe<{ uploadId?: string; sent?: number; total?: number }>(
+          'upload:progress',
+          (payload) => {
+            if (typeof payload.uploadId !== 'string') return;
+            if (uploadId === null) {
+              if (payload.total !== file.size) return;
+              uploadId = payload.uploadId;
+            }
+            if (payload.uploadId !== uploadId) return;
+            onProgress(payload.sent ?? 0, payload.total ?? file.size);
+          },
+        )
+      : () => {};
+
+    try {
+      const mime = file.type || 'application/octet-stream';
+      const path = (file as File & { path?: string }).path;
+
+      if (typeof path === 'string' && path.length > 0) {
+        const raw = await invoke<AttachmentDto>('attachment_upload', {
+          path,
+          name: file.name,
+          mime,
+        });
+        return withSha(raw);
+      }
+
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const raw = await invoke<AttachmentDto>('attachment_upload_bytes', {
+        name: file.name,
+        mime,
+        base64: toBase64(bytes),
+      });
+      return withSha(raw);
+    } finally {
+      stop();
+    }
+  }
+
+  async attachmentPath(sha: string): Promise<string | null> {
+    return invoke<string | null>('attachment_path', { sha });
+  }
+
+  attachmentDownload(sha: string): Promise<string> {
+    return invoke<string>('attachment_download', { sha });
+  }
+
+  async attachmentOpen(sha: string): Promise<void> {
+    await invoke<null>('attachment_open', { sha });
+  }
+
+  async attachmentSaveAs(sha: string, dest?: string | null): Promise<void> {
+    if (!dest) throw new Error('Укажите путь для сохранения');
+    await invoke<null>('attachment_save_as', { sha, dest });
+  }
+
+  async attachmentSave(sha: string, name: string): Promise<string | null> {
+    return invoke<string | null>('attachment_save_dialog', { sha, name });
+  }
+
+  async blobUrl(sha: string): Promise<string> {
+    const path = await invoke<string>('attachment_download', { sha });
+    return convertFileSrc(path);
+  }
+
+  async thumbUrl(sha: string): Promise<string | null> {
+    try {
+      const path = await invoke<string>('attachment_thumb', { sha });
+      return convertFileSrc(path);
+    } catch {
+      return this.blobUrl(sha);
+    }
+  }
+
+  async searchUsers(query: string): Promise<UserDto[]> {
+    const raw = await invoke<ItemsResponse<UserDto> | UserDto[]>('users_search', {
+      query,
+    });
+    return itemsOf(raw);
+  }
+
+  createContactCode(): Promise<ContactCode> {
+    return invoke<ContactCode>('contact_code_create');
+  }
+
+  async resolveContactCode(code: string): Promise<UserDto> {
+    const raw = await invoke<UserDto | { user: UserDto }>('contact_code_resolve', {
+      code,
+    });
+    return unwrap<UserDto>(raw, 'user');
+  }
+
+  adminUsers(query: string, before: string | null, limit: number): Promise<AdminUsersResponse> {
+    return invoke<AdminUsersResponse>('admin_users', { query, before, limit });
+  }
+
+  async adminUserDisable(
+    userId: string,
+    disabled: boolean,
+    confirmPassword: string,
+  ): Promise<void> {
+    await invoke<null>('admin_user_disable', { userId, disabled, confirmPassword });
+  }
+
+  adminUserResetPassword(userId: string, confirmPassword: string): Promise<ResetToken> {
+    return invoke<ResetToken>('admin_user_reset_password', { userId, confirmPassword });
+  }
+
+  async adminUserDelete(
+    userId: string,
+    confirmEmail: string,
+    confirmPassword: string,
+  ): Promise<void> {
+    await invoke<null>('admin_user_delete', { userId, confirmEmail, confirmPassword });
+  }
+
+  adminSessions(): Promise<AdminSessionsResponse> {
+    return invoke<AdminSessionsResponse>('admin_sessions');
+  }
+
+  async adminSessionRevoke(sessionId: string, confirmPassword: string): Promise<void> {
+    await invoke<null>('admin_session_revoke', { sessionId, confirmPassword });
+  }
+
+  async adminUserConversations(userId: string): Promise<ConversationDto[]> {
+    const raw = await invoke<ItemsResponse<ConversationDto> | ConversationDto[]>(
+      'admin_user_conversations',
+      { userId },
+    );
+    return itemsOf(raw);
+  }
+
+  async adminConversationMessages(
+    conversationId: string,
+    before?: string,
+    limit?: number,
+  ): Promise<MessagePage> {
+    const raw = await invoke<MessagePage>('admin_conversation_messages', {
+      conversationId,
+      before: before ?? null,
+      limit: limit ?? 50,
+    });
+
+    return {
+      items: itemsOf(raw?.items),
+      has_more: raw?.has_more === true,
+    };
+  }
+
+  adminInvites(): Promise<AdminInvitesResponse> {
+    return invoke<AdminInvitesResponse>('admin_invites');
+  }
+
+  adminInviteCreate(confirmPassword: string): Promise<AdminInvite> {
+    return invoke<AdminInvite>('admin_invite_create', { confirmPassword });
+  }
+
+  adminStats(): Promise<AdminStats> {
+    return invoke<AdminStats>('admin_stats');
+  }
+
+  adminAudit(before: string | null, limit: number): Promise<AdminAuditResponse> {
+    return invoke<AdminAuditResponse>('admin_audit', { before, limit });
+  }
+
+  adminBlobs(before: string | null, limit: number): Promise<AdminBlobsResponse> {
+    return invoke<AdminBlobsResponse>('admin_blobs', { before, limit });
+  }
+
+  async adminBlobDelete(sha: string, confirmPassword: string): Promise<void> {
+    await invoke<null>('admin_blob_delete', { sha, confirmPassword });
+  }
+
+  adminUploads(): Promise<AdminUploadsResponse> {
+    return invoke<AdminUploadsResponse>('admin_uploads');
+  }
+
+  async adminUploadCancel(id: string, confirmPassword: string): Promise<void> {
+    await invoke<null>('admin_upload_cancel', { id, confirmPassword });
+  }
+
+  async streamStart(): Promise<ConnectionState> {
+    const raw = await invoke<{ state?: ConnectionState } | ConnectionState>('stream_start');
+    const value = typeof raw === 'string' ? raw : raw?.state;
+    return CONNECTION_STATES.includes(value as ConnectionState)
+      ? (value as ConnectionState)
+      : 'connecting';
+  }
+
+  async streamStop(): Promise<void> {
+    await invoke<null>('stream_stop');
+  }
+
+  onEvent(handler: (event: StreamEvent) => void): () => void {
+    const stopStream = subscribe<unknown>('stream:event', (payload) => {
+      const event = parsePayload<StreamEvent>(payload);
+      if (event && typeof event.t === 'string') handler(event);
+    });
+
+    const stopUpload = subscribe<{ uploadId?: string; sent?: number; total?: number }>(
+      'upload:progress',
+      (payload) => {
+        if (typeof payload.uploadId !== 'string') return;
+        handler({
+          t: 'upload:progress',
+          uploadId: payload.uploadId,
+          sent: payload.sent ?? 0,
+          total: payload.total ?? 0,
+        } as unknown as StreamEvent);
+      },
+    );
+
+    const stopDownload = subscribe<{ sha?: string; received?: number; total?: number }>(
+      'download:progress',
+      (payload) => {
+        if (typeof payload.sha !== 'string') return;
+        handler({
+          t: 'download:progress',
+          sha: payload.sha,
+          received: payload.received ?? 0,
+          total: payload.total ?? 0,
+        } as unknown as StreamEvent);
+      },
+    );
+
+    return () => {
+      stopStream();
+      stopUpload();
+      stopDownload();
+    };
+  }
+
+  onState(handler: (state: ConnectionState) => void): () => void {
+    return subscribe<unknown>('stream:state', (payload) => {
+      const state = stateOf(payload);
+      if (state) handler(state);
+    });
+  }
+}
+
+export const transport: Transport = hasTauriBridge()
+  ? new TauriTransport()
+  : new WebTransport();

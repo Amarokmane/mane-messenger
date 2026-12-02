@@ -1,0 +1,90 @@
+/** Форматы объектов и кадров — контракт §6, §7. Имена полей совпадают с JSON. */
+
+export type ConnectionState =
+  | 'disconnected'
+  | 'connecting'
+  | 'online'
+  | 'reconnecting'
+  | 'offline';
+
+export interface UserDto {
+  id: string;
+  email: string;
+  display_name: string;
+  username?: string | null;
+  avatar_url?: string | null;
+  online?: boolean;
+  role: 'admin' | 'user';
+  disabled: boolean;
+  deleted_at: number | null;
+  created_at: number;
+  last_seen: number | null;
+}
+
+export interface AttachmentDto {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  kind: string;
+  width: number | null;
+  height: number | null;
+  duration_ms: number | null;
+  blob_sha: string;
+  /** Дублирует `blob_sha`: UI и кэш адресуют файл по `sha`. */
+  sha?: string;
+  thumb: string | null;
+  expired: boolean;
+}
+
+export interface MessageDto {
+  id: string;
+  conversation_id: string;
+  sender_id: string;
+  kind: string;
+  /** `null` у сообщения, удалённого «у всех»: текст остаётся только в админке. */
+  body: string | null;
+  client_id: string;
+  status: 'sent' | 'delivered' | 'read' | 'failed';
+  sent_at: number;
+  delivered_at: number | null;
+  read_at: number | null;
+  failed_at: number | null;
+  fail_reason: string | null;
+  /** Контракт §6: удалено «у всех», текст скрыт в обычном API. */
+  deleted?: boolean;
+  deleted_at?: number | null;
+  deleted_by?: string | null;
+  /** Контракт §6: вложение рядом с текстом; null — обычное сообщение. */
+  attachment?: AttachmentDto | null;
+}
+
+export interface ConversationDto {
+  id: string;
+  kind: 'direct';
+  peer: UserDto;
+  last_message: MessageDto | null;
+  unread: number;
+  updated_at: number;
+}
+
+export interface MessagePage {
+  items: MessageDto[];
+  has_more: boolean;
+}
+
+export interface ContactCode {
+  code: string;
+  expires_at: number;
+}
+
+export type StreamEvent =
+  | { t: 'hello'; user_id: string; server_time: number }
+  | { t: 'message.new'; message: MessageDto }
+  | { t: 'message.delivered'; conversation_id: string; ids: string[] }
+  | { t: 'message.read'; conversation_id: string; up_to: string }
+  | { t: 'message.failed'; conversation_id: string; id: string; reason: string }
+  | { t: 'presence'; user_id: string; online: boolean }
+  | { t: 'typing'; conversation_id: string; user_id: string }
+  | { t: 'ping' }
+  | { t: 'pong' };

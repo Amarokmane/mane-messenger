@@ -1,0 +1,178 @@
+export type Tab = 'chats' | 'settings' | 'profile';
+
+export type ThemeMode = 'system' | 'dark' | 'light';
+export type ResolvedTheme = 'dark' | 'light';
+
+export type IconName =
+  | 'chats'
+  | 'settings'
+  | 'user'
+  | 'back'
+  | 'send'
+  | 'clock'
+  | 'check'
+  | 'check-check'
+  | 'alert'
+  | 'more'
+  | 'close'
+  | 'plus'
+  | 'search'
+  | 'down'
+  | 'copy';
+
+export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
+
+/** SPEC-FILES §5: `messages.kind` для сообщения с вложением. */
+export type AttachmentKind = 'image' | 'video' | 'file';
+
+/** Inline-иконки вложения: скрепка, тип, действия. */
+export type AttachmentGlyphName =
+  | 'paperclip'
+  | 'file'
+  | 'image'
+  | 'video'
+  | 'download'
+  | 'open'
+  | 'play';
+
+/** SPEC-FILES §5, контракт §6: `attachment` в объекте сообщения. */
+export interface Attachment {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  kind: AttachmentKind;
+  width: number | null;
+  height: number | null;
+  durationMs: number | null;
+  /** `blob_sha` — адрес содержимого; по нему строятся URL, кэш и локальная копия. */
+  sha: string;
+  /** `thumb` — путь превью; null — превью не сгенерировано. */
+  thumb: string | null;
+  /** Блоб удалён по TTL: метаданные есть, содержимого нет. */
+  expired: boolean;
+}
+
+/** Контракт §6: своя сессия из `GET /auth/sessions`. */
+export interface AuthSession {
+  id: string;
+  user_id: string;
+  ua: string | null;
+  ip: string | null;
+  created_at: number;
+  expires_at: number;
+  current: boolean;
+}
+
+export interface Message {
+  id: string;
+  text: string;
+  /** Unix-время отправки, мс. */
+  sentAt: number;
+  own: boolean;
+  status?: MessageStatus;
+  /** Причина `failed` от сервера; у локальной ошибки — текст ошибки. */
+  failReason?: string | null;
+  /** Сообщение удалено «у всех»: вместо текста — «Сообщение удалено». */
+  deleted?: boolean;
+  /** Вложение из `attachment`; null — обычный текст. */
+  attachment?: Attachment | null;
+}
+
+export interface UserFolder {
+  id: string;
+  name: string;
+}
+
+export interface Conversation {
+  id: string;
+  peerId: string;
+  peerEmail: string;
+  /** Аватар собеседника из `user_public.avatar_url`. */
+  avatarUrl: string | null;
+  /** Публичный ник собеседника; null — не задан. */
+  username: string | null;
+  name: string;
+  initials: string;
+  preview: string;
+  unread: number;
+  online: boolean;
+  /** Unix-время последнего входа, мс; null — сервер не знает. */
+  lastSeen: number | null;
+  /** Пользовательская папка; null — вне папок. */
+  folderId: string | null;
+  archived: boolean;
+  /** Имя собеседника для диалога удаления. */
+  deleteName: string;
+  /** Unix-время регистрации собеседника, мс. */
+  memberSince: number;
+  /** Число общих чатов. */
+  sharedChats: number;
+  messages: Message[];
+  /** Unix-время последнего сообщения, мс. */
+  updatedAt: number;
+  /** Есть ли ещё история до самого старого загруженного (в том числе буферизованного) сообщения. */
+  hasMore: boolean;
+  /** Самое старое сообщение, до которого дошла догрузка; `before` для следующей страницы. */
+  oldestId: string | null;
+  /** Фоновая догрузка: страницы, ещё не вставленные в DOM. Старые — в начале. */
+  prefetched: Message[];
+  loaded: boolean;
+  loading: boolean;
+  loadingOlder: boolean;
+  /** Собеседник печатает; гаснет через 3 с без события. */
+  typing: boolean;
+  /** Последний id, отправленный в `conversation_read`. */
+  lastReadUpTo: string | null;
+  /** Собеседник удалён. */
+  peerDeleted: boolean;
+}
+
+export interface Session {
+  id: string;
+  ua: string;
+  ip: string;
+  /** Unix-время создания, мс. */
+  createdAt: number;
+  /** Unix-время истечения, мс. */
+  expiresAt: number;
+  current: boolean;
+}
+
+export type Role = 'admin' | 'user';
+
+export interface User {
+  id: string;
+  email: string;
+  display_name: string;
+  username?: string | null;
+  avatar_url?: string | null;
+  role: Role;
+  disabled: boolean;
+  deleted_at: number | null;
+  created_at: number;
+  last_seen: number | null;
+}
+
+export interface AuthConfig {
+  registration: 'open' | 'invite' | 'closed';
+  signup_code_required: boolean;
+  bootstrap_required: boolean;
+}
+
+export interface AppErrorBody {
+  code: string;
+  message: string;
+  request_id: string | null;
+}
+
+export interface SettingsView {
+  server_url: string;
+  connected: boolean;
+  session_cleared?: boolean;
+}
+
+export interface ContactCodeView {
+  code: string;
+  expires_at: number;
+}

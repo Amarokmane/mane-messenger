@@ -1,0 +1,507 @@
+---
+title: Контракт
+type: reference
+status: draft
+tags: [architecture, protocol, data, constraints]
+created: 2026-12-02
+updated: 2026-12-02
+---
+
+# Контракт
+
+Единственный источник числовых и именованных значений. Все документы в `Docs/` обязаны совпадать с этим файлом.
+Расхождение — ошибка в документе, а не в контракте. Изменение контракта — только через [[DECISIONS|DECISIONS]].
+
+**Версия контракта:** 4 (2026-12-03). Что изменилось в v4: удаление сообщений `scope=me|all` без стирания из БД, таблица `message_hidden`, просмотр переписки пользователя в админке, инвайты убраны из интерфейса (эндпоинты остаются для режима `invite`), файлы и медиа (`blobs`, `thumbs`, `attachments`, `uploads`), паддинг сообщений до 4 КБ, `attachment` в объекте сообщения, серверное удаление беседы (`conversation_hidden`), `last_seen` и публичный ник в профиле, админские `blobs` и `uploads` для ручной чистки.
+
+Что изменилось в v3: самостоятельная регистрация вместо обязательного инвайта, режимы `MM_REGISTRATION` и `MM_SIGNUP_CODE`, состояние `failed` и поле `status` у сообщения, кадр `message.failed`, CLI-клиент `mm-cli` и общий крейт `mm-api`, эндпоинт `GET /auth/config`, bootstrap-инвайт для первого аккаунта, свои сессии и смена своего пароля в профиле, токен `--warning`.
+
+Что изменилось в v2: кадр `delivered`, `pong`, догон `after`, чтение на уровне беседы, `POST /auth/reset-password`, разделение `unauthenticated` и `invalid_credentials`, `sessions.id`, `users.deleted_at`, `conversations.updated_at`, `audit_log.result`, `/readyz`, `MM_BIND`, `MM_LOG_FORMAT`, `MM_TRUST_PROXY`, лимиты полей и тел, подтверждение пароля по заголовку, коды `invalid_token` и `payload_too_large`, коды закрытия WS `1008`/`1009`, `conversations.direct_key`, поля reset-токена в `users`, лимит регистрации, единый список action-кодов в §8.
+
+## 1. Что строим
+
+Mane Messenger — личный мессенджер для владельца и его знакомых: несколько человек, не публичный сервис. Регистрация самостоятельная и закрывается режимом `MM_REGISTRATION`.
+
+| Компонент | Технология | Где живёт |
+|---|---|---|
+| Сервер | Rust, axum 0.8, tokio, sqlx 0.8 (sqlite), argon2 0.5 | Docker сейчас, VPS потом |
+| Windows-клиент | Tauri 2, Rust-ядро, Svelte 5 (runes), Vite, Tailwind 4 | `.msi` |
+| Админ-панель | тот же Svelte-бандл, маршрут `/admin`, отдаёт сервер | браузер |
+| CLI | Rust, крейт `mm-cli` поверх `mm-api` | терминал, тесты, агенты |
+
+**Вне MVP:** E2E, веб-клиент для переписки, Android, звонки, файлы, группы, мультидевайс.
+Схема и API к ним готовы: `messages.body` — `BLOB`, `conversations.kind` — `direct | group`.
+
+## 2. Среда
+
+| Параметр | Значение |
+|---|---|
+| Порт сервера (host, dev) | `8081` → контейнер `8080` |
+| Адрес прослушивания в контейнере | `MM_BIND=0.0.0.0:8080` |
+| Порт Vite | `5173` |
+| `8080` на хосте | занят `omni-tools`, не использовать |
+| Docker | 29.10, Compose v5.8 |
+| Клиент | Windows 11, WebView2 158, MSVC VS 18 |
+| VPS (позже) | 2 ГБ RAM, 1 ядро, 25 ГБ SSD, свободно ~1.2 ГБ, рядом 3x-ui |
+
+CORS не включается нигде: браузер ходит только на свой origin, а Tauri-клиент не делает браузерных запросов — HTTP выполняет Rust-ядро.
+
+## 3. Роли и личности
+
+- Аккаунт: `email` (нормализуется в нижний регистр, UNIQUE) + `password` + `display_name`. Email — это логин и не показывается другим пользователям.
+- `username` — публичный ник, UNIQUE, 3–24 символа (латиница, цифры, `_`), в нижнем регистре. Необязателен при регистрации, задаётся в профиле. По нему ищут и по нему строятся ссылки. Появится в M2.
+- `role`: `admin` | `user`. Первый зарегистрированный получает `admin`.
+- Регистрация самостоятельная: пользователь создаёт аккаунт сам. Подтверждения почты нет.
+- Пока в системе нет ни одного пользователя, регистрация требует `MM_INVITE` — иначе роль `admin` досталась бы первому постороннему, нашедшему адрес.
+- Режим регистрации задаёт `MM_REGISTRATION`: `open` (по умолчанию) | `invite` (только по коду от админа) | `closed` (никто). Действует после появления первого аккаунта.
+- Если задан `MM_SIGNUP_CODE`, при регистрации обязательно поле `code` — общий код для знакомых вместо персональных инвайтов.
+- Восстановление пароля — вручную: админ выдаёт одноразовый токен. Восстановление по почте — в будущем, когда появится SMTP.
+- Одно устройство на аккаунт. Мультидевайс не поддерживается.
+- Удаление аккаунта — пометка, а не стирание: `deleted_at` заполняется, `email` и `display_name` сохраняются, вход запрещён (`403 account_deleted`), все сессии отзываются. История остаётся у собеседника, в интерфейсе рядом с именем показывается «Удалён».
+
+## 4. Транспорт
+
+- HTTP/1.1 + WebSocket, JSON UTF-8. Префикс `/api/v1`.
+- TLS терминируется Caddy или cloudflared; приложение слушает plain HTTP.
+- Сессия — cookie `mm_session`. Значение — base64url без padding, 43 символа.
+- Tauri: Rust-ядро получает `Set-Cookie`, хранит значение в Credential Manager и отправляет заголовок `Cookie` вручную. UI в HTTP не ходит.
+- `X-Requested-With: mm` обязателен на всех `POST` и `DELETE`.
+- WebSocket проверяет `Origin`: допустимы origin из `MM_PUBLIC_URL` и `http://localhost:8081`. Отсутствие `Origin` допускается (нативные клиенты).
+
+## 5. Эндпоинты
+
+| Метод | Путь | Тело → Ответ |
+|---|---|---|
+| GET | `/healthz` | liveness, БД не трогает → `{"ok":true}` |
+| GET | `/readyz` | проверка БД → `{"ok":true}` или 503 |
+| GET | `/api/v1/auth/config` | без авторизации → 200 `{registration,signup_code_required,bootstrap_required}` |
+| POST | `/api/v1/auth/register` | `{email,password,display_name,code?}` → 201 `{user}` |
+| POST | `/api/v1/auth/login` | `{email,password}` → 200 `{user}` + `Set-Cookie` |
+| POST | `/api/v1/auth/logout` | → 204 |
+| POST | `/api/v1/auth/reset-password` | `{email,token,new_password}` → 204 |
+| GET | `/api/v1/me` | → 200 `{user}` |
+| POST | `/api/v1/auth/password` | `{current_password,new_password}` → 204, отзывает остальные сессии |
+| GET | `/api/v1/auth/sessions` | свои сессии → 200 `{items:[session]}` |
+| DELETE | `/api/v1/auth/sessions/{id}` | отзыв своей сессии → 204 |
+| GET | `/api/v1/conversations` | → 200 `{items:[conversation]}` |
+| POST | `/api/v1/conversations` | `{peer_email}` → 201 новый / 200 существующий `{conversation}` |
+| DELETE | `/api/v1/conversations/{id}` | → 204, скрывает беседу у текущего пользователя |
+| GET | `/api/v1/conversations/{id}/messages` | `?before=<ulid>` или `?after=<ulid>`, `limit=50` → `{items,has_more}` |
+| POST | `/api/v1/conversations/{id}/messages` | `{client_id,body,kind,attachment_id?}` → 201 новое / 200 повтор `{message}` |
+| POST | `/api/v1/conversations/{id}/read` | `{up_to:<ulid>}` → 204 |
+| DELETE | `/api/v1/messages/{id}` | `{scope:"me"\|"all"}` → 204 |
+| POST | `/api/v1/uploads` | `{size,mime,name}` → 201 `{upload_id,chunk_size}` |
+| PUT | `/api/v1/uploads/{id}/{n}` | сырые байты чанка → 204 |
+| POST | `/api/v1/uploads/{id}/complete` | → 201 `{attachment}` |
+| DELETE | `/api/v1/uploads/{id}` | → 204 |
+| GET | `/api/v1/attachments/{id}` | → 200 `{attachment}` |
+| GET | `/api/v1/blobs/{sha256}` | тело, `Range`, `ETag`; истёк → 410 |
+| GET | `/api/v1/thumbs/{sha256}` | превью 320px JPEG |
+| GET | `/api/v1/admin/users/{id}/conversations` | → 200 `{items:[conversation]}` |
+| GET | `/api/v1/admin/conversations/{id}/messages` | `?before=&limit=` → 200 `{items,has_more}`, включая удалённые |
+| WS | `/api/v1/stream` | cookie-auth, события |
+| GET | `/api/v1/admin/users` | `?q=&before=<ulid>&limit=50` → `{items,total}` |
+| POST | `/api/v1/admin/users/{id}/disable` | `{disabled:bool}` → 204 |
+| POST | `/api/v1/admin/users/{id}/reset-password` | → 200 `{token,expires_at}` |
+| DELETE | `/api/v1/admin/users/{id}` | `{confirm_email}` → 204 |
+| GET | `/api/v1/admin/sessions` | → `{items}` |
+| DELETE | `/api/v1/admin/sessions/{id}` | → 204 |
+| GET | `/api/v1/admin/invites` | → `{items}` |
+| POST | `/api/v1/admin/invites` | → 201 `{invite}` |
+| GET | `/api/v1/admin/stats` | → 200 `{stats}` |
+| GET | `/api/v1/admin/audit` | `?before=<id>&limit=50` → `{items,has_more}` |
+| GET | `/api/v1/admin/blobs` | `?before=<sha>&limit=50` → `{items,has_more}` |
+| DELETE | `/api/v1/admin/blobs/{sha}` | → 204, удаляет блоб, превью и файлы; вложения помечаются `expired` |
+| GET | `/api/v1/admin/uploads` | → `{items}` — незавершённые загрузки |
+| DELETE | `/api/v1/admin/uploads/{id}` | → 204, отменяет загрузку и удаляет `.part` |
+
+`before` и `after` взаимоисключающи: оба сразу → 400 `invalid_cursor`. `limit` по умолчанию 50, максимум 100, иначе 400 `limit_out_of_range`.
+
+**Планируется в M2 (в таблице выше отсутствует):**
+
+- `POST /api/v1/me/avatar` — тело: сырые байты картинки, `Content-Type: image/png` или `image/jpeg`, до 2 МиБ; проверяется и заголовок, и магические байты. `GET /api/v1/users/{id}/avatar` — отдача с `ETag` и кэшем на час. `avatar_url` в ответах — **абсолютный**, собранный из `MM_PUBLIC_URL`: относительный путь в Tauri-вебвью резолвится в `tauri.localhost` и ломает картинку.
+- `GET /api/v1/users/search?q=@ник` → `{items:[user_public]}` — только публичные поля: `id`, `username`, `display_name`, `avatar_url`, `online`. Email не отдаётся никогда.
+- `POST /api/v1/contact-codes` → `{code, expires_at}` — код из 6 символов Crockford base32, TTL 24 ч.
+- `POST /api/v1/contact-codes/{code}/resolve` → `user_public` (без конверта) — лимит 10 попыток/час на IP.
+- `PATCH /api/v1/me` `{display_name?, username?}` → 200 `{user}`; ник 3–24, `[a-z0-9_]`, занятый → 409 `username_taken`.
+
+До M2 клиент показывает инициалы, а диалог открывается только по email.
+
+Мутирующие админ-эндпоинты требуют заголовок `X-Confirm-Password` с текущим паролем администратора. Неверный или отсутствующий → 403 `confirm_required`. Окна доверия нет: пароль проверяется на каждом разрушающем запросе.
+
+## 6. Форматы объектов
+
+```json
+user         { "id":"01J...", "email":"a@b.c", "display_name":"A", "role":"admin",
+               "disabled":false, "deleted_at":null,
+               "created_at":1735700000000, "last_seen":1735700000000 }
+user_public  { "id":"01J...", "display_name":"Аня", "username":"anya"|null,
+               "avatar_url":"http://host/api/v1/users/01J.../avatar"|null,
+               "online":false, "last_seen":1735700000000|null }
+conversation { "id":"01J...", "kind":"direct", "peer":user_public, "last_message":message|null,
+               "unread":0, "updated_at":1735700000000 }
+message      { "id":"01J...", "conversation_id":"01J...", "sender_id":"01J...",
+               "kind":"text", "body":"hello", "client_id":"01J...",
+               "status":"sent", "sent_at":1735700000000,
+               "delivered_at":null, "read_at":null,
+               "failed_at":null, "fail_reason":null,
+               "attachment":attachment|null }
+attachment   { "id":"01J...", "name":"photo.jpg", "mime":"image/jpeg", "size":184320,
+               "kind":"image", "width":1920, "height":1080, "duration_ms":null,
+               "blob_sha":"…", "thumb":"/api/v1/thumbs/…"|null, "expired":false }
+invite       { "code":"ABCDEFGHJKLM", "created_by":"01J...", "created_at":1735700000000,
+               "expires_at":1735786400000, "used_by":null, "used_at":null }
+session      { "id":"01J...", "user_id":"01J...", "ua":"Tauri/2", "ip":"203.0.113.5",
+               "created_at":1735700000000, "expires_at":1738292000000, "current":false }
+stats        { "uptime_sec":3600, "db_size_bytes":1258291, "ws_connections":2,
+               "messages_total":42, "users_total":2, "rss_bytes":41943040 }
+audit        { "id":17, "actor_id":"01J...", "action":"user.disabled", "result":"ok",
+               "target":"01J...", "ip":"203.0.113.5", "at":1735700000000 }
+admin_blob   { "sha256":"…", "size":2692176, "mime":"image/png",
+               "created_at":1735700000000, "last_access_at":1735700000000,
+               "expires_at":1736304800000,
+               "attachments":[{"id":"01J…","name":"…","conversation_id":"01J…","message_id":"01J…"}] }
+admin_upload { "id":"01J…", "user_id":"01J…", "user_email":"a@b.c", "name":"…",
+               "mime":"image/png", "size":2692176, "received":1048576,
+               "created_at":1735700000000 }
+admin_blob   { "sha256":"…", "size":2692176, "mime":"image/png",
+               "created_at":1735700000000, "last_access_at":1735700000000,
+               "expires_at":1736304800000,
+               "attachments":[{ "id":"01J...", "name":"photo.png", "conversation_id":"01J...", "message_id":"01J..." }] }
+admin_upload { "id":"01J...", "user_id":"01J...", "user_email":"a@b.c", "name":"photo.png",
+               "size":2692176, "mime":"image/png", "received":1048576, "created_at":1735700000000 }
+error        { "error": { "code":"invalid_credentials", "message":"...", "request_id":"..." } }
+auth_config  { "registration":"open", "signup_code_required":false, "bootstrap_required":false }
+```
+
+`messages_count` добавляется только в элементы `GET /admin/users`. `disabled` и `deleted_at` присутствуют в `user` всегда; клиент не показывает `disabled`, а из `deleted_at != null` выводит пометку «Удалён» рядом с именем.
+
+`user` отдаётся только о себе (`/me`, админка). Всё, что видно другим, — `user_public`: email не покидает сервер никогда.
+
+`message.new` приходит и отправителю тоже (эхо): это подтверждает сохранение и даёт `sent_at`. Клиент обязан дедуплицировать по `id`.
+
+`current` в объекте `session` имеет смысл только в `GET /auth/sessions`: `true` у сессии, которой выполнен текущий запрос. В админском списке всегда `false`.
+
+`status` — вычисляемое поле для интерфейса, в БД не хранится: `failed` при заполненном `failed_at`, иначе `read`, иначе `delivered`, иначе `sent`. `sending` существует только на клиенте и в API не приходит.
+
+### Удаление сообщений
+
+- `scope="me"` — сообщение скрывается только у текущего пользователя: строка в `message_hidden(message_id, user_id)`. У собеседника остаётся.
+- `scope="all"` — доступно только отправителю (или админу): `messages.deleted_at` и `deleted_by` заполняются. В API текст заменяется на `null`, флаг `deleted: true`; в интерфейсе — «Сообщение удалено».
+- **Из БД ничего не стирается.** Текст остаётся доступным админке через `/admin/conversations/{id}/messages`; это записано как требование владельца.
+- Повторное удаление идемпотентно: 204.
+
+### Удаление беседы
+
+`DELETE /api/v1/conversations/{id}` скрывает беседу у текущего пользователя: строка в `conversation_hidden`. Сообщения не удаляются и остаются доступными собеседнику и админке. Скрытие действует на всех устройствах пользователя, потому что хранится на сервере.
+
+Если в скрытую беседу приходит новое сообщение, она возвращается в список у получателя: строка `conversation_hidden` для него удаляется.
+
+### Паддинг размеров
+
+Без него наблюдатель различает сообщения по длине: «привет» и абзац текста дают разные пакеты.
+
+- Тело дополняется случайными байтами до кратного **4096 байт** (последний бакет — тоже полный).
+- Паддинг хранится в `messages.padding` (`BLOB`), в JSON отдаётся полем `padding` (base64). Клиенты его **игнорируют** и не отображают.
+- Сумма `len(body) + len(padding)` всегда кратна 4096.
+- Паддинг не заменяет TLS и не скрывает тайминги: он убирает только классы размеров.
+
+`/auth/config` — единственный источник правды о регистрации для клиента: `registration` повторяет `MM_REGISTRATION`, `signup_code_required` = задан `MM_SIGNUP_CODE`, `bootstrap_required` = в системе ноль пользователей. Экран регистрации показывает поле кода, если `signup_code_required` или `bootstrap_required`.
+
+`body`: для `kind="text"` — строка UTF-8, для остальных — base64.
+
+## 7. WebSocket
+
+`GET /api/v1/stream`, cookie. Невалидная сессия — 401 до апгрейда.
+
+Клиент → сервер: `hello`, `delivered`, `typing`, `ping`, `pong`.
+Сервер → клиент: `hello`, `message.new`, `message.delivered`, `message.read`, `message.failed`, `presence`, `typing`, `ping`, `pong`.
+
+```json
+// клиент → сервер
+{"t":"hello","last_seen_id":"01J..."}          // last_seen_id может быть null
+{"t":"delivered","ids":["01J...","01J..."]}    // подтверждение получения устройством
+{"t":"typing","conversation_id":"01J..."}
+{"t":"ping"}   {"t":"pong"}
+
+// сервер → клиент
+{"t":"hello","user_id":"01J...","server_time":1735700000000}
+{"t":"message.new","message":{...}}
+{"t":"message.delivered","conversation_id":"01J...","ids":["01J..."]}
+{"t":"message.read","conversation_id":"01J...","up_to":"01J..."}
+{"t":"message.failed","conversation_id":"01J...","id":"01J...","reason":"recipient_deleted"}
+{"t":"presence","user_id":"01J...","online":true}
+{"t":"typing","conversation_id":"01J...","user_id":"01J..."}
+{"t":"ping"}   {"t":"pong"}
+```
+
+У `ping` и `pong` других полей нет. `message.new` несёт объект `message` из §6 целиком.
+
+`delivered` — единственный способ поставить `delivered_at`: сервер обновляет сообщения и уведомляет отправителя кадром `message.delivered`. Если получатель был офлайн, он досылает `delivered` после догона истории при следующем подключении.
+
+Пинг: обе стороны шлют `ping` каждые 25 с и отвечают `pong`. Нет ни одного кадра 60 с — соединение считается мёртвым, переподключение с backoff 1→2→4→8→16→30 с и jitter ±20%.
+
+Догон после разрыва: клиент отправляет `hello` с последним известным `last_seen_id` и запрашивает пропущенное через `GET …/messages?after=<last_seen_id>`. Сервер не хранит очередь событий.
+
+Ограничения кадра: больше 64 КиБ — закрытие с кодом `1009`; больше 20 кадров в секунду — закрытие с кодом `1008`.
+
+## 8. Данные
+
+ULID строкой (26 символов Crockford base32), время — unix milliseconds `INTEGER` **в UTC**. Часовой пояс клиент не передаёт и не хранит: отображение и разделители дат считаются в локальной зоне устройства.
+
+SQLite: `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`.
+
+```sql
+users(id TEXT PK, email TEXT UNIQUE NOT NULL, pass_hash TEXT NOT NULL,
+      display_name TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user',
+      disabled INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER,
+      reset_token_hash TEXT, reset_expires_at INTEGER,
+      created_at INTEGER NOT NULL, last_seen INTEGER)
+sessions(id TEXT PK, token_hash BLOB NOT NULL UNIQUE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+         created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, ua TEXT, ip TEXT)
+conversations(id TEXT PK, kind TEXT NOT NULL DEFAULT 'direct', direct_key TEXT UNIQUE,
+              created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)
+conversation_members(conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                     user_id TEXT NOT NULL REFERENCES users(id),
+                     last_read_id TEXT, PRIMARY KEY(conversation_id, user_id))
+messages(id TEXT PK, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+         sender_id TEXT NOT NULL REFERENCES users(id), kind TEXT NOT NULL,
+         body BLOB NOT NULL, client_id TEXT NOT NULL UNIQUE,
+         sent_at INTEGER NOT NULL, delivered_at INTEGER, read_at INTEGER,
+         failed_at INTEGER, fail_reason TEXT,
+         deleted_at INTEGER, deleted_by TEXT,
+         padding BLOB)
+invites(code TEXT PK, created_by TEXT REFERENCES users(id), created_at INTEGER NOT NULL,
+        expires_at INTEGER, used_by TEXT REFERENCES users(id), used_at INTEGER)
+audit_log(id INTEGER PK AUTOINCREMENT, actor_id TEXT, action TEXT NOT NULL,
+          result TEXT NOT NULL DEFAULT 'ok', target TEXT, ip TEXT, at INTEGER NOT NULL)
+message_hidden(message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+               user_id TEXT NOT NULL REFERENCES users(id),
+               hidden_at INTEGER NOT NULL, PRIMARY KEY(message_id, user_id))
+conversation_hidden(conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    user_id TEXT NOT NULL REFERENCES users(id),
+                    hidden_at INTEGER NOT NULL, PRIMARY KEY(conversation_id, user_id))
+blobs(sha256 TEXT PK, size INTEGER NOT NULL, mime TEXT NOT NULL,
+      created_at INTEGER NOT NULL, last_access_at INTEGER NOT NULL)
+thumbs(sha256 TEXT PK, size INTEGER NOT NULL, width INTEGER NOT NULL,
+       height INTEGER NOT NULL, created_at INTEGER NOT NULL)
+attachments(id TEXT PK, message_id TEXT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            owner_id TEXT NOT NULL REFERENCES users(id),
+            blob_sha TEXT NOT NULL REFERENCES blobs(sha256),
+            name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('image','video','file')),
+            width INTEGER, height INTEGER, duration_ms INTEGER, created_at INTEGER NOT NULL)
+uploads(id TEXT PK, user_id TEXT NOT NULL, size INTEGER NOT NULL, mime TEXT NOT NULL,
+        received INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)
+```
+
+`conversations.direct_key` — два `user_id` в лексикографическом порядке, склеенные через `:`; `NULL` для групп. `UNIQUE` гарантирует один диалог на пару даже при одновременном `POST /conversations` от обоих участников.
+
+Обязательные индексы: `messages(conversation_id, id DESC)`, `messages(sender_id)`, `sessions(token_hash)`, `sessions(user_id)`, `conversation_members(user_id)`, `audit_log(at DESC)`.
+
+Политика хранения: автоудаления нет. `audit_log` не чистится. Очистка только вручную.
+
+### Action-коды аудита
+
+Единственный список. В спецификациях — только ссылка сюда, без пересказа. Формат `<объект>.<прошедшее время>`.
+
+| `action` | Когда пишется |
+|---|---|
+| `user.registered` | успешная регистрация |
+| `user.disabled` | админ отключил аккаунт |
+| `user.enabled` | админ включил аккаунт |
+| `user.deleted` | аккаунт помечен удалённым |
+| `user.password_reset` | пароль изменён: через админку, по токену или самим пользователем |
+| `invite.created` | инвайт создан |
+| `invite.used` | инвайт применён при регистрации |
+| `session.revoked` | сессия отозвана админом или выходом |
+| `auth.login_succeeded` | успешный вход |
+| `auth.login_failed` | неудачный вход |
+| `auth.logout` | явный выход пользователя |
+| `auth.reset_requested` | CLI выдал токен сброса |
+| `auth.reset_completed` | пароль сменён по токену |
+| `admin.forbidden` | обращение к админ-API без прав |
+| `admin.confirm_failed` | неверный или отсутствующий `X-Confirm-Password` |
+
+`result`: `ok` — выполнено; `denied` — запрещено правилами (нет прав, последний админ, самоотключение); `failed` — не выполнено по иной причине (неверный пароль подтверждения, конфликт). `auth.login_failed` пишется с `result='failed'`.
+
+## 9. Аутентификация
+
+| Параметр | Значение |
+|---|---|
+| Хеш пароля | Argon2id, m=65536 КиБ, t=3, p=1, salt 16 байт, PHC-строка |
+| Пароль | 10–128 символов, без требований к составу |
+| Токен сессии | 32 случайных байта (CSPRNG), в БД — SHA-256, в cookie — base64url без padding |
+| Cookie | `mm_session`, `HttpOnly`, `SameSite=Lax`, `Path=/`, `Max-Age=2592000`, `Secure` при `MM_COOKIE_SECURE=true` |
+| Продление | скользящее, `expires_at` сдвигается не чаще раза в 24 ч |
+| Лимит входа | 5 попыток / 15 мин на пару `IP+email` → 429 `too_many_attempts` + `Retry-After` |
+| Общий лимит | 300 запросов / мин на сессию → 429 `rate_limited` + `Retry-After` |
+| Лимит регистрации | 5 попыток / час на IP → 429 `rate_limited` + `Retry-After` |
+| Лимит сброса пароля | 5 попыток / час на IP → 429 `rate_limited` + `Retry-After` |
+| CSRF | `SameSite=Lax` + `X-Requested-With: mm` |
+| Подтверждение | `X-Confirm-Password` на разрушающих админ-запросах |
+| Режим регистрации | `MM_REGISTRATION`: `open` \| `invite` \| `closed` |
+| Код для знакомых | `MM_SIGNUP_CODE`; если задан, поле `code` в регистрации обязательно |
+| Инвайт (режим `invite`) | 12 символов Crockford base32, одноразовый, срок 7 дней |
+| Стартовый инвайт | `MM_INVITE`, требуется, пока в системе нет ни одного пользователя; затем режим задаёт `MM_REGISTRATION` |
+| Сброс пароля | CLI `mm-server reset-password <email>` печатает токен; применяется `POST /auth/reset-password`; TTL 15 мин, одноразовый, отзывает все сессии |
+| Смена своего пароля | `POST /auth/password` с текущим паролем; отзывает все сессии, кроме текущей |
+| Отключение | `disabled=1` → 403 `account_disabled`, сессии удаляются |
+| Удаление | `deleted_at` заполняется → 403 `account_deleted`, сессии удаляются, данные сохраняются |
+
+Argon2id требует 64 МиБ на проверку. Одновременных проверок не более двух (семафор), иначе на 1-ядерном VPS с `MemoryMax` будет OOM.
+
+## 10. Статусы сообщений
+
+| `status` | Кто ставит | Когда |
+|---|---|---|
+| `sending` | клиент | сообщение в очереди, в API не приходит |
+| `sent` | сервер | запись сохранена, `sent_at` заполнен |
+| `delivered` | устройство получателя | пришёл кадр `delivered`, `delivered_at` заполнен |
+| `read` | получатель | открыл беседу, `read_at` заполнен |
+| `failed` | сервер | получатель удалён или отключён на момент отправки: `failed_at` и `fail_reason` (`recipient_deleted` \| `recipient_disabled`) |
+
+`failed` ставится сервером, а не выводится из отсутствия `delivered_at`: иначе старое непрочитанное сообщение выглядело бы недоставленным. Клиентская ошибка отправки (сеть, `413`) живёт только в outbox и в БД сервера не попадает.
+
+Приоритет отображения: `failed` → `read` → `delivered` → `sent`.
+
+Идемпотентность: `client_id` генерирует клиент (ULID), `UNIQUE` в БД. Повторный POST возвращает существующее сообщение с кодом **200** и не создаёт дубль.
+
+`POST /conversations/{id}/read` с `up_to` ставит `last_read_id` и заполняет `read_at` у всех сообщений собеседника с `id <= up_to`, у которых `read_at IS NULL`. Повторный вызов не откатывает время назад.
+
+## 11. Ошибки
+
+| Код | HTTP | Когда |
+|---|---|---|
+| `validation_failed` | 400 | поле отсутствует, пустое, вне лимитов, или не совпадает (`confirm_email`) |
+| `invalid_invite` | 400 | код неверный, просрочен, использован |
+| `invalid_token` | 400 | токен сброса пароля неверен, просрочен или уже использован |
+| `invalid_cursor` | 400 | `before` и `after` одновременно или мусор вместо ULID |
+| `limit_out_of_range` | 400 | `limit` вне 1–100 |
+| `payload_too_large` | 413 | тело запроса больше 64 КиБ |
+| `invalid_credentials` | 401 | только вход: нет такого email или неверный пароль |
+| `invalid_password` | 400 | смена пароля: текущий пароль неверен |
+| `unauthenticated` | 401 | нет cookie, сессия истекла или отозвана |
+| `forbidden` | 403 | нет прав, нет `X-Requested-With`, чужой Origin |
+| `confirm_required` | 403 | нет или неверен `X-Confirm-Password` |
+| `account_disabled` | 403 | `disabled=1` |
+| `account_deleted` | 403 | `deleted_at` заполнен |
+| `registration_closed` | 403 | `MM_REGISTRATION=closed` |
+| `invalid_signup_code` | 403 | задан `MM_SIGNUP_CODE`, а поле `code` не совпало |
+| `not_found` | 404 | объекта нет или он не принадлежит пользователю |
+| `blob_expired` | 410 | файл удалён по TTL, метаданные остались |
+| `storage_full` | 507 | на сервере не осталось места под блобы |
+| `email_taken` | 409 | регистрация на занятый email |
+| `too_many_attempts` | 429 | лимит входа, с `Retry-After` |
+| `rate_limited` | 429 | общий лимит, с `Retry-After` |
+| `internal` | 500 | непредвиденная ошибка, детали только в лог |
+
+`request_id` присутствует всегда и совпадает с полем лога.
+
+## 12. Дизайн-токены
+
+| Токен | Тёмная (по умолчанию) | Светлая |
+|---|---|---|
+| `--bg` | `#0b0c0f` | `#f6f7f9` |
+| `--surface` | `#121418` | `#ffffff` |
+| `--surface-2` | `#181b21` | `#eef1f6` |
+| `--border` | `#242830` | `#dde2ea` |
+| `--text` | `#e8eaed` | `#14181f` |
+| `--muted` | `#8a919e` | `#5c6673` |
+| `--accent` | `#5b8cff` | `#2f6fed` |
+| `--danger` | `#e5484d` | `#d13438` |
+| `--warning` | `#d29922` | `#9a6700` |
+| `--success` | `#3fb950` | `#1a7f37` |
+| Радиус | `10px` карточки `12px` | то же |
+| Шрифт | Inter, 14px / 1.45 | то же |
+| Окно | 1100×720 по умолчанию, изменяемого размера, минимум 720×480 | то же |
+| Рейка вкладок | `64px`, три вкладки: Чаты, Настройки, Профиль | то же |
+| Список чатов | `280px`; `240px` при ширине окна меньше `1000px` | то же |
+| Переходы | `120ms` | то же |
+| Тема | тёмная по умолчанию, переключается в настройках | — |
+
+`Enter` — отправить, `Shift+Enter` — перенос. Запрещены градиенты, размытие, тени на всех компонентах, больше одного акцентного цвета.
+
+Навигация: вертикальная рейка `64px` с тремя вкладками (Чаты, Настройки, Профиль). Вкладка «Чаты» содержит список диалогов `280px` и полотно; «Настройки» и «Профиль» занимают область списка и полотна. Окно изменяемого размера, размер и позиция запоминаются между запусками.
+
+## 13. Переменные окружения
+
+Сервер:
+
+| Имя | Назначение | Дефолт |
+|---|---|---|
+| `MM_DB` | путь к SQLite | `/data/mm.db` |
+| `MM_BIND` | адрес прослушивания | `0.0.0.0:8080` |
+| `MM_PUBLIC_URL` | внешний адрес, origin для WS и ссылок | `http://localhost:8081` |
+| `MM_INVITE` | bootstrap-инвайт первого аккаунта | обязательна, пока нет пользователей |
+| `MM_LOG` | фильтр `tracing` | `info` |
+| `MM_LOG_FORMAT` | `pretty` или `json` | `pretty` |
+| `MM_COOKIE_SECURE` | флаг `Secure` у cookie | `false` |
+| `MM_TRUST_PROXY` | читать `X-Forwarded-For` | `false` |
+| `MM_STATIC_DIR` | каталог собранного SPA; не задан — статика выключена | не задан |
+| `MM_REGISTRATION` | режим регистрации | `open` |
+| `MM_SIGNUP_CODE` | общий код для знакомых | не задан |
+
+Клиент:
+
+| Имя | Назначение | Дефолт |
+|---|---|---|
+| `MM_SERVER_URL` | адрес сервера, вшивается при сборке, меняется в настройках | `http://localhost:8081` |
+
+CLI:
+
+| Имя | Назначение | Дефолт |
+|---|---|---|
+| `MM_SERVER_URL` | адрес сервера | `http://localhost:8081` |
+| `MM_TOKEN` | токен сессии, если не используется файл | не задан |
+| `MM_CONFIRM_PASSWORD` | пароль для `X-Confirm-Password` в админ-командах | не задан |
+
+## 14. Лимиты
+
+| Что | Предел |
+|---|---|
+| `email` | 254 символа |
+| `display_name` | 1–64 символа |
+| `password` | 10–128 символов |
+| `text` сообщение | 4096 байт UTF-8 |
+| HTTP-тело запроса | 64 КиБ |
+| Фрейм WebSocket | 64 КиБ, частота 20/с |
+| Файл | 50 МБ, картинка 10 МБ, чанк 4 МиБ |
+| Диск под блобы | 5 ГБ; TTL 7 дней от последнего обращения |
+
+## 15. Этапы
+
+| Этап | Статус | Результат |
+|---|---|---|
+| M0 | закрыт | каркас, `/healthz`, `/readyz`, окно Tauri, крейты `mm-api` и `mm-cli`, CI |
+| M1 | закрыт | регистрация, Argon2id, сессии, вход, сброс пароля, `mm-cli login/me` |
+| M2 | закрыт | 1:1 чат, WS, четыре статуса, кэш, аватары, поиск по нику, коды приглашения |
+| M3 | закрыт | админка: users, sessions, stats, audit, `mm-cli admin` |
+| M4 | — | закрытие долгов: обновление по фокусу, `unread`, сжатие аватара, `delivered` в БД, история, IPC-тест |
+| M5 | — | файлы и медиа: картинки, видео, документы, TTL 7 дней, локальный кэш |
+| M6 | — | публикация: cloudflared или DuckDNS + Caddy |
+| M7 | — | упаковка Windows: `.msi`, трей, автозапуск, тосты, deep links |
+
+Длительность в днях не оценивается: с параллельными агентами этапы занимают часы.
+
+## 16. Чего в MVP нет
+
+- E2E: сервер читает текст. Заявлено явно, не маскируется словом «шифрование».
+- Восстановления пароля через почту: SMTP не подключён, только CLI и админка.
+- Мультидевайса, групп, файлов, звонков, веб-клиента для переписки, мобильных платформ.
+- Автообновления клиента.
+
+## 17. CLI
+
+Бинарь `mm-cli` — крейт `mm-cli` поверх `mm-api`. Тот же HTTP-клиент, что у Tauri-ядра: отдельной реализации протокола нет.
+
+- Аутентификация: `--token`, `MM_TOKEN`, либо файл сессии `%APPDATA%\ManeMessenger\cli-session.json` с правами только для владельца.
+- Вывод: человекочитаемый по умолчанию; `--json` — `{"ok":true,"data":…}` или `{"ok":false,"error":{"code":"…","message":"…"}}`.
+- Коды выхода: `0` успех, `1` ошибка, `2` неверные аргументы, `3` не аутентифицирован, `4` нет прав, `5` не найдено, `6` лимит, `7` сеть.
+- `--wait delivered|read --timeout <сек>` — дождаться статуса без ручного опроса. Нужно агентам и тестам.
+- `mm-cli watch --json` — NDJSON-поток событий `message.new`, `message.delivered`, `message.read`, `message.failed`.
+- Админ-команды требуют `--confirm-password` или `MM_CONFIRM_PASSWORD`, значение уходит в `X-Confirm-Password`.
+
+Команды: `config`, `register`, `login`, `logout`, `me`, `conv ls|open`, `send`, `history`, `read`, `watch`, `admin users|disable|enable|delete|reset-password|sessions|revoke|invites|stats|audit`.
+
+Полный контракт — [[SPEC-CLI|CLI]].

@@ -1,0 +1,765 @@
+//! IPC-команды авторизации и настроек.
+//!
+//! HTTP делает только `mm_api::Client`; UI получает JSON через `invoke`.
+
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use mm_api::{AuthConfig, AvatarResponse, Client, User};
+use tauri::{AppHandle, Emitter, State};
+
+use crate::api::Http;
+use crate::auth::{self, AppError};
+use crate::model::{
+    ContactCode, Conversation, Items, Message, MessagePage, MessageStatus, Session, StreamState,
+    UserPublic,
+};
+use crate::settings::{self, Settings, SettingsView};
+use crate::store::{Cache, MAX_SEND_ATTEMPTS, now_ms};
+use crate::stream::StreamHandle;
+
+/// Состояние Tauri-ядра: HTTP-клиент, настройки, кэш и WebSocket.
+pub struct AppState {
+    client: RwLock<Arc<Client>>,
+    settings: Mutex<Settings>,
+    cache: Option<Arc<Cache>>,
+    http: Http,
+    stream: StreamHandle,
+}
+
+impl AppState {
+    pub fn new(client: Client, settings: Settings) -> Self {
+        let cache = match Cache::open_default() {
+            Ok(cache) => Some(Arc::new(cache)),
+            Err(err) => {
+                log::warn!("cache unavailable: {}", err.error.message);
+                None
+            }
+        };
+
+        Self {
+            client: RwLock::new(Arc::new(client)),
+            settings: Mutex::new(settings),
+            cache,
+            http: Http::new(),
+            stream: StreamHandle::new(),
+        }
+    }
+
+    pub(crate) fn client(&self) -> Arc<Client> {
+        self.client
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn cache(&self) -> Result<Arc<Cache>, AppError> {
+        self.cache
+            .clone()
+            .ok_or_else(|| AppError::storage("Локальный кэш недоступен"))
+    }
+
+    fn http(&self) -> &Http {
+        &self.http
+    }
+
+    fn stream(&self) -> &StreamHandle {
+        &self.stream
+    }
+
+    fn server_url(&self) -> String {
+        self.settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .server_url
+            .clone()
+    }
+
+    /// Сверяет владельца кэша после входа/восстановления сессии.
+    fn remember_identity(&self, user: &User) {
+        let Ok(cache) = self.cache() else {
+            return;
+        };
+
+        if let Err(err) = cache.ensure_owner(&user.id, &self.server_url()) {
+            log::warn!("cache identity: {}", err.error.message);
+        }
+    }
+
+    fn replace_server_url(&self, url: &str) {
+        self.stream.stop();
+
+        {
+            let mut settings = self
+                .settings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            settings.server_url = url.to_string();
+        }
+
+        let mut client = self
+            .client
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *client = Arc::new(Client::new(url));
+    }
+}
+
+/// Короткая проверка доступности сервера для dev-меню.
+async fn probe(client: &Client) -> bool {
+    tokio::time::timeout(Duration::from_secs(2), client.health())
+        .await
+        .map(|result| result.is_ok())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+pub async fn auth_config(state: State<'_, AppState>) -> Result<AuthConfig, AppError> {
+    let client = state.client();
+    client.config().await.map_err(AppError::from)
+}
+
+#[tauri::command]
+pub async fn auth_login(
+    state: State<'_, AppState>,
+    email: String,
+    password: String,
+) -> Result<User, AppError> {
+    let client = state.client();
+    let user = client
+        .login(email.trim(), &password)
+        .await
+        .map_err(AppError::from)?;
+
+    let token = client
+        .token()
+        .ok_or_else(|| AppError::internal("Сервер не выдал токен сессии"))?;
+
+    if let Err(err) = auth::store_token(&token) {
+        client.clear_token();
+        return Err(err);
+    }
+
+    state.remember_identity(&user);
+    Ok(user)
+}
+
+#[tauri::command]
+pub async fn auth_register(
+    state: State<'_, AppState>,
+    email: String,
+    password: String,
+    display_name: String,
+    code: Option<String>,
+) -> Result<User, AppError> {
+    let client = state.client();
+    let email = email.trim().to_string();
+    let display_name = display_name.trim().to_string();
+    let code = code
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let user = client
+        .register(&email, &password, &display_name, code)
+        .await
+        .map_err(AppError::from)?;
+
+    // Контракт не выдаёт cookie на регистрации: входим тем же паролем.
+    if client.token().is_none() {
+        client
+            .login(&email, &password)
+            .await
+            .map_err(AppError::from)?;
+    }
+
+    let token = client
+        .token()
+        .ok_or_else(|| AppError::internal("Сервер не выдал токен сессии"))?;
+
+    if let Err(err) = auth::store_token(&token) {
+        client.clear_token();
+        return Err(err);
+    }
+
+    state.remember_identity(&user);
+    Ok(user)
+}
+
+#[tauri::command]
+pub async fn auth_me(state: State<'_, AppState>) -> Result<User, AppError> {
+    let client = state.client();
+    let user = client.me().await.map_err(AppError::from)?;
+    state.remember_identity(&user);
+    Ok(user)
+}
+
+/// `PATCH /api/v1/me` — отображаемое имя и публичный ник.
+///
+/// `None` — поле не меняется. Ник нормализуется здесь: без `@`, в нижнем
+/// регистре; пределы 3–24 и `[a-z0-9_]` проверяет сервер и отвечает
+/// `validation_failed` / `username_taken` ([[CONTRACT|Контракт]] §5, §11).
+#[tauri::command]
+pub async fn me_update(
+    state: State<'_, AppState>,
+    display_name: Option<String>,
+    username: Option<String>,
+) -> Result<User, AppError> {
+    let display_name = display_name
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let username = username
+        .map(|value| value.trim().trim_start_matches('@').to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+
+    let client = state.client();
+    client
+        .update_me(display_name.as_deref(), username.as_deref())
+        .await
+        .map_err(AppError::from)
+}
+
+/// Поднимает сессию из Credential Manager. `null` — токена нет или он мёртв.
+#[tauri::command]
+pub async fn auth_restore(state: State<'_, AppState>) -> Result<Option<User>, AppError> {
+    let Some(token) = auth::read_token()? else {
+        return Ok(None);
+    };
+
+    let client = state.client();
+    client.set_token(Some(token));
+
+    match client.me().await {
+        Ok(user) => {
+            state.remember_identity(&user);
+            Ok(Some(user))
+        }
+        Err(err) if err.status() == Some(401) => {
+            client.clear_token();
+            let _ = auth::delete_token();
+            Ok(None)
+        }
+        Err(err) => {
+            client.clear_token();
+            if err.status() == Some(403) {
+                let _ = auth::delete_token();
+            }
+            Err(AppError::from(err))
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn auth_logout(state: State<'_, AppState>) -> Result<(), AppError> {
+    state.stream().stop();
+
+    let client = state.client();
+
+    // Сеть может быть недоступна — локальный выход всё равно выполняется.
+    if let Err(err) = client.logout().await {
+        log::warn!("logout request failed: {err}");
+    }
+
+    if let Err(err) = auth::delete_token() {
+        log::warn!("keyring clear failed: {:?}", err);
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn settings_get(state: State<'_, AppState>) -> Result<SettingsView, AppError> {
+    let client = state.client();
+    let connected = probe(&client).await;
+
+    Ok(SettingsView {
+        server_url: state.server_url(),
+        connected,
+        session_cleared: false,
+    })
+}
+
+#[tauri::command]
+pub async fn settings_set_server_url(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<SettingsView, AppError> {
+    let normalized = settings::normalize(&url)?;
+    let previous = state.server_url();
+    let session_cleared = previous != normalized;
+
+    settings::save_server_url(&normalized)?;
+
+    if session_cleared {
+        // Токен одного сервера другому не подходит.
+        state.replace_server_url(&normalized);
+        if let Err(err) = auth::delete_token() {
+            log::warn!("keyring clear after server change failed: {:?}", err);
+        }
+    }
+
+    let client = state.client();
+    let connected = probe(&client).await;
+
+    Ok(SettingsView {
+        server_url: normalized,
+        connected,
+        session_cleared,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// M2: беседы, сообщения, контакты, поток
+// ---------------------------------------------------------------------------
+
+/// Предел аватара из контракта §5.
+const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
+
+fn emit_outbox(
+    app: &AppHandle,
+    client_id: &str,
+    status: &str,
+    message_id: Option<&str>,
+    fail_reason: Option<&str>,
+) {
+    let mut payload = serde_json::json!({ "client_id": client_id, "status": status });
+    if let Some(message_id) = message_id {
+        payload["message_id"] = serde_json::json!(message_id);
+    }
+    if let Some(fail_reason) = fail_reason {
+        payload["fail_reason"] = serde_json::json!(fail_reason);
+    }
+
+    if let Err(err) = app.emit("outbox:changed", payload) {
+        log::warn!("emit outbox:changed: {err}");
+    }
+}
+
+fn validate_limit(limit: Option<u32>) -> Result<u32, AppError> {
+    let limit = limit.unwrap_or(50);
+
+    if (1..=100).contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(AppError::new("limit_out_of_range", "limit от 1 до 100"))
+    }
+}
+
+/// Список бесед: сеть, при недоступности — кэш ([[SPEC-CLIENT|Клиент]] §4).
+#[tauri::command]
+pub async fn conversations_list(
+    state: State<'_, AppState>,
+) -> Result<Items<Conversation>, AppError> {
+    let client = state.client();
+    let cache = state.cache().ok();
+
+    match state.http().conversations_list(&client).await {
+        Ok(items) => {
+            if let Some(cache) = &cache
+                && let Err(err) = cache.upsert_conversations(&items)
+            {
+                log::warn!("cache conversations: {}", err.error.message);
+            }
+            Ok(Items { items })
+        }
+        Err(err) if err.is_network() => match cache {
+            Some(cache) => {
+                let items = cache.load_conversations()?;
+                if items.is_empty() {
+                    Err(err)
+                } else {
+                    Ok(Items { items })
+                }
+            }
+            None => Err(err),
+        },
+        Err(err) => Err(err),
+    }
+}
+
+/// Открывает (или создаёт) диалог с собеседником.
+#[tauri::command]
+pub async fn conversation_open(
+    state: State<'_, AppState>,
+    peer_email: String,
+) -> Result<Conversation, AppError> {
+    let client = state.client();
+    let conversation = state.http().conversation_open(&client, &peer_email).await?;
+
+    if let Ok(cache) = state.cache()
+        && let Err(err) = cache.upsert_conversation(&conversation)
+    {
+        log::warn!("cache conversation: {}", err.error.message);
+    }
+
+    Ok(conversation)
+}
+
+/// Страница сообщений: сеть + write-through в кэш, офлайн — из кэша.
+#[tauri::command]
+pub async fn messages_page(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    before: Option<String>,
+    after: Option<String>,
+    limit: Option<u32>,
+) -> Result<MessagePage, AppError> {
+    let limit = validate_limit(limit)?;
+
+    if before.is_some() && after.is_some() {
+        return Err(AppError::new(
+            "invalid_cursor",
+            "before и after взаимоисключающи",
+        ));
+    }
+
+    let client = state.client();
+    let cache = state.cache().ok();
+
+    match state
+        .http()
+        .messages_page(
+            &client,
+            &conversation_id,
+            before.as_deref(),
+            after.as_deref(),
+            limit,
+        )
+        .await
+    {
+        Ok(page) => {
+            if let Some(cache) = &cache {
+                if let Err(err) = cache.upsert_messages(&page.items) {
+                    log::warn!("cache messages: {}", err.error.message);
+                }
+
+                match cache.load_messages(
+                    &conversation_id,
+                    before.as_deref(),
+                    after.as_deref(),
+                    limit,
+                ) {
+                    Ok((items, has_more)) => return Ok(MessagePage { items, has_more }),
+                    Err(err) => log::warn!("cache page: {}", err.error.message),
+                }
+            }
+
+            Ok(page)
+        }
+        Err(err) if err.is_network() => match cache {
+            Some(cache) => {
+                let (items, has_more) = cache.load_messages(
+                    &conversation_id,
+                    before.as_deref(),
+                    after.as_deref(),
+                    limit,
+                )?;
+                Ok(MessagePage { items, has_more })
+            }
+            None => Err(err),
+        },
+        Err(err) => Err(err),
+    }
+}
+
+/// Отправка: сначала outbox, затем сеть. `client_id` не меняется при повторах.
+#[tauri::command]
+pub async fn message_send(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    conversation_id: String,
+    text: String,
+    attachment_id: Option<String>,
+) -> Result<Message, AppError> {
+    if text.trim().is_empty() && attachment_id.is_none() {
+        return Err(AppError::validation("Введите сообщение"));
+    }
+
+    if text.len() > 4096 {
+        return Err(AppError::validation("Сообщение длиннее 4096 байт"));
+    }
+
+    let cache = state.cache()?;
+    let client = state.client();
+    let client_id = ulid::Ulid::new().to_string();
+    let now = now_ms();
+    let me = cache.user_id()?.unwrap_or_default();
+
+    cache.enqueue_outgoing(&conversation_id, &client_id, &me, &text, now)?;
+    emit_outbox(&app, &client_id, "sending", None, None);
+
+    match state
+        .http()
+        .message_send(
+            &client,
+            &conversation_id,
+            &client_id,
+            &text,
+            attachment_id.as_deref(),
+        )
+        .await
+    {
+        Ok(message) => {
+            if let Err(err) = cache.complete_outgoing(&client_id, &message) {
+                log::warn!("outbox complete: {}", err.error.message);
+            }
+            emit_outbox(&app, &client_id, "sent", Some(&message.id), None);
+            Ok(message)
+        }
+        Err(err) if err.is_network() => {
+            // В outbox нет attachment_id: повтор без файла отправил бы битый
+            // текст. Вложение не ставим в очередь — UI покажет ошибку.
+            if attachment_id.is_some() {
+                let _ = cache.outbox_drop(&client_id);
+                emit_outbox(&app, &client_id, "failed", None, Some(&err.error.code));
+                return Err(err);
+            }
+
+            let attempts = cache
+                .outbox_attempt_failed(&client_id, &err.error.message)
+                .unwrap_or(MAX_SEND_ATTEMPTS);
+
+            if attempts >= MAX_SEND_ATTEMPTS {
+                cache.outbox_give_up(&client_id)?;
+                emit_outbox(&app, &client_id, "failed", None, Some(&err.error.code));
+
+                return Ok(Message {
+                    id: client_id.clone(),
+                    conversation_id,
+                    sender_id: me,
+                    kind: crate::model::MessageKind::Text,
+                    body: text,
+                    client_id,
+                    status: MessageStatus::Failed,
+                    sent_at: now,
+                    delivered_at: None,
+                    read_at: None,
+                    failed_at: Some(now_ms()),
+                    fail_reason: None,
+                    attachment: None,
+                });
+            }
+
+            Ok(Message {
+                id: client_id.clone(),
+                conversation_id,
+                sender_id: me,
+                kind: crate::model::MessageKind::Text,
+                body: text,
+                client_id,
+                status: MessageStatus::Sending,
+                sent_at: now,
+                delivered_at: None,
+                read_at: None,
+                failed_at: None,
+                fail_reason: None,
+                attachment: None,
+            })
+        }
+        Err(err) => {
+            if let Err(drop_err) = cache.outbox_drop(&client_id) {
+                log::warn!("outbox drop: {}", drop_err.error.message);
+            }
+            emit_outbox(&app, &client_id, "failed", None, Some(&err.error.code));
+            Err(err)
+        }
+    }
+}
+
+/// Отметка прочтения: локально сразу, на сервер — `POST …/read`.
+#[tauri::command]
+pub async fn conversation_read(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    up_to: String,
+) -> Result<(), AppError> {
+    let client = state.client();
+
+    if let Ok(cache) = state.cache() {
+        let me = cache.user_id()?;
+        if let Err(err) = cache.mark_read(&conversation_id, &up_to, now_ms(), me.as_deref()) {
+            log::warn!("cache read: {}", err.error.message);
+        }
+    }
+
+    state
+        .http()
+        .conversation_read(&client, &conversation_id, &up_to)
+        .await
+}
+
+/// `DELETE /api/v1/conversations/{id}`: скрывает беседу у пользователя
+/// на всех устройствах; сообщения остаются у собеседника и в админке.
+#[tauri::command]
+pub async fn conversation_delete(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<(), AppError> {
+    let client = state.client();
+    client
+        .delete_conversation(&conversation_id)
+        .await
+        .map_err(AppError::from)
+}
+
+/// `DELETE /api/v1/messages/{id}`: `scope=me` — скрыть у себя, `all` — у обоих.
+#[tauri::command]
+pub async fn message_delete(
+    state: State<'_, AppState>,
+    message_id: String,
+    scope: String,
+) -> Result<(), AppError> {
+    if !matches!(scope.as_str(), "me" | "all") {
+        return Err(AppError::validation("scope: me или all"));
+    }
+
+    let client = state.client();
+    client
+        .delete_message(&message_id, &scope)
+        .await
+        .map_err(AppError::from)
+}
+
+/// `POST /api/v1/me/avatar`: base64 из UI → сырые байты, без JSON.
+#[tauri::command]
+pub async fn avatar_upload(
+    state: State<'_, AppState>,
+    base64: String,
+    content_type: String,
+) -> Result<AvatarResponse, AppError> {
+    use base64::Engine as _;
+
+    if !matches!(content_type.as_str(), "image/png" | "image/jpeg") {
+        return Err(AppError::validation(
+            "Content-Type: image/png или image/jpeg",
+        ));
+    }
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(base64.as_bytes())
+        .map_err(|err| AppError::validation(format!("Некорректный base64: {err}")))?;
+
+    if bytes.len() > MAX_AVATAR_BYTES {
+        return Err(AppError::new("payload_too_large", "Аватар больше 2 МиБ"));
+    }
+
+    let client = state.client();
+    client
+        .upload_avatar(bytes, &content_type)
+        .await
+        .map_err(AppError::from)
+}
+
+/// Поиск по `@нику` ([[CONTRACT|Контракт]] §5).
+#[tauri::command]
+pub async fn users_search(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Items<UserPublic>, AppError> {
+    let client = state.client();
+    let items = state.http().users_search(&client, &query).await?;
+    Ok(Items { items })
+}
+
+/// Создаёт код контакта на 24 часа.
+#[tauri::command]
+pub async fn contact_code_create(state: State<'_, AppState>) -> Result<ContactCode, AppError> {
+    let client = state.client();
+    state.http().contact_code_create(&client).await
+}
+
+/// Раскрывает код контакта в публичного пользователя.
+#[tauri::command]
+pub async fn contact_code_resolve(
+    state: State<'_, AppState>,
+    code: String,
+) -> Result<UserPublic, AppError> {
+    let client = state.client();
+    state.http().contact_code_resolve(&client, &code).await
+}
+
+/// Запускает WebSocket-поток.
+#[tauri::command]
+pub async fn stream_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<StreamState, AppError> {
+    let client = state.client();
+
+    if client.token().is_none() {
+        return Err(AppError::new("unauthenticated", "Нет активной сессии"));
+    }
+
+    let cache = state.cache()?;
+    state.stream().start(app, client, cache)?;
+
+    Ok(StreamState {
+        state: state.stream().state(),
+    })
+}
+
+/// Останавливает WebSocket-поток.
+#[tauri::command]
+pub async fn stream_stop(state: State<'_, AppState>) -> Result<(), AppError> {
+    state.stream().stop();
+    Ok(())
+}
+
+/// Кадр `typing` в текущий WebSocket ([[CONTRACT|Контракт]] §7).
+#[tauri::command]
+pub async fn stream_typing(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<(), AppError> {
+    state
+        .stream()
+        .enqueue(mm_api::send_typing(&conversation_id))
+}
+
+/// Кадры `delivered` в текущий WebSocket, с нарезкой по 500 id.
+#[tauri::command]
+pub async fn stream_delivered(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<(), AppError> {
+    for frame in mm_api::send_delivered(&ids) {
+        state.stream().enqueue(frame)?;
+    }
+    Ok(())
+}
+
+/// Смена пароля; сервер отзывает остальные сессии.
+#[tauri::command]
+pub async fn password_change(
+    state: State<'_, AppState>,
+    current_password: String,
+    new_password: String,
+) -> Result<(), AppError> {
+    if new_password.chars().count() < 10 || new_password.chars().count() > 128 {
+        return Err(AppError::validation("Пароль от 10 до 128 символов"));
+    }
+
+    let client = state.client();
+    state
+        .http()
+        .password_change(&client, &current_password, &new_password)
+        .await
+}
+
+/// Список своих сессий.
+#[tauri::command]
+pub async fn sessions_list(state: State<'_, AppState>) -> Result<Items<Session>, AppError> {
+    let client = state.client();
+    let items = state.http().sessions_list(&client).await?;
+    Ok(Items { items })
+}
+
+/// Отзыв своей сессии по id.
+#[tauri::command]
+pub async fn session_revoke(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), AppError> {
+    let client = state.client();
+    state.http().session_revoke(&client, &session_id).await
+}

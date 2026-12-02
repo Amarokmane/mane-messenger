@@ -1,0 +1,1135 @@
+//! Аутентификация, сессии, CSRF-помощники и CLI сброса пароля.
+
+use std::{
+    fmt::Write as _,
+    net::SocketAddr,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use argon2::{
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    Algorithm, Argon2, Params, Version,
+};
+use axum::{
+    extract::{ConnectInfo, Extension, FromRequestParts, Path, State},
+    http::{
+        header::{COOKIE, SET_COOKIE, USER_AGENT},
+        request::Parts,
+        HeaderMap, HeaderValue, StatusCode,
+    },
+    response::{IntoResponse, Response},
+    Json,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use rand::{rngs::OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
+use ulid::Ulid;
+
+use crate::{
+    audit,
+    config::{Config, RegistrationMode},
+    error::{AppError, RequestId},
+    http::{ApiJson, AppState, ClientAddr},
+};
+
+pub const SESSION_COOKIE: &str = "mm_session";
+const SESSION_TTL_MS: i64 = 2_592_000_000;
+const SESSION_RENEW_AFTER_MS: i64 = 86_400_000;
+const RESET_TTL_MS: i64 = 900_000;
+const SESSION_TOKEN_BYTES: usize = 32;
+const MAX_USER_AGENT_CHARS: usize = 256;
+pub(crate) const DUMMY_PASSWORD: &str = "mm-dummy-password-not-a-real-account";
+
+/// Объект пользователя из контракта §6.
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct User {
+    pub id: String,
+    pub email: String,
+    #[serde(skip)]
+    pub pass_hash: String,
+    pub display_name: String,
+    pub role: String,
+    pub disabled: bool,
+    pub deleted_at: Option<i64>,
+    pub created_at: i64,
+    pub last_seen: Option<i64>,
+    /// Абсолютный URL аватара; заполняется в ответах, из БД не читается.
+    #[sqlx(default)]
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct UserResponse {
+    user: User,
+}
+
+#[derive(Serialize)]
+pub struct ItemsResponse<T> {
+    items: Vec<T>,
+}
+
+#[derive(Serialize)]
+pub struct SessionItem {
+    id: String,
+    user_id: String,
+    ua: Option<String>,
+    ip: Option<String>,
+    created_at: i64,
+    expires_at: i64,
+    current: bool,
+}
+
+#[derive(Deserialize)]
+pub struct RegisterRequest {
+    pub email: String,
+    pub password: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct LoginRequest {
+    pub email: String,
+    pub password: String,
+}
+
+#[derive(Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+#[derive(Deserialize)]
+pub struct ResetPasswordRequest {
+    pub email: String,
+    pub token: String,
+    pub new_password: String,
+}
+
+/// Аутентифицированный пользователь и его текущая сессия.
+#[derive(Debug, Clone)]
+pub struct AuthUser {
+    pub user: User,
+    pub session_id: String,
+    pub token_hash: Vec<u8>,
+    pub request_id: RequestId,
+    pub ip: String,
+}
+
+#[derive(FromRow)]
+struct SessionRow {
+    id: String,
+    user_id: String,
+    expires_at: i64,
+}
+
+#[derive(FromRow)]
+struct SessionRowFull {
+    id: String,
+    user_id: String,
+    ua: Option<String>,
+    ip: Option<String>,
+    created_at: i64,
+    expires_at: i64,
+    token_hash: Vec<u8>,
+}
+
+impl FromRequestParts<AppState> for AuthUser {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let request_id = parts
+            .extensions
+            .get::<RequestId>()
+            .cloned()
+            .unwrap_or_default();
+
+        let Some(token) = session_cookie_value(&parts.headers) else {
+            return Err(AppError::unauthenticated(request_id));
+        };
+        let token_hash = Sha256::digest(token.as_bytes()).to_vec();
+
+        let session: Option<SessionRow> =
+            sqlx::query_as("SELECT id, user_id, expires_at FROM sessions WHERE token_hash = ?")
+                .bind(&token_hash)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|err| db_error(err, &request_id, "auth session lookup"))?;
+
+        let Some(session) = session else {
+            return Err(AppError::unauthenticated(request_id));
+        };
+
+        let now = now_ms();
+        if session.expires_at <= now {
+            let _ = sqlx::query("DELETE FROM sessions WHERE id = ?")
+                .bind(&session.id)
+                .execute(&state.pool)
+                .await;
+            return Err(AppError::unauthenticated(request_id));
+        }
+
+        let user: Option<User> = sqlx::query_as(
+            "SELECT id, email, pass_hash, display_name, role, disabled, deleted_at, \
+             created_at, last_seen FROM users WHERE id = ?",
+        )
+        .bind(&session.user_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|err| db_error(err, &request_id, "auth user lookup"))?;
+
+        let Some(user) = user else {
+            return Err(AppError::unauthenticated(request_id));
+        };
+        if user.disabled || user.deleted_at.is_some() {
+            return Err(AppError::unauthenticated(request_id));
+        }
+
+        let renew_at = session.expires_at - (SESSION_TTL_MS - SESSION_RENEW_AFTER_MS);
+        if now >= renew_at {
+            if let Err(err) = sqlx::query("UPDATE sessions SET expires_at = ? WHERE id = ?")
+                .bind(now + SESSION_TTL_MS)
+                .bind(&session.id)
+                .execute(&state.pool)
+                .await
+            {
+                tracing::warn!(error = %err, "failed to renew session");
+            }
+        }
+
+        if let Err(err) = sqlx::query("UPDATE users SET last_seen = ? WHERE id = ?")
+            .bind(now)
+            .bind(&user.id)
+            .execute(&state.pool)
+            .await
+        {
+            tracing::warn!(error = %err, "failed to update last_seen");
+        }
+
+        let ip = client_ip(
+            &parts.headers,
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|info| info.0),
+            state.config.trust_proxy,
+        );
+
+        Ok(Self {
+            user,
+            session_id: session.id,
+            token_hash,
+            request_id,
+            ip,
+        })
+    }
+}
+
+/// `GET /api/v1/auth/config`
+pub async fn auth_config(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|err| db_error(err, &request_id, "auth config"))?;
+
+    Ok(Json(serde_json::json!({
+        "registration": state.config.registration.to_string(),
+        "signup_code_required": state.config.signup_code.is_some(),
+        "bootstrap_required": users == 0,
+    })))
+}
+
+/// `POST /api/v1/auth/register`
+pub async fn register(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    addr: ClientAddr,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<RegisterRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    if state.config.registration == RegistrationMode::Closed {
+        return Err(AppError::registration_closed(request_id));
+    }
+
+    let ip = client_ip(&headers, addr.0, state.config.trust_proxy);
+    if let Err(retry_after) = state.register_limiter.check(&ip) {
+        return Err(AppError::rate_limited(request_id, retry_after));
+    }
+
+    let result = register_inner(&state, &request_id, request).await;
+    if result.is_err() {
+        state.register_limiter.record(&ip);
+    }
+    let user = result?;
+
+    let now = now_ms();
+    audit::record(
+        &state.pool,
+        Some(&user.id),
+        "user.registered",
+        "ok",
+        Some(&user.id),
+        Some(&ip),
+        now,
+    )
+    .await;
+
+    Ok((StatusCode::CREATED, Json(UserResponse { user })))
+}
+
+async fn register_inner(
+    state: &AppState,
+    request_id: &RequestId,
+    request: RegisterRequest,
+) -> Result<User, AppError> {
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(|err| db_error(err, request_id, "register acquire"))?;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| db_error(err, request_id, "register begin"))?;
+
+    match register_in_tx(&mut conn, state, request_id, request).await {
+        Ok(user) => {
+            sqlx::query("COMMIT")
+                .execute(&mut *conn)
+                .await
+                .map_err(|err| db_error(err, request_id, "register commit"))?;
+            Ok(user)
+        }
+        Err(err) => {
+            if let Err(rollback_err) = sqlx::query("ROLLBACK").execute(&mut *conn).await {
+                tracing::error!(error = %rollback_err, "register rollback failed");
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn register_in_tx(
+    conn: &mut SqliteConnection,
+    state: &AppState,
+    request_id: &RequestId,
+    request: RegisterRequest,
+) -> Result<User, AppError> {
+    let now = now_ms();
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|err| db_error(err, request_id, "register count"))?;
+
+    let email = normalize_email(&request.email);
+    let code = request.code.as_deref().unwrap_or_default();
+
+    if users == 0 {
+        if !code_matches(&state.config.invite, code) {
+            return Err(AppError::invalid_invite(request_id.clone()));
+        }
+    } else {
+        if let Some(expected) = state.config.signup_code.as_deref() {
+            if !code_matches(expected, code) {
+                return Err(AppError::invalid_signup_code(request_id.clone()));
+            }
+        }
+        if state.config.registration == RegistrationMode::Invite {
+            let invite = normalize_code(code);
+            let valid: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM invites WHERE code = ? AND used_by IS NULL \
+                 AND (expires_at IS NULL OR expires_at > ?)",
+            )
+            .bind(&invite)
+            .bind(now)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|err| db_error(err, request_id, "register invite lookup"))?;
+            if valid.is_none() {
+                return Err(AppError::invalid_invite(request_id.clone()));
+            }
+        }
+    }
+
+    let taken: Option<i64> = sqlx::query_scalar("SELECT 1 FROM users WHERE email = ? LIMIT 1")
+        .bind(&email)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|err| db_error(err, request_id, "register email lookup"))?;
+    if taken.is_some() {
+        return Err(AppError::email_taken(request_id.clone()));
+    }
+
+    let display_name = request.display_name.trim().to_string();
+    if !valid_email(&email)
+        || !valid_password(&request.password)
+        || !valid_display_name(&display_name)
+    {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+
+    let pass_hash = hash_password(state, &request.password, request_id).await?;
+    let role = if users == 0 { "admin" } else { "user" };
+    let id = Ulid::new().to_string();
+
+    let inserted = sqlx::query(
+        "INSERT INTO users (id, email, pass_hash, display_name, role, created_at, last_seen) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&email)
+    .bind(&pass_hash)
+    .bind(&display_name)
+    .bind(role)
+    .bind(now)
+    .bind(now)
+    .execute(&mut *conn)
+    .await;
+
+    if let Err(err) = inserted {
+        if let sqlx::Error::Database(db) = &err {
+            if db.is_unique_violation() {
+                return Err(AppError::email_taken(request_id.clone()));
+            }
+        }
+        return Err(db_error(err, request_id, "register insert"));
+    }
+
+    if users == 0 {
+        let invite = normalize_code(code);
+        if let Err(err) = sqlx::query(
+            "UPDATE invites SET used_by = ?, used_at = ? \
+             WHERE code = ? AND used_by IS NULL",
+        )
+        .bind(&id)
+        .bind(now)
+        .bind(&invite)
+        .execute(&mut *conn)
+        .await
+        {
+            tracing::warn!(error = %err, "bootstrap invite redemption failed");
+        }
+    }
+
+    if users > 0 && state.config.registration == RegistrationMode::Invite {
+        let invite = normalize_code(code);
+        let updated = sqlx::query(
+            "UPDATE invites SET used_by = ?, used_at = ? \
+             WHERE code = ? AND used_by IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+        )
+        .bind(&id)
+        .bind(now)
+        .bind(&invite)
+        .bind(now)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| db_error(err, request_id, "register invite update"))?;
+        if updated.rows_affected() != 1 {
+            return Err(AppError::invalid_invite(request_id.clone()));
+        }
+    }
+
+    Ok(User {
+        id,
+        email,
+        pass_hash,
+        display_name,
+        role: role.to_string(),
+        disabled: false,
+        deleted_at: None,
+        created_at: now,
+        last_seen: Some(now),
+        avatar_url: None,
+    })
+}
+
+/// `POST /api/v1/auth/login`
+pub async fn login(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    addr: ClientAddr,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<LoginRequest>,
+) -> Result<Response, AppError> {
+    let ip = client_ip(&headers, addr.0, state.config.trust_proxy);
+    let email = normalize_email(&request.email);
+    let key = format!("{ip}|{email}");
+
+    if let Err(retry_after) = state.login_limiter.check(&key) {
+        return Err(AppError::too_many_attempts(request_id, retry_after));
+    }
+
+    let user: Option<User> = sqlx::query_as(
+        "SELECT id, email, pass_hash, display_name, role, disabled, deleted_at, \
+         created_at, last_seen FROM users WHERE email = ?",
+    )
+    .bind(&email)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|err| db_error(err, &request_id, "login lookup"))?;
+
+    let hash = user
+        .as_ref()
+        .map_or_else(|| state.dummy_hash.to_string(), |u| u.pass_hash.clone());
+    let valid = verify_password(&state, &request.password, &hash, &request_id).await?;
+
+    if !valid || user.is_none() {
+        state.login_limiter.record(&key);
+        let now = now_ms();
+        audit::record(
+            &state.pool,
+            user.as_ref().map(|u| u.id.as_str()),
+            "auth.login_failed",
+            "failed",
+            Some(&email),
+            Some(&ip),
+            now,
+        )
+        .await;
+        return Err(AppError::invalid_credentials(request_id));
+    }
+
+    let Some(mut user) = user else {
+        state.login_limiter.record(&key);
+        return Err(AppError::invalid_credentials(request_id));
+    };
+
+    state.login_limiter.clear(&key);
+    let now = now_ms();
+
+    if user.disabled {
+        audit::record(
+            &state.pool,
+            Some(&user.id),
+            "auth.login_failed",
+            "failed",
+            Some(&email),
+            Some(&ip),
+            now,
+        )
+        .await;
+        return Err(AppError::account_disabled(request_id));
+    }
+    if user.deleted_at.is_some() {
+        audit::record(
+            &state.pool,
+            Some(&user.id),
+            "auth.login_failed",
+            "failed",
+            Some(&email),
+            Some(&ip),
+            now,
+        )
+        .await;
+        return Err(AppError::account_deleted(request_id));
+    }
+
+    let (token, token_hash) = new_session_token();
+    let session_id = Ulid::new().to_string();
+    let ua = user_agent(&headers);
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|err| db_error(err, &request_id, "login begin"))?;
+
+    sqlx::query(
+        "INSERT INTO sessions (id, token_hash, user_id, created_at, expires_at, ua, ip) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&session_id)
+    .bind(&token_hash)
+    .bind(&user.id)
+    .bind(now)
+    .bind(now + SESSION_TTL_MS)
+    .bind(&ua)
+    .bind(&ip)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| db_error(err, &request_id, "login session insert"))?;
+
+    sqlx::query("UPDATE users SET last_seen = ? WHERE id = ?")
+        .bind(now)
+        .bind(&user.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| db_error(err, &request_id, "login last_seen"))?;
+
+    tx.commit()
+        .await
+        .map_err(|err| db_error(err, &request_id, "login commit"))?;
+
+    user.last_seen = Some(now);
+
+    audit::record(
+        &state.pool,
+        Some(&user.id),
+        "auth.login_succeeded",
+        "ok",
+        Some(&user.id),
+        Some(&ip),
+        now,
+    )
+    .await;
+
+    user.avatar_url = crate::users::avatar_url_for(&state, &user.id).await;
+    let mut response = Json(UserResponse { user }).into_response();
+    attach_cookie(
+        &mut response,
+        session_cookie(&token, &state.config),
+        &request_id,
+    )?;
+    Ok(response)
+}
+
+/// `POST /api/v1/auth/logout`
+pub async fn logout(State(state): State<AppState>, auth: AuthUser) -> Result<Response, AppError> {
+    let request_id = auth.request_id.clone();
+    let deleted = sqlx::query("DELETE FROM sessions WHERE id = ?")
+        .bind(&auth.session_id)
+        .execute(&state.pool)
+        .await
+        .map_err(|err| db_error(err, &request_id, "logout delete"))?;
+
+    if deleted.rows_affected() > 0 {
+        audit::record(
+            &state.pool,
+            Some(&auth.user.id),
+            "session.revoked",
+            "ok",
+            Some(&auth.session_id),
+            Some(&auth.ip),
+            now_ms(),
+        )
+        .await;
+    }
+
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    attach_cookie(&mut response, clear_cookie(&state.config), &request_id)?;
+    Ok(response)
+}
+
+/// `GET /api/v1/me`
+pub async fn me(State(state): State<AppState>, auth: AuthUser) -> Json<UserResponse> {
+    let mut user = auth.user;
+    user.avatar_url = crate::users::avatar_url_for(&state, &user.id).await;
+    Json(UserResponse { user })
+}
+
+/// `POST /api/v1/auth/password`
+pub async fn change_password(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ApiJson(request): ApiJson<ChangePasswordRequest>,
+) -> Result<StatusCode, AppError> {
+    let request_id = auth.request_id.clone();
+
+    if !valid_password(&request.new_password) || request.current_password.is_empty() {
+        return Err(AppError::validation_failed(request_id));
+    }
+
+    let valid = verify_password(
+        &state,
+        &request.current_password,
+        &auth.user.pass_hash,
+        &request_id,
+    )
+    .await?;
+
+    if !valid {
+        audit::record(
+            &state.pool,
+            Some(&auth.user.id),
+            "user.password_reset",
+            "failed",
+            Some(&auth.user.id),
+            Some(&auth.ip),
+            now_ms(),
+        )
+        .await;
+        return Err(AppError::invalid_password(request_id));
+    }
+
+    let new_hash = hash_password(&state, &request.new_password, &request_id).await?;
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|err| db_error(err, &request_id, "password begin"))?;
+
+    sqlx::query("UPDATE users SET pass_hash = ? WHERE id = ?")
+        .bind(&new_hash)
+        .bind(&auth.user.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| db_error(err, &request_id, "password update"))?;
+
+    sqlx::query("DELETE FROM sessions WHERE user_id = ? AND id <> ?")
+        .bind(&auth.user.id)
+        .bind(&auth.session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| db_error(err, &request_id, "password revoke sessions"))?;
+
+    tx.commit()
+        .await
+        .map_err(|err| db_error(err, &request_id, "password commit"))?;
+
+    audit::record(
+        &state.pool,
+        Some(&auth.user.id),
+        "user.password_reset",
+        "ok",
+        Some(&auth.user.id),
+        Some(&auth.ip),
+        now_ms(),
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/v1/auth/sessions`
+pub async fn sessions(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<ItemsResponse<SessionItem>>, AppError> {
+    let now = now_ms();
+    let rows: Vec<SessionRowFull> = sqlx::query_as(
+        "SELECT id, user_id, ua, ip, created_at, expires_at, token_hash \
+         FROM sessions WHERE user_id = ? AND expires_at > ? \
+         ORDER BY created_at DESC",
+    )
+    .bind(&auth.user.id)
+    .bind(now)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|err| db_error(err, &auth.request_id, "sessions list"))?;
+
+    let items = rows
+        .into_iter()
+        .map(|row| SessionItem {
+            current: row.token_hash == auth.token_hash,
+            id: row.id,
+            user_id: row.user_id,
+            ua: row.ua,
+            ip: row.ip,
+            created_at: row.created_at,
+            expires_at: row.expires_at,
+        })
+        .collect();
+
+    Ok(Json(ItemsResponse { items }))
+}
+
+/// `DELETE /api/v1/auth/sessions/{id}`
+pub async fn delete_session(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(session_id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    let deleted = sqlx::query("DELETE FROM sessions WHERE id = ? AND user_id = ?")
+        .bind(&session_id)
+        .bind(&auth.user.id)
+        .execute(&state.pool)
+        .await
+        .map_err(|err| db_error(err, &auth.request_id, "session delete"))?;
+
+    if deleted.rows_affected() == 0 {
+        return Err(AppError::not_found(auth.request_id));
+    }
+
+    audit::record(
+        &state.pool,
+        Some(&auth.user.id),
+        "session.revoked",
+        "ok",
+        Some(&session_id),
+        Some(&auth.ip),
+        now_ms(),
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/v1/auth/reset-password`
+pub async fn reset_password(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    addr: ClientAddr,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<ResetPasswordRequest>,
+) -> Result<StatusCode, AppError> {
+    let ip = client_ip(&headers, addr.0, state.config.trust_proxy);
+    if let Err(retry_after) = state.reset_limiter.hit(&ip) {
+        return Err(AppError::rate_limited(request_id, retry_after));
+    }
+
+    if !valid_password(&request.new_password) {
+        return Err(AppError::validation_failed(request_id));
+    }
+
+    let email = normalize_email(&request.email);
+    let token_hash = sha256_hex(request.token.trim());
+    let now = now_ms();
+
+    let user_id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM users WHERE email = ? AND reset_token_hash = ? \
+         AND reset_expires_at > ?",
+    )
+    .bind(&email)
+    .bind(&token_hash)
+    .bind(now)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|err| db_error(err, &request_id, "reset lookup"))?;
+
+    let Some(user_id) = user_id else {
+        return Err(AppError::invalid_token(request_id));
+    };
+
+    let new_hash = hash_password(&state, &request.new_password, &request_id).await?;
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|err| db_error(err, &request_id, "reset begin"))?;
+
+    let updated = sqlx::query(
+        "UPDATE users SET pass_hash = ?, reset_token_hash = NULL, reset_expires_at = NULL \
+         WHERE id = ? AND reset_token_hash = ? AND reset_expires_at > ?",
+    )
+    .bind(&new_hash)
+    .bind(&user_id)
+    .bind(&token_hash)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| db_error(err, &request_id, "reset update"))?;
+
+    if updated.rows_affected() != 1 {
+        let _ = tx.rollback().await;
+        return Err(AppError::invalid_token(request_id));
+    }
+
+    sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| db_error(err, &request_id, "reset revoke sessions"))?;
+
+    tx.commit()
+        .await
+        .map_err(|err| db_error(err, &request_id, "reset commit"))?;
+
+    audit::record(
+        &state.pool,
+        Some(&user_id),
+        "auth.reset_completed",
+        "ok",
+        Some(&user_id),
+        Some(&ip),
+        now,
+    )
+    .await;
+    audit::record(
+        &state.pool,
+        Some(&user_id),
+        "user.password_reset",
+        "ok",
+        Some(&user_id),
+        Some(&ip),
+        now,
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// CLI: выдать одноразовый reset-токен и отозвать сессии.
+pub async fn cli_reset_password(
+    pool: &SqlitePool,
+    email: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let email = normalize_email(email);
+    let user_id: Option<String> = sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
+        .bind(&email)
+        .fetch_optional(pool)
+        .await?;
+
+    let Some(user_id) = user_id else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("user not found: {email}"),
+        )
+        .into());
+    };
+
+    let (token, _) = new_session_token();
+    let token_hash = sha256_hex(&token);
+    let now = now_ms();
+    let expires_at = now + RESET_TTL_MS;
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE users SET reset_token_hash = ?, reset_expires_at = ? WHERE id = ?")
+        .bind(&token_hash)
+        .bind(expires_at)
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    audit::record(
+        pool,
+        None,
+        "auth.reset_requested",
+        "ok",
+        Some(&user_id),
+        None,
+        now,
+    )
+    .await;
+
+    Ok(token)
+}
+
+/// Хеширование пароля без async-обёртки — для старта приложения.
+pub fn hash_password_blocking(password: &str) -> Result<String, String> {
+    let mut salt_bytes = [0_u8; 16];
+    OsRng.fill_bytes(&mut salt_bytes);
+    let salt = SaltString::encode_b64(&salt_bytes).map_err(|err| err.to_string())?;
+    let hash = argon2()?
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|err| err.to_string())?;
+    Ok(hash.to_string())
+}
+
+fn verify_password_blocking(password: &str, hash: &str) -> Result<bool, String> {
+    let parsed = PasswordHash::new(hash).map_err(|err| err.to_string())?;
+    Ok(argon2()?
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok())
+}
+
+fn argon2() -> Result<Argon2<'static>, String> {
+    let params = Params::new(65_536, 3, 1, Some(32)).map_err(|err| err.to_string())?;
+    Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
+}
+
+async fn hash_password(
+    state: &AppState,
+    password: &str,
+    request_id: &RequestId,
+) -> Result<String, AppError> {
+    let permit = state
+        .argon_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::busy(request_id.clone()))?;
+    let password = password.to_string();
+
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        hash_password_blocking(&password)
+    })
+    .await;
+
+    match result {
+        Ok(Ok(hash)) => Ok(hash),
+        Ok(Err(err)) => {
+            tracing::error!(error = %err, "password hashing failed");
+            Err(AppError::internal(request_id.clone()))
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "password hashing task failed");
+            Err(AppError::internal(request_id.clone()))
+        }
+    }
+}
+
+async fn verify_password(
+    state: &AppState,
+    password: &str,
+    hash: &str,
+    request_id: &RequestId,
+) -> Result<bool, AppError> {
+    let permit = state
+        .argon_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::busy(request_id.clone()))?;
+    let password = password.to_string();
+    let hash = hash.to_string();
+
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        verify_password_blocking(&password, &hash)
+    })
+    .await;
+
+    match result {
+        Ok(Ok(valid)) => Ok(valid),
+        Ok(Err(err)) => {
+            tracing::error!(error = %err, "password verification failed");
+            Err(AppError::internal(request_id.clone()))
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "password verification task failed");
+            Err(AppError::internal(request_id.clone()))
+        }
+    }
+}
+
+fn new_session_token() -> (String, Vec<u8>) {
+    let mut bytes = [0_u8; SESSION_TOKEN_BYTES];
+    OsRng.fill_bytes(&mut bytes);
+    let token = URL_SAFE_NO_PAD.encode(bytes);
+    let hash = Sha256::digest(token.as_bytes()).to_vec();
+    (token, hash)
+}
+
+pub fn sha256_hex(value: &str) -> String {
+    hex(&Sha256::digest(value.as_bytes()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn session_cookie(token: &str, config: &Config) -> String {
+    format!(
+        "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000{}",
+        secure_suffix(config)
+    )
+}
+
+fn clear_cookie(config: &Config) -> String {
+    format!(
+        "{SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{}",
+        secure_suffix(config)
+    )
+}
+
+fn secure_suffix(config: &Config) -> &'static str {
+    if config.cookie_secure {
+        "; Secure"
+    } else {
+        ""
+    }
+}
+
+fn attach_cookie(
+    response: &mut Response,
+    cookie: String,
+    request_id: &RequestId,
+) -> Result<(), AppError> {
+    let value =
+        HeaderValue::from_str(&cookie).map_err(|_| AppError::internal(request_id.clone()))?;
+    response.headers_mut().append(SET_COOKIE, value);
+    Ok(())
+}
+
+pub fn session_cookie_value(headers: &HeaderMap) -> Option<&str> {
+    cookie_value(headers, SESSION_COOKIE)
+}
+
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|part| {
+            let (key, value) = part.trim().split_once('=')?;
+            (key == name).then_some(value)
+        })
+        .next()
+}
+
+pub fn client_ip(headers: &HeaderMap, addr: Option<SocketAddr>, trust_proxy: bool) -> String {
+    if trust_proxy {
+        if let Some(value) = headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+        {
+            if let Some(first) = value.split(',').next() {
+                let first = first.trim();
+                if !first.is_empty() {
+                    return first.to_string();
+                }
+            }
+        }
+    }
+    addr.map_or_else(|| "unknown".to_string(), |addr| addr.ip().to_string())
+}
+
+fn user_agent(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.chars().take(MAX_USER_AGENT_CHARS).collect())
+}
+
+fn normalize_email(raw: &str) -> String {
+    raw.trim().to_lowercase()
+}
+
+fn normalize_code(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_uppercase()
+        .chars()
+        .map(|ch| match ch {
+            'I' | 'L' => '1',
+            'O' => '0',
+            other => other,
+        })
+        .collect()
+}
+
+fn code_matches(expected: &str, provided: &str) -> bool {
+    !provided.trim().is_empty() && normalize_code(expected) == normalize_code(provided)
+}
+
+fn valid_email(email: &str) -> bool {
+    let len = email.chars().count();
+    (3..=254).contains(&len) && email.contains('@')
+}
+
+fn valid_password(password: &str) -> bool {
+    let len = password.chars().count();
+    (10..=128).contains(&len)
+}
+
+fn valid_display_name(name: &str) -> bool {
+    let len = name.chars().count();
+    (1..=64).contains(&len)
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as i64)
+}
+
+fn db_error(err: sqlx::Error, request_id: &RequestId, context: &'static str) -> AppError {
+    tracing::error!(error = %err, context, "database error");
+    AppError::internal(request_id.clone())
+}

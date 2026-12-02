@@ -1,0 +1,757 @@
+/* Админ-панель: общий каркас и таблицы. Только токены из app.css. */
+
+.admin-shell {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+}
+
+/* ── Рейка 64px ───────────────────────────────────────────── */
+
+.admin-rail {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 4px;
+  width: var(--rail);
+  padding: 8px 0;
+  border-right: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.admin-rail-item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  height: 56px;
+  padding: 8px 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+  transition:
+    background-color var(--t) var(--ease),
+    color var(--t) var(--ease);
+}
+
+.admin-rail-item:hover {
+  background: var(--surface-2);
+}
+
+.admin-rail-item.active {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.admin-rail-item .bar {
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  left: 0;
+  width: 2px;
+  background: var(--accent);
+  opacity: 0;
+  transition: opacity var(--t) var(--ease);
+}
+
+.admin-rail-item.active .bar {
+  opacity: 1;
+}
+
+.admin-rail-item .label {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 10px;
+  letter-spacing: -0.01em;
+  line-height: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Каркас контента ──────────────────────────────────────── */
+
+.admin-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.admin-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 16px;
+  height: var(--header);
+  padding: 0 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.admin-head-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.admin-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.2;
+}
+
+.admin-sub {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.admin-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.admin-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px;
+}
+
+.admin-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: 100%;
+  max-width: 1080px;
+  margin: 0 auto;
+}
+
+/* ── Кнопки и поля ────────────────────────────────────────── */
+
+.admin-btn,
+.admin-btn-ghost,
+.admin-btn-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    opacity var(--t) var(--ease),
+    background-color var(--t) var(--ease);
+}
+
+.admin-btn {
+  background: var(--accent);
+  color: var(--bg);
+}
+
+.admin-btn-ghost {
+  border-color: var(--border);
+  background: transparent;
+  color: var(--text);
+}
+
+.admin-btn-ghost:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.admin-btn-danger {
+  background: var(--danger);
+  color: var(--bg);
+}
+
+.admin-btn:disabled,
+.admin-btn-ghost:disabled,
+.admin-btn-danger:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.admin-input {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.admin-input::placeholder {
+  color: var(--muted);
+}
+
+.admin-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.admin-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1;
+  max-width: 360px;
+  color: var(--muted);
+}
+
+.admin-search svg {
+  position: absolute;
+  left: 10px;
+  pointer-events: none;
+}
+
+.admin-search .admin-input {
+  width: 100%;
+  padding-left: 32px;
+}
+
+.admin-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.admin-count {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* ── Таблица ──────────────────────────────────────────────── */
+
+.admin-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+
+.admin-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.admin-table th {
+  height: 36px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-align: left;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.admin-table td {
+  height: 44px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.admin-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.admin-table tbody tr:hover {
+  background: var(--surface-2);
+}
+
+.admin-table .num {
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.admin-link {
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--t) var(--ease);
+}
+
+.admin-link:hover {
+  background: var(--surface-2);
+}
+
+.admin-link.danger {
+  color: var(--danger);
+}
+
+.admin-muted {
+  color: var(--muted);
+}
+
+.admin-mono {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.admin-nowrap {
+  white-space: nowrap;
+}
+
+.admin-ua {
+  display: block;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Метки статуса ────────────────────────────────────────── */
+
+.admin-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.admin-badge.success {
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  color: var(--success);
+}
+
+.admin-badge.warning {
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  color: var(--warning);
+}
+
+.admin-badge.danger {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger);
+}
+
+.admin-badge.muted {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+/* ── Состояния ────────────────────────────────────────────── */
+
+.admin-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 220px;
+  padding: 32px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  text-align: center;
+}
+
+.admin-state-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.admin-state-text {
+  max-width: 440px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.admin-state-text code {
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.admin-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.admin-skeleton-row {
+  height: 44px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  animation: admin-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes admin-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.admin-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.admin-banner .admin-token {
+  flex: 1;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+/* ── Модалка ──────────────────────────────────────────────── */
+
+.admin-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--bg) 78%, transparent);
+}
+
+.admin-modal {
+  width: 400px;
+  max-width: 100%;
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+
+.admin-modal-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.admin-modal-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.admin-modal-text {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.admin-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.admin-field-label {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.admin-field .admin-input {
+  width: 100%;
+}
+
+.admin-modal-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.admin-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.admin-token {
+  display: block;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+/* ── Плитки статистики ────────────────────────────────────── */
+
+.admin-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.admin-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+
+.admin-tile-label {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.admin-tile-value {
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-tile-hint {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* ── Центрированные экраны (нет доступа) ──────────────────── */
+
+.admin-centered {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  padding: 24px;
+  background: var(--bg);
+}
+
+.admin-centered-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  max-width: 360px;
+  text-align: center;
+}
+
+/* ── Мобильная раскладка ≤720px ───────────────────────────── */
+
+.admin-bottom-nav {
+  display: none;
+}
+
+@media (max-width: 720px) {
+  .admin-shell {
+    flex-direction: column;
+    height: 100dvh;
+  }
+
+  .admin-body {
+    order: -1;
+  }
+
+  .admin-bottom-nav {
+    display: flex;
+    flex: none;
+    order: 1;
+    height: calc(56px + env(safe-area-inset-bottom));
+    padding-bottom: env(safe-area-inset-bottom);
+    border-top: 1px solid var(--border);
+    background: var(--surface);
+    z-index: 40;
+  }
+
+  .admin-bottom-tab {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    min-width: 0;
+    min-height: 44px;
+    border: 0;
+    background: none;
+    color: var(--muted);
+    font: inherit;
+    cursor: pointer;
+    transition: color var(--t) var(--ease);
+  }
+
+  .admin-bottom-tab.active {
+    color: var(--accent);
+  }
+
+  .admin-bottom-label {
+    max-width: 100%;
+    overflow: hidden;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.2;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .admin-head {
+    gap: 8px;
+    padding: 0 12px;
+  }
+
+  .admin-title {
+    font-size: 15px;
+  }
+
+  .admin-sub {
+    display: none;
+  }
+
+  .admin-head-actions .admin-btn-ghost {
+    height: 40px;
+    padding: 0 10px;
+  }
+
+  .admin-content {
+    padding: 12px;
+    overflow-x: hidden;
+  }
+
+  .admin-page {
+    min-width: 0;
+    gap: 12px;
+  }
+
+  .admin-toolbar {
+    gap: 8px;
+  }
+
+  .admin-search {
+    flex: 1 1 100%;
+    max-width: none;
+  }
+
+  .admin-count {
+    margin-left: 0;
+  }
+
+  .admin-btn,
+  .admin-btn-ghost,
+  .admin-btn-danger {
+    min-height: 44px;
+  }
+
+  .admin-input {
+    min-height: 44px;
+  }
+
+  .admin-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+
+  .admin-table-wrap {
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .admin-table {
+    min-width: 620px;
+  }
+
+  .admin-table th:first-child,
+  .admin-table td:first-child {
+    white-space: nowrap;
+  }
+
+  .admin-table th,
+  .admin-table td {
+    padding: 0 10px;
+  }
+
+  .admin-ua {
+    max-width: 180px;
+  }
+
+  .admin-modal-backdrop {
+    padding: 16px;
+  }
+
+  .admin-modal {
+    width: 100%;
+    max-width: none;
+  }
+
+  .admin-modal-actions {
+    flex-wrap: wrap;
+  }
+
+  .admin-modal-actions .admin-btn,
+  .admin-modal-actions .admin-btn-ghost,
+  .admin-modal-actions .admin-btn-danger {
+    flex: 1 1 140px;
+  }
+}
+
