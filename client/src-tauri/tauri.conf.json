@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Mane Messenger",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "identifier": "com.amarokmane.manemessenger",
   "build": {
     "frontendDist": "../dist",
@@ -33,6 +33,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -42,6 +43,17 @@
     ],
     "android": {
       "debugApplicationIdSuffix": ".debug"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDIxN0EzNjM2NUFGMEVDNzgKUldSNDdQQmFOalo2SWVwM29jbC9kbHhVRWI4b1p5VWY5OWxXclZqZHJQL3VpVEZxVUUyWFQzT0gK",
+      "endpoints": [
+        "https://github.com/Amarokmane/mane-messenger/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
     }
   }
 }

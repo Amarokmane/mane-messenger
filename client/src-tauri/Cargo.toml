@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.1.0"
+version = "1.0.0"
 description = "A Tauri App"
 authors = ["you"]
 license = ""
@@ -25,6 +25,8 @@ keyring = { version = "3.6", features = ["windows-native"] }
 tauri = { version = "2.13.0", features = ["protocol-asset"] }
 tauri-plugin-log = "2"
 tauri-plugin-notification = "2"
+tauri-plugin-process = "2"
+tauri-plugin-updater = "2"
 mm-api = { path = "../../crates/mm-api" }
 tokio = { version = "1", features = ["time", "macros", "rt", "sync"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

@@ -18,6 +18,8 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(commands::AppState::new(client, settings))
         .invoke_handler(tauri::generate_handler![
             auth::auth_save_token,
