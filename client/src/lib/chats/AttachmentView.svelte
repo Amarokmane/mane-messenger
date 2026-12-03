@@ -48,20 +48,22 @@
     initTransfers();
 
     if (kind === 'image') {
-      void thumbnailUrl(sha).then((url) => {
-        if (attachment.sha !== sha) return;
-        thumb = url;
-      });
-      if (!isCached(sha)) {
-        void ensureCached(sha).then(() => {
+      if (attachment.thumb) {
+        void thumbnailUrl(sha).then((url) => {
           if (attachment.sha !== sha) return;
-          if (thumb) return;
-          void originalUrl(sha).then((url) => {
-            if (attachment.sha !== sha) return;
-            if (url) original = url;
-            else error = 'Изображение недоступно';
-          });
+          thumb = url;
         });
+      }
+      // GIF должен анимироваться: показываем оригинал, превью остаётся заглушкой.
+      if (attachment.mime === 'image/gif' || !attachment.thumb) {
+        void originalUrl(sha).then((url) => {
+          if (attachment.sha !== sha) return;
+          if (url) original = url;
+          else if (!attachment.thumb) error = 'Изображение недоступно';
+        });
+      }
+      if (!isCached(sha)) {
+        void ensureCached(sha);
       }
     } else if (kind === 'video') {
       void originalUrl(sha).then((url) => {
@@ -95,6 +97,19 @@
       error = reason(cause);
     }
   }
+
+  /** Превью могло не сохраниться на сервере: пробуем оригинал. */
+  function onImageError(): void {
+    if (thumb) {
+      thumb = null;
+      void originalUrl(attachment.sha).then((url) => {
+        if (url) original = url;
+        else error = 'Изображение недоступно';
+      });
+      return;
+    }
+    error = 'Изображение недоступно';
+  }
 </script>
 
 {#if attachment.expired}
@@ -120,7 +135,7 @@
       aria-label="Открыть изображение на весь экран"
       onclick={openViewer}
     >
-      <img class="media" src={thumb ?? original} alt={attachment.name} />
+      <img class="media" src={original ?? thumb} alt={attachment.name} onerror={onImageError} />
       {#if progress}
         <span class="bar"><AttachmentProgress value={bar} label="Загрузка изображения" /></span>
       {/if}

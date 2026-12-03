@@ -274,7 +274,7 @@ async fn preview(
         return Err(AppError::gif_unavailable(rid.clone()));
     }
 
-    let url = format!("{GIPHY_MEDIA}/{id}/giphy_s.gif");
+    let url = format!("{GIPHY_MEDIA}/{id}/200w.gif");
     let response = state
         .http
         .get(url)
@@ -409,6 +409,10 @@ pub(crate) async fn save_gif_attachment(
         AppError::internal(request_id.clone())
     })?;
 
+    // Превью из первого кадра: без него клиент показывает битую картинку с именем файла.
+    let blob_path = storage.blob_path(&sha);
+    let thumb_ready = crate::files::ensure_thumb(pool, storage, &sha, &blob_path).await;
+
     let attachment_id = Ulid::new().to_string();
     let name = format!("{gif_id}.gif");
     sqlx::query(
@@ -444,7 +448,7 @@ pub(crate) async fn save_gif_attachment(
             blob_sha: sha,
         },
         true,
-        false,
+        thumb_ready,
         true,
     ))
 }

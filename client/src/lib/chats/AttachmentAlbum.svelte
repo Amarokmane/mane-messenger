@@ -32,6 +32,13 @@
 
   const requested = new Set<string>();
 
+  function onThumbError(attachment: Attachment): void {
+    if (attachment.kind !== 'image') return;
+    void originalUrl(attachment.sha).then((url) => {
+      if (url && thumbs[attachment.sha] !== url) thumbs[attachment.sha] = url;
+    });
+  }
+
   const visible = $derived(attachments.length > 9 ? attachments.slice(0, 9) : attachments);
   const overflow = $derived(Math.max(0, attachments.length - 9));
   const layout = $derived(`album-${Math.min(attachments.length, 10)}`);
@@ -39,7 +46,7 @@
   $effect(() => {
     initTransfers();
 
-    for (const attachment of attachments.slice(0, 4)) {
+    for (const attachment of visible) {
       if (attachment.expired || attachment.kind === 'file') continue;
 
       const sha = attachment.sha;
@@ -48,9 +55,16 @@
 
       if (attachment.kind === 'image' && !isCached(sha)) void ensureCached(sha);
 
-      void thumbnailUrl(sha).then((url) => {
-        if (url) thumbs[sha] = url;
-      });
+      if (attachment.mime === 'image/gif' || !attachment.thumb) {
+        // GIF должен анимироваться, а без превью иначе будет пустая плитка.
+        void originalUrl(sha).then((url) => {
+          if (url) thumbs[sha] = url;
+        });
+      } else {
+        void thumbnailUrl(sha).then((url) => {
+          if (url) thumbs[sha] = url;
+        });
+      }
     }
   });
 
@@ -104,7 +118,7 @@
       onclick={() => openViewer(attachment)}
     >
       {#if !attachment.expired && thumbs[attachment.sha] && attachment.kind !== 'file'}
-        <img src={thumbs[attachment.sha]} alt="" loading="lazy" />
+        <img src={thumbs[attachment.sha]} alt="" loading="lazy" onerror={() => onThumbError(attachment)} />
       {:else}
         <span class="glyph">
           <AttachmentGlyph

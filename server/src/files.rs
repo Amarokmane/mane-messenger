@@ -101,7 +101,7 @@ impl Storage {
         self.root.join("uploads")
     }
 
-    fn blob_path(&self, sha: &str) -> PathBuf {
+    pub(crate) fn blob_path(&self, sha: &str) -> PathBuf {
         let prefix = sha.get(..2).unwrap_or("00");
         self.blobs_dir().join(prefix).join(sha)
     }
@@ -792,11 +792,32 @@ async fn get_thumb(
         return Err(AppError::not_found(rid.clone()));
     }
 
-    let thumb: Option<(i64,)> = sqlx::query_as("SELECT size FROM thumbs WHERE sha256 = ?")
+    let mut thumb: Option<(i64,)> = sqlx::query_as("SELECT size FROM thumbs WHERE sha256 = ?")
         .bind(&sha)
         .fetch_optional(&state.pool)
         .await
         .map_err(|err| db_error(err, rid))?;
+
+    // Старые картинки (например, GIF из Giphy) могли сохраниться без превью:
+    // делаем его на первом запросе, чтобы клиент не показывал битую плитку.
+    if thumb.is_none() {
+        let mime: Option<String> = sqlx::query_scalar("SELECT mime FROM blobs WHERE sha256 = ?")
+            .bind(&sha)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|err| db_error(err, rid))?;
+        if mime.as_deref().is_some_and(|value| value.starts_with("image/")) {
+            let blob_path = state.storage.blob_path(&sha);
+            if ensure_thumb(&state.pool, &state.storage, &sha, &blob_path).await {
+                thumb = sqlx::query_as("SELECT size FROM thumbs WHERE sha256 = ?")
+                    .bind(&sha)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .map_err(|err| db_error(err, rid))?;
+            }
+        }
+    }
+
     let Some((size,)) = thumb else {
         return Err(AppError::not_found(rid.clone()));
     };
@@ -1038,6 +1059,45 @@ struct ThumbInfo {
     width: i64,
     height: i64,
     size: i64,
+}
+
+/// Превью для уже сохранённого блоба: создаёт JPEG 320 px, если его ещё нет.
+/// Возвращает `false`, если файла нет или картинка не читается.
+pub(crate) async fn ensure_thumb(
+    pool: &sqlx::SqlitePool,
+    storage: &Storage,
+    sha: &str,
+    blob_path: &Path,
+) -> bool {
+    let target = storage.thumb_path(sha);
+    if tokio::fs::try_exists(&target).await.unwrap_or(false) {
+        return true;
+    }
+
+    let source = blob_path.to_path_buf();
+    let output = target.clone();
+    let info = tokio::task::spawn_blocking(move || generate_thumb(&source, &output))
+        .await
+        .ok()
+        .flatten();
+
+    let Some(info) = info else {
+        return false;
+    };
+
+    let now = now_ms();
+    sqlx::query(
+        "INSERT INTO thumbs (sha256, size, width, height, created_at) \
+         VALUES (?, ?, ?, ?, ?) ON CONFLICT(sha256) DO NOTHING",
+    )
+    .bind(sha)
+    .bind(info.size)
+    .bind(info.width)
+    .bind(info.height)
+    .bind(now)
+    .execute(pool)
+    .await
+    .is_ok()
 }
 
 /// Превью: длинная сторона 320, JPEG q=80, прозрачность — на белом.

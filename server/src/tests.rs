@@ -4840,7 +4840,10 @@ async fn gif_attachment_is_saved_as_unbound_image() {
     assert_eq!(value["height"], 1);
     assert_eq!(value["size"], MINIMAL_GIF.len());
     assert_eq!(value["expired"], false);
-    assert!(value["thumb"].is_null());
+    assert!(
+        value["thumb"].is_string(),
+        "gif must get a preview thumbnail"
+    );
 
     let row: AttachmentProbe = sqlx::query_as(
         "SELECT message_id, owner_id, name, mime, kind, size, width, height \
@@ -4870,6 +4873,9 @@ async fn gif_attachment_is_saved_as_unbound_image() {
 
     let path = server._dir.path().join("blobs").join(&sha[..2]).join(&sha);
     assert!(path.exists(), "blob file written to disk");
+
+    let thumb = server._dir.path().join("thumbs").join(format!("{sha}.jpg"));
+    assert!(thumb.exists(), "thumb file written to disk");
 }
 
 // ---- Web Push (этап 7) ----
