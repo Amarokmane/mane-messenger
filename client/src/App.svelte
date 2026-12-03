@@ -17,6 +17,7 @@
   import ProfileView from './lib/profile/ProfileView.svelte';
   import { route } from './lib/route.svelte';
   import SettingsView from './lib/settings/SettingsView.svelte';
+  import { updates } from './lib/updates.svelte';
 
   function onKeydown(event: KeyboardEvent): void {
     if (
@@ -30,10 +31,20 @@
     }
   }
 
+  let autoCheckStarted = false;
+
   $effect(() => {
     const adminRoute = route.isAdmin;
     if (auth.state === 'authenticated' && !adminRoute) void chats.start();
     else if (auth.state === 'guest' || adminRoute) void chats.stop();
+  });
+
+  // Тихая проверка обновлений — один раз после входа, не чаще раза в сутки.
+  $effect(() => {
+    if (auth.state === 'authenticated' && !autoCheckStarted) {
+      autoCheckStarted = true;
+      void updates.autoCheckIfDue();
+    }
   });
 
   onMount(() => {

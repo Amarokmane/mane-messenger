@@ -5,6 +5,7 @@
   import { hasTauriBridge } from '../ipc';
   import { layout } from '../layout.svelte';
   import { notifications } from '../notifications.svelte';
+  import { updates } from '../updates.svelte';
 
   const permissionLabel = (state: string): string =>
     state === 'granted'
@@ -25,6 +26,22 @@
     { id: 'dark', label: 'Тёмная' },
     { id: 'light', label: 'Светлая' },
   ];
+
+  const updateStatus = $derived(
+    updates.state === 'checking'
+      ? 'Проверяем…'
+      : updates.state === 'current'
+        ? 'У вас последняя версия'
+        : updates.state === 'available'
+          ? `Доступна ${updates.availableVersion ?? ''}`
+          : updates.state === 'downloading'
+            ? `Скачиваем ${updates.progress}%`
+            : updates.state === 'ready'
+              ? 'Готово — перезапустите'
+              : updates.state === 'error'
+                ? `Ошибка: ${updates.error ?? 'неизвестно'}`
+                : 'Не проверялось',
+  );
 
   let autostart = $state(true);
 
@@ -145,6 +162,81 @@
             Выйти из аккаунта
           </button>
         </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <h2 class="section-label">Обновления</h2>
+      <div class="rows">
+        <div class="row">
+          <span class="label">Версия</span>
+          <span class="value num">{updates.version} · {updates.build}</span>
+        </div>
+
+        {#if isDesktop}
+          <div class="row">
+            <span class="label">Проверять обновления автоматически</span>
+            <Toggle
+              checked={updates.autoCheck}
+              label="Проверять обновления автоматически"
+              onchange={(value) => updates.setAutoCheck(value)}
+            />
+          </div>
+          <div class="row">
+            <span class="label">Обновления</span>
+            <div class="update-side">
+              <span class="update-status" class:error={updates.state === 'error'}>
+                {updateStatus}
+              </span>
+              {#if updates.state === 'available'}
+                <button
+                  type="button"
+                  class="test-btn primary"
+                  onclick={() => void updates.install()}
+                >
+                  Обновить
+                </button>
+              {:else if updates.state === 'ready'}
+                <button
+                  type="button"
+                  class="test-btn primary"
+                  onclick={() => void updates.relaunch()}
+                >
+                  Перезапустить
+                </button>
+              {:else if updates.state !== 'downloading'}
+                <button
+                  type="button"
+                  class="test-btn"
+                  disabled={updates.state === 'checking'}
+                  onclick={() => void updates.check()}
+                >
+                  Проверить обновления
+                </button>
+              {/if}
+            </div>
+          </div>
+          {#if updates.state === 'downloading'}
+            <div
+              class="progress"
+              role="progressbar"
+              aria-label="Скачивание обновления"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow={updates.progress}
+            >
+              <span class="progress-fill" style:width="{updates.progress}%"></span>
+            </div>
+          {/if}
+          {#if updates.state === 'available' && updates.notes}
+            <p class="hint notes">{updates.notes}</p>
+          {/if}
+        {:else}
+          <div class="row">
+            <span class="label">Обновления</span>
+            <span class="value">Обновления доступны в приложении</span>
+          </div>
+        {/if}
       </div>
     </section>
 
@@ -285,6 +377,57 @@
     cursor: default;
   }
 
+  .test-btn.primary {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--bg);
+    font-weight: 500;
+  }
+
+  .test-btn.primary:hover:not(:disabled) {
+    opacity: 0.88;
+  }
+
+  .update-side {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .update-status {
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.3;
+    text-align: right;
+  }
+
+  .update-status.error {
+    color: var(--danger);
+  }
+
+  .progress {
+    height: 4px;
+    margin: 0 0 8px;
+    overflow: hidden;
+    border-radius: var(--radius);
+    background: var(--surface-2);
+  }
+
+  .progress-fill {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transition: width var(--t) var(--ease);
+  }
+
+  .notes {
+    margin-top: 0;
+    white-space: pre-line;
+  }
+
   .logout {
     flex: none;
     color: var(--danger);
@@ -405,6 +548,16 @@
 
     .logout {
       min-height: 44px;
+    }
+
+    .update-side {
+      flex: 1 1 100%;
+      flex-wrap: wrap;
+      justify-content: space-between;
+    }
+
+    .update-status {
+      text-align: left;
     }
 
     .value {
