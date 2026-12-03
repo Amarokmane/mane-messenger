@@ -104,6 +104,9 @@ CORS не включается нигде: браузер ходит тольк�
 | GET | `/api/v1/appearance/backgrounds/{id}` | SVG, `ETag`, `Cache-Control: immutable` |
 | GET | `/api/v1/me/appearance` | → 200 `{appearance,updated_at}` |
 | PUT | `/api/v1/me/appearance` | `{appearance}` → 200 `{appearance,updated_at}` |
+| GET | `/api/v1/gifs/search` | `?q=&limit=24` → 200 `{items:[gif]}` |
+| GET | `/api/v1/gifs/{id}/preview` | прокси превью Giphy, `image/gif` |
+| POST | `/api/v1/gifs` | `{id}` → 201 `{attachment}` |
 | GET | `/api/v1/admin/users` | `?q=&before=<ulid>&limit=50` → `{items,total}` |
 | POST | `/api/v1/admin/users/{id}/disable` | `{disabled:bool}` → 204 |
 | POST | `/api/v1/admin/users/{id}/reset-password` | → 200 `{token,expires_at}` |
@@ -184,6 +187,20 @@ background   { "id":"aurora", "name":"Аврора", "url":"/api/v1/appearance/b
 - `GET` без сохранённой настройки → `{"appearance":null,"updated_at":0}`.
 - Синхронизация между устройствами: последняя запись побеждает. Свой фон (`kind:"custom"`) **не загружается** на сервер — байты лежат только на устройстве (IndexedDB); при отсутствии локального файла клиент показывает фон темы.
 - Предустановленные фоны поставляются вместе с сервером и отдаются с `Cache-Control: public, max-age=31536000, immutable` и `ETag`.
+
+### GIF
+
+```
+gif { "id":"abc123", "title":"cat", "preview_url":"/api/v1/gifs/abc123/preview",
+      "width":480, "height":270 }
+```
+
+- `GET /api/v1/gifs/search?q=&limit=24` — поиск через Giphy API. Пустой `q` — тренды. `limit` 1–50, иначе 400. Ключ `GIPHY_API_KEY` живёт только на сервере.
+- Ответ Giphy кэшируется в памяти на 5 минут по паре `(q,limit)`; ошибка Giphy → 502 `gif_upstream`, ключ не задан → 503 `gif_unavailable`.
+- `GET /api/v1/gifs/{id}/preview` — сервер проксирует превью Giphy (`giphy_s.gif`), `Content-Type: image/gif`, `Cache-Control: public, max-age=3600`, до 2 МиБ; клиент не ходит на CDN Giphy напрямую.
+- `POST /api/v1/gifs` `{id}` — сервер скачивает `https://media.giphy.com/media/{id}/giphy.gif` (до 8 МиБ), проверяет сигнатуру GIF, сохраняет блоб и **непривязанное** вложение (`kind:"image"`, `mime:"image/gif"`) и возвращает `{attachment}`. Дальше клиент отправляет его как обычное вложение. Ответы: 400 `validation_failed` (id), 413 `payload_too_large`, 502 `gif_upstream`.
+- `id` — только `[A-Za-z0-9]{5,32}`. Лимит загрузок общий, отдельного счётчика нет.
+- В интерфейсе обязательна подпись «Powered by GIPHY».
 
 ## 6. Форматы объектов
 
