@@ -7,8 +7,9 @@ mod model;
 mod settings;
 mod store;
 mod stream;
+mod tray;
 
-use tauri::{Emitter, Manager};
+use tauri::Emitter;
 use tauri_plugin_notification::NotificationExt;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -17,8 +18,16 @@ pub fn run() {
     let client = mm_api::Client::new(settings.server_url.clone());
 
     tauri::Builder::default()
+        // Обязан быть первым: второй экземпляр поднимает окно первого и выходит.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            tray::show_main(app);
+        }))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(commands::AppState::new(client, settings))
         .invoke_handler(tauri::generate_handler![
@@ -77,7 +86,20 @@ pub fn run() {
             admin::admin_uploads,
             admin::admin_upload_cancel
         ])
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+
+            // Крестик скрывает окно в трей; процесс и соединение продолжают жить.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .setup(|app| {
+            tray::create(app)?;
+
             if cfg!(debug_assertions) {
                 app.handle().plugin(
                     tauri_plugin_log::Builder::default()
@@ -100,11 +122,7 @@ pub fn run() {
                     .unwrap_or_default()
                     .to_string();
 
-                if let Some(window) = handle.get_webview_window("main") {
-                    let _ = window.unminimize();
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
+                tray::show_main(&handle);
 
                 let _ = handle.emit("notification-action", action_key);
             })?;
