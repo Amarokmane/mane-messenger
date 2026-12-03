@@ -289,6 +289,13 @@
     line-height: 1.3;
   }
 
+  .auth-success {
+    margin: 0;
+    color: var(--accent);
+    font-size: 13px;
+    line-height: 1.3;
+  }
+
   .auth-button {
     display: flex;
     align-items: center;

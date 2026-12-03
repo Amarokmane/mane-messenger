@@ -2,6 +2,7 @@
   import { auth } from '../auth.svelte';
   import Login from '../auth/Login.svelte';
   import Register from '../auth/Register.svelte';
+  import ResetPassword from '../auth/ResetPassword.svelte';
   import { layout } from '../layout.svelte';
   import { route, type AdminSection } from '../route.svelte';
   import AdminAudit from './AdminAudit.svelte';
@@ -58,8 +59,10 @@
 {:else if auth.state === 'guest'}
   {#if auth.view === 'login'}
     <Login />
-  {:else}
+  {:else if auth.view === 'register'}
     <Register />
+  {:else}
+    <ResetPassword />
   {/if}
 {:else if !isAdmin}
   <div class="admin-centered">

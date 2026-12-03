@@ -202,6 +202,7 @@ export interface Transport {
 |---|---|---|---|
 | `auth_config` | — | `{registration: "open"\|"invite"\|"closed", signup_code_required: bool, bootstrap_required: bool}` | `local.network`, `internal`; сессия не нужна |
 | `auth_register` | `{email, display_name, password, code?}` | `user` | `registration_closed` (403), `invalid_signup_code` (403), `email_taken` (409), `validation_failed`, `too_many_attempts` / `rate_limited`, `local.network` |
+| `auth_reset_password` | `{email, token, new_password}` | `null` | `invalid_token` (400), `validation_failed`, `too_many_attempts` / `rate_limited`, `local.network`; сессия не нужна |
 | `auth_login` | `{email, password}` | `user` | `invalid_credentials`, `too_many_attempts`, `account_disabled`, `account_deleted`, `validation_failed`, `internal`, `local.network` |
 | `auth_logout` | — | `null` | всегда успех: сессия и токен чистятся локально даже при ошибке сети |
 | `auth_me` | — | `user` | `unauthenticated`, `account_disabled`, `account_deleted`, `local.network` |
@@ -636,11 +637,13 @@ store::apply_event(&mut conn, &ev)?; // запись в кэш
 
 ### 11.9 Вход, регистрация и автовход
 
-`auth.svelte.ts` хранит `state: checking | guest | authenticated`, `user`, `config`, `error`. При старте `App.svelte` вызывает `auth_restore()` и показывает полноэкранный скелетон, пока идёт проверка keyring/`me`.
+`auth.svelte.ts` хранит `state: checking | guest | authenticated`, `user`, `config`, `error`, `view: login | register | reset`, `notice`, `prefillEmail`. При старте `App.svelte` вызывает `auth_restore()` и показывает полноэкранный скелетон, пока идёт проверка keyring/`me`.
 
-**Вход (`Login.svelte`).** Email, пароль, кнопка «Войти», ссылка «Создать аккаунт». Пока запрос идёт — кнопка disabled и спиннер. Ошибки: `invalid_credentials` → «Неверные данные» под паролем; `account_disabled` → «Аккаунт отключён»; `account_deleted` → «Аккаунт удалён»; остальные — общей строкой. Успех → `authenticated`, текущий интерфейс.
+**Вход (`Login.svelte`).** Email, пароль, кнопка «Войти», ссылки «Забыли пароль?» и «Создать аккаунт». Пока запрос идёт — кнопка disabled и спиннер. Ошибки: `invalid_credentials` → «Неверные данные» под паролем; `account_disabled` → «Аккаунт отключён»; `account_deleted` → «Аккаунт удалён»; остальные — общей строкой. Если после восстановления пароля экран открыт заново, над полями стоит «Пароль изменён», а email подставлен из `prefillEmail`. Успех → `authenticated`, текущий интерфейс.
 
 **Регистрация (`Register.svelte`).** Поля email, имя, пароль, повтор пароля; код — если `auth_config.signup_code_required || bootstrap_required || registration === "invite"` (в режиме invite сервер требует инвайт). `auth_config` запрашивается при каждом открытии экрана; до ответа — skeleton, при `registration = "closed"` — плашка «Регистрация закрыта» вместо формы. Локально проверяются email, имя 1–64, пароль 10–128 и совпадение паролей (без запроса). Серверные ошибки: `email_taken` — под email; `invalid_signup_code`/`invalid_invite` — под кодом; `validation_failed` — общей строкой; `registration_closed` — плашкой. Успех → `authenticated` (ядро уже вошло и сохранило токен).
+
+**Восстановление пароля (`ResetPassword.svelte`).** Открывается ссылкой «Забыли пароль?» на форме входа; поля email, код из админки, новый пароль, повтор. Подсказка под кодом: «Код выдаёт администратор, он действует 15 минут и используется один раз». До отправки проверяются email, непустой код, пароль 10–128 и совпадение повтора. `auth_reset_password` → `POST /auth/reset-password` без сессии. Ошибки: `invalid_token` → «Код неверный или истёк, попросите новый» под кодом; `validation_failed` → под полем пароля; остальные — общей строкой. Успех → возврат на вход с подставленным email и сообщением «Пароль изменён»; кнопка «Назад ко входу» доступна всегда.
 
 **Автовход.** `auth_restore` читает токен из keyring и вызывает `me`; `null` — токена нет или 401, тогда экран входа. Ошибка сети оставляет токен в keyring, UI показывает вход с ошибкой соединения. Выход из «Настроек», «Профиля» и dev-меню вызывает `auth_logout`, чистит keyring и возвращает `guest`.
 

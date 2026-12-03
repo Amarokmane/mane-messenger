@@ -3,9 +3,11 @@
   import { auth } from '../auth.svelte';
   import { errorText } from '../ipc';
 
-  let email = $state('');
+  let email = $state(auth.prefillEmail);
   let password = $state('');
   let emailInput = $state<HTMLInputElement | null>(null);
+
+  const notice = $derived(auth.notice);
 
   const credentialsError = $derived(auth.error?.code === 'invalid_credentials');
   const generalError = $derived(
@@ -27,6 +29,10 @@
       <h1 class="auth-title">Mane Messenger</h1>
       <p class="auth-sub">Войдите в аккаунт</p>
     </div>
+
+    {#if notice}
+      <p class="auth-success" role="status">{notice}</p>
+    {/if}
 
     <label class="auth-field">
       <span class="auth-label">Email</span>
@@ -71,6 +77,10 @@
     >
       {#if auth.busy}<span class="auth-spinner" aria-hidden="true"></span>{/if}
       Войти
+    </button>
+
+    <button type="button" class="auth-link" onclick={() => auth.setView('reset')}>
+      Забыли пароль?
     </button>
 
     <button type="button" class="auth-link" onclick={() => auth.setView('register')}>

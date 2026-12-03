@@ -1662,7 +1662,9 @@ async fn admin_invite_session_and_reset_flows() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["token"].as_str().expect("reset token").len(), 43);
+    let token = body["token"].as_str().expect("reset token");
+    assert_eq!(token.len(), 8, "код сброса — 8 цифр");
+    assert!(token.chars().all(|c| c.is_ascii_digit()));
     assert!(body["expires_at"].as_i64().expect("expires_at") > 0);
 
     // Сброс пароля отзывает все сессии пользователя, включая текущую.

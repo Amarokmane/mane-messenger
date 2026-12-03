@@ -17,7 +17,6 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -44,7 +43,6 @@ const INVITE_TTL_MS: i64 = 604_800_000;
 /// Срок жизни токена сброса: 15 минут.
 const RESET_TTL_MS: i64 = 900_000;
 /// Энтропия токена сброса.
-const TOKEN_BYTES: usize = 32;
 /// Алфавит инвайта: Crockford-подобный без I, O, 0, 1.
 const INVITE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 /// Заголовок подтверждения пароля.
@@ -498,9 +496,7 @@ async fn reset_user_password(
 }
 
 fn new_reset_token() -> (String, i64) {
-    let mut bytes = [0_u8; TOKEN_BYTES];
-    OsRng.fill_bytes(&mut bytes);
-    (URL_SAFE_NO_PAD.encode(bytes), now_ms() + RESET_TTL_MS)
+    (crate::auth::new_reset_code(), now_ms() + RESET_TTL_MS)
 }
 
 #[derive(Deserialize)]

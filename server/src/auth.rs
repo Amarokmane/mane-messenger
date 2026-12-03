@@ -875,7 +875,7 @@ pub async fn cli_reset_password(
         .into());
     };
 
-    let (token, _) = new_session_token();
+    let token = new_reset_code();
     let token_hash = sha256_hex(&token);
     let now = now_ms();
     let expires_at = now + RESET_TTL_MS;
@@ -992,6 +992,16 @@ async fn verify_password(
             Err(AppError::internal(request_id.clone()))
         }
     }
+}
+
+/// Код сброса пароля: 8 цифр. Такой удобно продиктовать или ввести с телефона,
+/// а лимит попыток на `/auth/reset-password` не даёт его перебрать.
+pub(crate) fn new_reset_code() -> String {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    (0..8)
+        .map(|_| char::from(b'0' + rng.gen_range(0..10_u8)))
+        .collect()
 }
 
 fn new_session_token() -> (String, Vec<u8>) {

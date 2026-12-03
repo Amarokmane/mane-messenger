@@ -293,6 +293,12 @@ export class WebTransport implements Transport {
     return registered;
   }
 
+  async resetPassword(email: string, token: string, newPassword: string): Promise<void> {
+    await this.request<void>('POST', '/api/v1/auth/reset-password', {
+      body: { email: email.trim(), token: token.trim(), new_password: newPassword },
+    });
+  }
+
   async authMe(): Promise<User> {
     const raw = await this.request<User | { user: User }>('GET', '/api/v1/me');
     return unwrap<User>(raw, 'user');

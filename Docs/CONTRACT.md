@@ -344,7 +344,7 @@ uploads(id TEXT PK, user_id TEXT NOT NULL, size INTEGER NOT NULL, mime TEXT NOT 
 | Код для знакомых | `MM_SIGNUP_CODE`; если задан, поле `code` в регистрации обязательно |
 | Инвайт (режим `invite`) | 12 символов Crockford base32, одноразовый, срок 7 дней |
 | Стартовый инвайт | `MM_INVITE`, требуется, пока в системе нет ни одного пользователя; затем режим задаёт `MM_REGISTRATION` |
-| Сброс пароля | CLI `mm-server reset-password <email>` печатает токен; применяется `POST /auth/reset-password`; TTL 15 мин, одноразовый, отзывает все сессии |
+| Сброс пароля | CLI `mm-server reset-password <email>` печатает **код из 8 цифр**; применяется `POST /auth/reset-password`; TTL 15 мин, одноразовый, отзывает все сессии; попытки ограничены по IP |
 | Смена своего пароля | `POST /auth/password` с текущим паролем; отзывает все сессии, кроме текущей |
 | Отключение | `disabled=1` → 403 `account_disabled`, сессии удаляются |
 | Удаление | `deleted_at` заполняется → 403 `account_deleted`, сессии удаляются, данные сохраняются |

@@ -67,6 +67,7 @@ export interface Transport {
   authConfig(): Promise<AuthConfig>;
   authLogin(email: string, password: string): Promise<User>;
   authRegister(input: AuthRegisterInput): Promise<User>;
+  resetPassword(email: string, token: string, newPassword: string): Promise<void>;
   authMe(): Promise<User>;
   updateMe(input: ProfileUpdate): Promise<User>;
   authRestore(): Promise<User | null>;
@@ -231,6 +232,14 @@ class TauriTransport implements Transport {
       password: input.password,
       displayName: input.displayName.trim(),
       code: input.code?.trim() || undefined,
+    });
+  }
+
+  async resetPassword(email: string, token: string, newPassword: string): Promise<void> {
+    await invoke<null>('auth_reset_password', {
+      email: email.trim(),
+      token: token.trim(),
+      newPassword,
     });
   }
 

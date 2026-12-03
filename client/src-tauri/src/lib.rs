@@ -37,6 +37,7 @@ pub fn run() {
             commands::auth_config,
             commands::auth_login,
             commands::auth_register,
+            commands::auth_reset_password,
             commands::auth_logout,
             commands::auth_me,
             commands::me_update,

@@ -186,6 +186,24 @@ pub async fn auth_register(
     Ok(user)
 }
 
+/// `POST /api/v1/auth/reset-password` — без сессии ([[CONTRACT|Контракт]] §5).
+///
+/// Код выдаёт администратор: он действует 15 минут и используется один раз.
+/// Ошибки сервера (`invalid_token`, `validation_failed`) уходят в UI как есть.
+#[tauri::command]
+pub async fn auth_reset_password(
+    state: State<'_, AppState>,
+    email: String,
+    token: String,
+    new_password: String,
+) -> Result<(), AppError> {
+    let client = state.client();
+    client
+        .reset_password(email.trim(), token.trim(), &new_password)
+        .await
+        .map_err(AppError::from)
+}
+
 #[tauri::command]
 pub async fn auth_me(state: State<'_, AppState>) -> Result<User, AppError> {
     let client = state.client();

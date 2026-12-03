@@ -9,6 +9,7 @@
   import { auth } from './lib/auth.svelte';
   import Login from './lib/auth/Login.svelte';
   import Register from './lib/auth/Register.svelte';
+  import ResetPassword from './lib/auth/ResetPassword.svelte';
   import ChatsView from './lib/chats/ChatsView.svelte';
   import { chats } from './lib/chats.svelte';
   import { initFocusRefresh } from './lib/lifecycle';
@@ -87,8 +88,10 @@
 {:else if auth.state === 'guest'}
   {#if auth.view === 'login'}
     <Login />
-  {:else}
+  {:else if auth.view === 'register'}
     <Register />
+  {:else}
+    <ResetPassword />
   {/if}
 {:else}
   <div class="shell">

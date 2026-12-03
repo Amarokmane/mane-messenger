@@ -3,7 +3,7 @@ import { transport } from './transport';
 import type { AppErrorBody, AuthConfig, User } from './types';
 
 export type AuthState = 'checking' | 'guest' | 'authenticated';
-export type AuthView = 'login' | 'register';
+export type AuthView = 'login' | 'register' | 'reset';
 
 export interface RegisterInput {
   email: string;
@@ -21,6 +21,10 @@ class AuthStore {
   error = $state<AppErrorBody | null>(null);
   busy = $state(false);
   view = $state<AuthView>('login');
+  /** Сообщение после успешного восстановления, показывается на форме входа. */
+  notice = $state('');
+  /** Email, подставленный в форму входа после восстановления пароля. */
+  prefillEmail = $state('');
 
   async restore(): Promise<void> {
     this.state = 'checking';
@@ -73,6 +77,30 @@ class AuthStore {
     }
   }
 
+  /**
+   * `POST /auth/reset-password` по коду из админки. Успех — возврат на вход
+   * с подставленным email и сообщением «Пароль изменён» ([[CONTRACT|Контракт]] §5).
+   */
+  async resetPassword(email: string, token: string, newPassword: string): Promise<boolean> {
+    if (this.busy) return false;
+
+    this.busy = true;
+    this.error = null;
+
+    try {
+      await transport.resetPassword(email.trim(), token.trim(), newPassword);
+      this.prefillEmail = email.trim();
+      this.notice = 'Пароль изменён';
+      this.view = 'login';
+      return true;
+    } catch (error) {
+      this.error = toAppError(error);
+      return false;
+    } finally {
+      this.busy = false;
+    }
+  }
+
   async loadConfig(): Promise<void> {
     this.configLoading = true;
     this.configError = null;
@@ -109,6 +137,7 @@ class AuthStore {
 
   clearError(): void {
     this.error = null;
+    this.notice = '';
   }
 
   /**
