@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import Toggle from '../Toggle.svelte';
   import { auth } from '../auth.svelte';
   import { hasTauriBridge } from '../ipc';
@@ -18,7 +18,7 @@
   import { theme } from '../theme.svelte';
   import type { ThemeMode } from '../types';
 
-  /** Автозапуск и трей существуют только в десктопном приложении. */
+  /** Автозапуск существует только в десктопном приложении. */
   const isDesktop = hasTauriBridge();
 
   const themeModes: { id: ThemeMode; label: string }[] = [
@@ -43,7 +43,47 @@
                 : 'Не проверялось',
   );
 
-  let autostart = $state(true);
+  let autostart = $state(false);
+  let autostartBusy = $state(false);
+  let autostartError = $state<string | null>(null);
+
+  const errorText = (error: unknown): string =>
+    error instanceof Error ? error.message : String(error);
+
+  async function loadAutostart(): Promise<void> {
+    try {
+      const { isEnabled } = await import('@tauri-apps/plugin-autostart');
+      autostart = await isEnabled();
+      autostartError = null;
+    } catch (error) {
+      autostartError = errorText(error);
+    }
+  }
+
+  async function setAutostart(value: boolean): Promise<void> {
+    autostartBusy = true;
+    autostartError = null;
+    try {
+      const { enable, disable, isEnabled } = await import('@tauri-apps/plugin-autostart');
+      if (value) await enable();
+      else await disable();
+      autostart = await isEnabled();
+    } catch (error) {
+      autostartError = errorText(error);
+      try {
+        const { isEnabled } = await import('@tauri-apps/plugin-autostart');
+        autostart = await isEnabled();
+      } catch {
+        autostart = false;
+      }
+    } finally {
+      autostartBusy = false;
+    }
+  }
+
+  onMount(() => {
+    if (isDesktop) void loadAutostart();
+  });
 
   let versionClicks = 0;
   let clickTimer: number | undefined;
@@ -101,8 +141,16 @@
         <div class="rows">
           <div class="row">
             <span class="label">Запускать при входе в Windows</span>
-            <Toggle bind:checked={autostart} label="Запускать при входе в Windows" />
+            <Toggle
+              checked={autostart}
+              label="Запускать при входе в Windows"
+              disabled={autostartBusy}
+              onchange={(value) => void setAutostart(value)}
+            />
           </div>
+          {#if autostartError}
+            <p class="hint warn">Автозапуск недоступен: {autostartError}</p>
+          {/if}
         </div>
       </section>
     {/if}
