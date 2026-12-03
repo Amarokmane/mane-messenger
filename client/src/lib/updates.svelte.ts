@@ -162,7 +162,7 @@ class UpdatesStore {
     try {
       // На Windows установщик по умолчанию перезапускает приложение сам;
       // перезапуск остаётся за кнопкой «Перезапустить».
-      await this.pending.downloadAndInstall(onEvent, { restartAfterInstall: false });
+      await this.pending.downloadAndInstall(onEvent, { restartAfterInstall: true });
       // Пакет установлен, ресурс обновления больше не нужен.
       this.pending = null;
       this.progress = 100;
