@@ -1542,38 +1542,120 @@ async fn admin_delete_requires_matching_email() {
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
-#[tokio::test]
-async fn admin_stats_has_exactly_six_fields() {
-    let server = setup(RegistrationMode::Open, None).await;
-    let (cookie, _admin_id) = admin_cookie(&server).await;
-
+async fn stats_body(server: &TestServer, cookie: &str) -> Value {
     let (status, _, body) = send(
         &server.app,
         request(
             Method::GET,
             "/api/v1/admin/stats",
             None,
-            Some(&cookie),
+            Some(cookie),
             false,
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    body["stats"].clone()
+}
 
-    let stats = body["stats"].as_object().expect("stats object");
+#[tokio::test]
+async fn admin_stats_has_all_fields_and_consistent_sizes() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (cookie, _admin_id) = admin_cookie(&server).await;
+
+    let stats = stats_body(&server, &cookie).await;
+    let stats = stats.as_object().expect("stats object");
     let mut keys: Vec<&str> = stats.keys().map(String::as_str).collect();
     keys.sort_unstable();
     assert_eq!(
         keys,
         vec![
+            "avatars_bytes",
+            "blobs_total",
+            "conversations_total",
+            "cpu_percent",
             "db_size_bytes",
+            "disk_free_bytes",
+            "disk_total_bytes",
+            "media_bytes",
+            "mem_total_bytes",
+            "mem_used_bytes",
+            "messages_24h",
             "messages_total",
             "rss_bytes",
+            "storage_bytes",
+            "thumbs_bytes",
+            "uploads_bytes",
             "uptime_sec",
+            "users_24h",
+            "users_online",
             "users_total",
             "ws_connections",
         ]
     );
+
+    let db_size_bytes = stats["db_size_bytes"].as_u64().expect("db_size_bytes");
+    let storage_bytes = stats["storage_bytes"].as_u64().expect("storage_bytes");
+    assert!(storage_bytes >= db_size_bytes);
+    let users_total = stats["users_total"].as_u64().expect("users_total");
+    let users_online = stats["users_online"].as_u64().expect("users_online");
+    assert!(users_online <= users_total);
+    assert!(stats["messages_24h"].as_i64().expect("messages_24h") >= 0);
+    assert!(stats["users_24h"].as_i64().expect("users_24h") >= 0);
+    assert!(stats["messages_total"].as_i64().expect("messages_total") >= 0);
+    assert!(stats["conversations_total"].is_i64());
+    assert!(stats["blobs_total"].is_i64());
+    assert!(stats["cpu_percent"].is_number());
+    assert!(stats["disk_total_bytes"].is_u64());
+    assert!(stats["disk_free_bytes"].is_u64());
+    assert!(stats["mem_total_bytes"].is_u64());
+    assert!(stats["mem_used_bytes"].is_u64());
+}
+
+#[tokio::test]
+async fn admin_stats_counts_ws_connections_and_online_users() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (cookie, _admin_id) = admin_cookie(&server).await;
+    let (_user_id, user_cookie) = new_user(&server, "online@b.c", None).await;
+
+    let addr = ws_addr(&server).await;
+    let mut first = WsClient::connect(addr, &user_cookie).await;
+    let _ = first.recv_json().await;
+    let mut second = WsClient::connect(addr, &user_cookie).await;
+    let _ = second.recv_json().await;
+
+    let stats = stats_body(&server, &cookie).await;
+    assert_eq!(stats["ws_connections"], json!(2));
+    assert_eq!(stats["users_online"], json!(1));
+
+    first.socket.close(None).await.expect("close first ws");
+    second.socket.close(None).await.expect("close second ws");
+}
+
+#[tokio::test]
+async fn admin_stats_reports_media_after_attachment_upload() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (cookie, _admin_id) = admin_cookie(&server).await;
+    let (_user_id, user_cookie) = new_user(&server, "media@b.c", None).await;
+
+    let (status, body) = upload_file(
+        &server,
+        &user_cookie,
+        "image/png",
+        "photo.png",
+        &png_bytes(64, 48),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let stats = stats_body(&server, &cookie).await;
+    let media_bytes = stats["media_bytes"].as_u64().expect("media_bytes");
+    let thumbs_bytes = stats["thumbs_bytes"].as_u64().expect("thumbs_bytes");
+    assert!(media_bytes > 0);
+    assert!(thumbs_bytes > 0);
+    let db_size_bytes = stats["db_size_bytes"].as_u64().expect("db_size_bytes");
+    let storage_bytes = stats["storage_bytes"].as_u64().expect("storage_bytes");
+    assert!(storage_bytes >= db_size_bytes + media_bytes);
 }
 
 #[tokio::test]

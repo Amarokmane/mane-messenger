@@ -90,6 +90,12 @@ impl Hub {
         let clients = self.clients.lock().expect("hub mutex");
         clients.values().map(Vec::len).sum()
     }
+
+    /// Число пользователей хотя бы с одним открытым соединением — для `admin.stats`.
+    pub fn users_online(&self) -> usize {
+        let clients = self.clients.lock().expect("hub mutex");
+        clients.values().filter(|list| !list.is_empty()).count()
+    }
 }
 
 /// Маршруты WebSocket.

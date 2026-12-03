@@ -35,6 +35,15 @@ export function formatBytes(bytes: number): string {
   return `${rounded.toLocaleString('ru-RU')} ${units[unit]}`;
 }
 
+/** Доля `part` от `total` → «42%»; некорректный итог → «—». */
+export function formatPercent(part: number, total: number): string {
+  if (!Number.isFinite(part) || !Number.isFinite(total) || part < 0 || total <= 0) return '—';
+
+  const percent = (part / total) * 100;
+  const rounded = percent >= 10 ? Math.round(percent) : Math.round(percent * 10) / 10;
+  return `${rounded.toLocaleString('ru-RU')}%`;
+}
+
 /** Секунды → «3 д 4 ч» / «5 ч 12 мин» / «8 мин». */
 export function formatUptime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '—';

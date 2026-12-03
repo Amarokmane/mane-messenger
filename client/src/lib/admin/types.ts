@@ -46,11 +46,26 @@ export interface AdminInvitesResponse {
 
 export interface AdminStats {
   uptime_sec: number;
-  db_size_bytes: number;
   ws_connections: number;
+  users_online: number;
   messages_total: number;
+  messages_24h: number;
   users_total: number;
+  users_24h: number;
+  conversations_total: number;
+  blobs_total: number;
+  db_size_bytes: number;
+  media_bytes: number;
+  thumbs_bytes: number;
+  avatars_bytes: number;
+  uploads_bytes: number;
+  storage_bytes: number;
+  disk_total_bytes: number;
+  disk_free_bytes: number;
   rss_bytes: number;
+  cpu_percent: number;
+  mem_total_bytes: number;
+  mem_used_bytes: number;
 }
 
 export type AuditResult = 'ok' | 'denied' | 'failed';

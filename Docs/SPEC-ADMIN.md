@@ -218,18 +218,33 @@ Bootstrap-код из `MM_INVITE` показывается отдельной с
 
 ## 6. Метрики `stats`
 
-`GET /api/v1/admin/stats` → `200 {"stats":{...}}`. Ровно шесть полей контракта §6, других не добавлять.
+`GET /api/v1/admin/stats` → `200 {"stats":{...}}`.
 
 | Поле | Тип | Как считается |
 |---|---|---|
 | `uptime_sec` | int | секунды от старта процесса, монотонные (`Instant`), не зависят от системных часов |
-| `db_size_bytes` | int | `PRAGMA page_count` × `PRAGMA page_size` для файла `MM_DB`; без `-wal` и `-shm` |
-| `ws_connections` | int | число открытых аутентифицированных соединений `/api/v1/stream` в момент запроса |
+| `db_size_bytes` | int | `PRAGMA page_count` × `PRAGMA page_size`; без `-wal` и `-shm` |
+| `ws_connections` | int | число открытых аутентифицированных соединений `/api/v1/stream` |
+| `users_online` | int | число пользователей хотя бы с одним открытым WS-соединением |
 | `messages_total` | int | `SELECT COUNT(*) FROM messages` |
+| `messages_24h` | int | сообщения с `sent_at >= now - 24h` |
 | `users_total` | int | `SELECT COUNT(*) FROM users`, включая строки с заполненным `deleted_at` |
+| `users_24h` | int | регистрации за последние 24 часа |
+| `conversations_total` | int | `SELECT COUNT(*) FROM conversations` |
+| `blobs_total` | int | `SELECT COUNT(*) FROM blobs` |
+| `media_bytes` | int | фактический размер файлов в `blobs/` |
+| `thumbs_bytes` | int | фактический размер `thumbs/` |
+| `avatars_bytes` | int | фактический размер `avatars/` |
+| `uploads_bytes` | int | фактический размер `uploads/` (незавершённые) |
+| `storage_bytes` | int | `db_size_bytes + media_bytes + thumbs_bytes + avatars_bytes + uploads_bytes` |
+| `disk_total_bytes` | int | объём файловой системы с данными |
+| `disk_free_bytes` | int | свободно на файловой системе с данными |
 | `rss_bytes` | int | RSS процесса: Linux — `VmRSS` из `/proc/self/status` × 1024, Windows — `GetProcessMemoryInfo` |
+| `cpu_percent` | number | загрузка ЦП системы, 0–100 (Linux — дельта `/proc/stat` между запросами; на других ОС 0) |
+| `mem_total_bytes` | int | общая память системы |
+| `mem_used_bytes` | int | занятая память системы (`MemTotal − MemAvailable`) |
 
-`users_total` не уменьшается при удалении: удаление — пометка. Если нужен счётчик активных, он не входит в контракт и не выводится.
+`db_size_bytes` — логический размер базы; медиа и превью в него не входят и показываются отдельными полями. `storage_bytes` — суммарный занимаемый объём. `users_total` не уменьшается при удалении: удаление — пометка.
 
 ## 7. Аудит
 
