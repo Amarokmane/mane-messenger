@@ -20,7 +20,7 @@ RUN cargo build --release --target x86_64-unknown-linux-musl -p mm-server
 # ---------- runtime ----------
 FROM alpine:3.20
 
-RUN apk add --no-cache ca-certificates \
+RUN apk add --no-cache ca-certificates ffmpeg \
     && addgroup -g 10001 mm \
     && adduser -D -u 10001 -G mm -h /data mm \
     && mkdir -p /data \

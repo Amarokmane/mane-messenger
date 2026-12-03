@@ -511,6 +511,47 @@ async fn complete_upload(
                 height = Some(oh);
             }
         }
+    } else if kind == "video" {
+        let thumb_path = state.storage.thumb_path(&sha);
+        let thumb_ready = sqlx::query_scalar::<_, i64>("SELECT 1 FROM thumbs WHERE sha256 = ?")
+            .bind(&sha)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|err| db_error(err, rid))?
+            .is_some()
+            && tokio::fs::try_exists(&thumb_path).await.unwrap_or(false);
+
+        if !thumb_ready {
+            let source = blob_path.clone();
+            let target = thumb_path.clone();
+            let generated =
+                tokio::task::spawn_blocking(move || generate_video_thumb(&source, &target))
+                    .await
+                    .unwrap_or_else(|err| Err(format!("video thumbnail task: {err}")));
+            match generated {
+                Ok(info) => {
+                    sqlx::query(
+                        "INSERT INTO thumbs (sha256, size, width, height, created_at) \
+                         VALUES (?, ?, ?, ?, ?) ON CONFLICT(sha256) DO NOTHING",
+                    )
+                    .bind(&sha)
+                    .bind(info.size)
+                    .bind(info.width)
+                    .bind(info.height)
+                    .bind(now)
+                    .execute(&state.pool)
+                    .await
+                    .map_err(|err| db_error(err, rid))?;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        sha = %sha,
+                        error = %err,
+                        "video thumbnail skipped: ffmpeg unavailable or failed"
+                    );
+                }
+            }
+        }
     }
 
     let attachment_id = Ulid::new().to_string();
@@ -1027,6 +1068,55 @@ fn generate_thumb(source: &Path, target: &Path) -> Option<ThumbInfo> {
         height: i64::from(height),
         size: i64::try_from(out.len()).unwrap_or(i64::MAX),
     })
+}
+
+/// Кадр видео через `ffmpeg`: `-ss 1` (файл короче секунды — повтор с `-ss 0`),
+/// один кадр, ширина 320. Best-effort: `Err` — вызывающий пишет warn и живёт дальше,
+/// поэтому сервер и тесты работают без установленного ffmpeg.
+fn generate_video_thumb(source: &Path, target: &Path) -> Result<ThumbInfo, String> {
+    let scale = format!("scale={THUMB_SIDE}:-2");
+    let mut last_error = String::new();
+    for seek in ["1", "0"] {
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-y", "-loglevel", "error", "-ss", seek, "-i"])
+            .arg(source)
+            .args(["-frames:v", "1", "-vf", scale.as_str(), "-q:v", "5"])
+            .arg(target)
+            .output()
+            .map_err(|err| format!("ffmpeg not started: {err}"))?;
+        if output.status.success() {
+            let frame = image_dimensions(target)
+                .ok_or_else(|| "ffmpeg produced no readable frame".to_string())
+                .and_then(|(width, height)| {
+                    let size = std::fs::metadata(target)
+                        .map_err(|err| format!("thumb stat: {err}"))?
+                        .len();
+                    let size = i64::try_from(size).map_err(|_| "thumb too large".to_string())?;
+                    if size == 0 {
+                        return Err("ffmpeg produced an empty frame".to_string());
+                    }
+                    Ok(ThumbInfo {
+                        original_width: width,
+                        original_height: height,
+                        width,
+                        height,
+                        size,
+                    })
+                });
+            match frame {
+                Ok(info) => return Ok(info),
+                Err(err) => last_error = err,
+            }
+            let _ = std::fs::remove_file(target);
+            continue;
+        }
+        last_error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if last_error.is_empty() {
+            last_error = format!("ffmpeg exited with {}", output.status);
+        }
+    }
+    let _ = std::fs::remove_file(target);
+    Err(last_error)
 }
 
 fn image_dimensions(path: &Path) -> Option<(i64, i64)> {

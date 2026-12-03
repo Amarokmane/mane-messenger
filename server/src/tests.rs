@@ -2433,6 +2433,122 @@ async fn upload_chunks_complete_attachment_and_preview() {
     assert_eq!((thumb.width(), thumb.height()), (320, 240));
 }
 
+/// Минимальный «mp4»: сигнатура `ftyp` на месте, декодируемого потока нет.
+fn fake_mp4() -> Vec<u8> {
+    let mut bytes = vec![0x00, 0x00, 0x00, 0x18];
+    bytes.extend_from_slice(b"ftypisom");
+    bytes.extend_from_slice(&[0x00, 0x00, 0x02, 0x00]);
+    bytes.extend_from_slice(b"isomiso2avc1mp41");
+    bytes.extend_from_slice(&[0_u8; 64]);
+    bytes
+}
+
+fn ffmpeg_available() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn video_upload_without_decodable_frame_keeps_attachment_and_no_thumb() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a, cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let bytes = fake_mp4();
+
+    let (status, body) = upload_file(&server, &cookie, "video/mp4", "clip.mp4", &bytes).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let attachment = &body["attachment"];
+    assert_eq!(attachment["kind"], "video");
+    assert_eq!(attachment["mime"], "video/mp4");
+    assert_eq!(attachment["size"], json!(bytes.len()));
+    assert_eq!(attachment["expired"], false);
+    // Без ffmpeg или на битом видео превью не появляется, но загрузка проходит.
+    assert!(attachment["thumb"].is_null());
+
+    let sha = attachment["blob_sha"].as_str().expect("blob sha");
+    assert!(blob_file(&server, sha).exists());
+    assert!(!thumb_file(&server, sha).exists());
+
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::GET,
+            &format!("/api/v1/thumbs/{sha}"),
+            None,
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn video_upload_generates_preview_when_ffmpeg_present() {
+    if !ffmpeg_available() {
+        eprintln!("skip: ffmpeg not installed");
+        return;
+    }
+
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a, cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+
+    let clip_dir = TempDir::new().expect("clip dir");
+    let clip_path = clip_dir.path().join("clip.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=640x480:rate=10:duration=2",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&clip_path)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg failed to build the clip");
+    let bytes = std::fs::read(&clip_path).expect("read clip");
+
+    let (status, body) = upload_file(&server, &cookie, "video/mp4", "clip.mp4", &bytes).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let attachment = &body["attachment"];
+    assert_eq!(attachment["kind"], "video");
+    let sha = attachment["blob_sha"]
+        .as_str()
+        .expect("blob sha")
+        .to_string();
+    assert_eq!(
+        attachment["thumb"].as_str(),
+        Some(format!("/api/v1/thumbs/{sha}").as_str())
+    );
+    assert!(thumb_file(&server, &sha).exists());
+
+    let (status, headers, thumb) = send_bytes(
+        &server.app,
+        request(
+            Method::GET,
+            &format!("/api/v1/thumbs/{sha}"),
+            None,
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[CONTENT_TYPE], "image/jpeg");
+    let thumb = image::load_from_memory(&thumb).expect("thumb decodes");
+    assert_eq!((thumb.width(), thumb.height()), (320, 240));
+}
+
 #[tokio::test]
 async fn repeated_upload_reuses_blob() {
     let server = setup(RegistrationMode::Open, None).await;
