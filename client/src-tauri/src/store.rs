@@ -21,13 +21,14 @@ PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS conversations (
-    id         TEXT PRIMARY KEY NOT NULL,
-    kind       TEXT NOT NULL,
-    peer_id    TEXT,
-    peer_email TEXT,
-    peer_name  TEXT,
-    updated_at INTEGER NOT NULL,
-    unread     INTEGER NOT NULL DEFAULT 0
+    id            TEXT PRIMARY KEY NOT NULL,
+    kind          TEXT NOT NULL,
+    peer_id       TEXT,
+    peer_email    TEXT,
+    peer_name     TEXT,
+    peer_username TEXT,
+    updated_at    INTEGER NOT NULL,
+    unread        INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -124,8 +125,7 @@ impl Cache {
             .map_err(|err| AppError::storage(err.to_string()))?;
         conn.execute_batch(SCHEMA)
             .map_err(|err| AppError::storage(format!("Не удалось создать схему кэша: {err}")))?;
-        // Старые базы не получают новую колонку через CREATE TABLE IF NOT EXISTS.
-        let _ = conn.execute("ALTER TABLE messages ADD COLUMN attachment TEXT", []);
+        migrate(&conn)?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -137,6 +137,7 @@ impl Cache {
     pub fn open_memory() -> Self {
         let conn = Connection::open_in_memory().expect("open memory db");
         conn.execute_batch(SCHEMA).expect("schema");
+        migrate(&conn).expect("migrate");
         Self {
             conn: Mutex::new(conn),
         }
@@ -202,13 +203,15 @@ impl Cache {
 
         for item in items {
             tx.execute(
-                "INSERT INTO conversations (id, kind, peer_id, peer_email, peer_name, updated_at, unread)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO conversations
+                     (id, kind, peer_id, peer_email, peer_name, peer_username, updated_at, unread)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(id) DO UPDATE SET
                      kind = excluded.kind,
                      peer_id = excluded.peer_id,
                      peer_email = excluded.peer_email,
                      peer_name = excluded.peer_name,
+                     peer_username = excluded.peer_username,
                      updated_at = excluded.updated_at,
                      unread = excluded.unread",
                 params![
@@ -217,6 +220,7 @@ impl Cache {
                     item.peer.id,
                     item.peer.email,
                     item.peer.display_name,
+                    item.peer.username,
                     item.updated_at,
                     i64::from(item.unread),
                 ],
@@ -244,13 +248,15 @@ impl Cache {
     pub fn upsert_conversation(&self, item: &Conversation) -> Result<(), AppError> {
         let conn = self.lock()?;
         conn.execute(
-            "INSERT INTO conversations (id, kind, peer_id, peer_email, peer_name, updated_at, unread)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO conversations
+                 (id, kind, peer_id, peer_email, peer_name, peer_username, updated_at, unread)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
                  kind = excluded.kind,
                  peer_id = excluded.peer_id,
                  peer_email = excluded.peer_email,
                  peer_name = excluded.peer_name,
+                 peer_username = excluded.peer_username,
                  updated_at = excluded.updated_at,
                  unread = excluded.unread",
             params![
@@ -259,6 +265,7 @@ impl Cache {
                 item.peer.id,
                 item.peer.email,
                 item.peer.display_name,
+                item.peer.username,
                 item.updated_at,
                 i64::from(item.unread),
             ],
@@ -272,7 +279,7 @@ impl Cache {
 
         let mut statement = conn
             .prepare(
-                "SELECT id, kind, peer_id, peer_email, peer_name, updated_at, unread
+                "SELECT id, kind, peer_id, peer_email, peer_name, peer_username, updated_at, unread
                  FROM conversations ORDER BY updated_at DESC",
             )
             .map_err(sql_error)?;
@@ -731,10 +738,20 @@ fn parse_kind(value: &str) -> ConversationKind {
     }
 }
 
+/// Идемпотентные миграции: старые базы не получают новые колонки через
+/// `CREATE TABLE IF NOT EXISTS`, поэтому добавляем их вручную.
+fn migrate(conn: &Connection) -> Result<(), AppError> {
+    // Ошибку «duplicate column name» (колонка уже есть) игнорируем.
+    let _ = conn.execute("ALTER TABLE messages ADD COLUMN attachment TEXT", []);
+    let _ = conn.execute("ALTER TABLE conversations ADD COLUMN peer_username TEXT", []);
+    Ok(())
+}
+
 fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
     let peer_id: Option<String> = row.get(2)?;
     let peer_email: Option<String> = row.get(3)?;
     let peer_name: Option<String> = row.get(4)?;
+    let peer_username: Option<String> = row.get(5)?;
 
     Ok(Conversation {
         id: row.get(0)?,
@@ -743,7 +760,7 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
             id: peer_id.unwrap_or_default(),
             email: peer_email.unwrap_or_default(),
             display_name: peer_name.unwrap_or_default(),
-            username: None,
+            username: peer_username,
             role: Role::User,
             disabled: false,
             deleted_at: None,
@@ -752,8 +769,8 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
             avatar_url: None,
         },
         last_message: None,
-        unread: row.get::<_, i64>(6)?.clamp(0, i64::from(u32::MAX)) as u32,
-        updated_at: row.get(5)?,
+        unread: row.get::<_, i64>(7)?.clamp(0, i64::from(u32::MAX)) as u32,
+        updated_at: row.get(6)?,
     })
 }
 
@@ -1014,6 +1031,86 @@ mod tests {
             .enqueue_outgoing("c1", "k9", "me", "x", 1)
             .expect("enqueue");
         assert_eq!(cache.max_message_id().expect("max"), Some("a1".to_string()));
+    }
+
+    fn temp_db_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "mm-cache-test-{}-{}.db",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ))
+    }
+
+    fn cleanup_db(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn peer_username_survives_reopen() {
+        let path = temp_db_path();
+        {
+            let cache = Cache::open(&path).expect("open");
+            let mut named = conversation("c1", "p1");
+            named.peer.username = Some("nick".to_string());
+            cache
+                .upsert_conversations(&[named, conversation("c2", "p2")])
+                .expect("save");
+        }
+
+        // «Перезапуск»: ник должен читаться из кэша для офлайна.
+        let cache = Cache::open(&path).expect("reopen");
+        let items = cache.load_conversations().expect("load");
+        let named = items.iter().find(|c| c.id == "c1").expect("c1");
+        assert_eq!(named.peer.username.as_deref(), Some("nick"));
+        let anon = items.iter().find(|c| c.id == "c2").expect("c2");
+        assert_eq!(anon.peer.username, None);
+
+        drop(cache);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn old_conversations_table_gets_username_column() {
+        let path = temp_db_path();
+        {
+            // Схема до появления peer_username.
+            let conn = Connection::open(&path).expect("raw open");
+            conn.execute_batch(
+                "CREATE TABLE conversations (
+                     id         TEXT PRIMARY KEY NOT NULL,
+                     kind       TEXT NOT NULL,
+                     peer_id    TEXT,
+                     peer_email TEXT,
+                     peer_name  TEXT,
+                     updated_at INTEGER NOT NULL,
+                     unread     INTEGER NOT NULL DEFAULT 0
+                 );",
+            )
+            .expect("old schema");
+        }
+
+        let cache = Cache::open(&path).expect("migrated open");
+        let mut named = conversation("c1", "p1");
+        named.peer.username = Some("nick".to_string());
+        cache.upsert_conversation(&named).expect("save");
+        assert_eq!(
+            cache.load_conversations().expect("load")[0]
+                .peer
+                .username
+                .as_deref(),
+            Some("nick")
+        );
+
+        // Повторное открытие не должно падать на уже добавленной колонке.
+        drop(cache);
+        let cache = Cache::open(&path).expect("reopen");
+        drop(cache);
+        cleanup_db(&path);
     }
 
     #[test]
