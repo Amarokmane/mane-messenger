@@ -1387,11 +1387,7 @@ impl Client {
     }
 
     /// `DELETE /api/v1/admin/uploads/{id}` → `204`.
-    pub async fn admin_upload_cancel(
-        &self,
-        id: &str,
-        confirm_password: &str,
-    ) -> Result<(), Error> {
+    pub async fn admin_upload_cancel(&self, id: &str, confirm_password: &str) -> Result<(), Error> {
         self.send(self.admin_request(
             Method::DELETE,
             &format!("{API_PREFIX}/admin/uploads/{id}"),
