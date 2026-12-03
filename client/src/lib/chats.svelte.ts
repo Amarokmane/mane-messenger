@@ -72,9 +72,9 @@ function isWindowFocused(): boolean {
 }
 
 function statusOf(message: MessageDto): MessageStatus {
-  if (message.failed_at !== null || message.status === 'failed') return 'failed';
-  if (message.read_at !== null || message.status === 'read') return 'read';
-  if (message.delivered_at !== null || message.status === 'delivered') return 'delivered';
+  if (message.failed_at != null || message.status === 'failed') return 'failed';
+  if (message.read_at != null || message.status === 'read') return 'read';
+  if (message.delivered_at != null || message.status === 'delivered') return 'delivered';
   return 'sent';
 }
 
@@ -767,6 +767,12 @@ class ChatsStore {
   }
 
   private onMessageNew(dto: MessageDto): void {
+    // Пустой/битый кадр не должен превращаться в фантомный пузырь.
+    if (!dto || typeof dto.id !== 'string' || !dto.id) {
+      console.warn('message.new без id', dto);
+      return;
+    }
+
     const conversation = this.find(dto.conversation_id);
 
     if (!conversation) {

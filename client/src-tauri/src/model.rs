@@ -234,6 +234,15 @@ pub struct ReplyRef {
     pub deleted: bool,
 }
 
+/// Сервер отдаёт `body: null` у сообщений, удалённых «у всех».
+/// Для кэша и UI это пустая строка, признак удаления — отдельное поле `deleted`.
+fn string_or_empty<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Сообщение из [[CONTRACT|Контракт]] §6.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
@@ -242,6 +251,7 @@ pub struct Message {
     pub sender_id: String,
     #[serde(default)]
     pub kind: MessageKind,
+    #[serde(default, deserialize_with = "string_or_empty")]
     pub body: String,
     #[serde(default)]
     pub client_id: String,
@@ -271,6 +281,9 @@ pub struct Message {
     /// Общий ULID пачки пересылки; у обычных сообщений `None`.
     #[serde(default)]
     pub forward_batch_id: Option<String>,
+    /// Удалено «у всех»: тело пустое, показываем «Сообщение удалено».
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 /// Беседа из [[CONTRACT|Контракт]] §6.

@@ -143,9 +143,9 @@ impl StreamHandle {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         match guard.as_ref() {
-            Some(tx) => tx.send(frame).map_err(|_| {
-                crate::auth::AppError::new("stream_offline", "Поток уже остановлен")
-            }),
+            Some(tx) => tx
+                .send(frame)
+                .map_err(|_| crate::auth::AppError::new("stream_offline", "Поток уже остановлен")),
             None => Err(crate::auth::AppError::new(
                 "stream_offline",
                 "Поток не запущен",

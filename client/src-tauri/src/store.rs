@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS messages (
     reply_deleted     INTEGER,
     forwarded_from_name TEXT,
     forward_batch_id  TEXT,
+    deleted          INTEGER NOT NULL DEFAULT 0,
     state           TEXT NOT NULL DEFAULT 'synced'
 );
 
@@ -388,7 +389,7 @@ impl Cache {
                 "SELECT id, conversation_id, sender_id, kind, body, client_id, sent_at,
                         delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
                         reply_to_id, reply_sender_name, reply_excerpt, reply_deleted,
-                        forwarded_from_name, forward_batch_id
+                        forwarded_from_name, forward_batch_id, deleted
                  FROM messages WHERE conversation_id = ?1 AND id > ?2
                  ORDER BY id ASC LIMIT ?3",
                 after.unwrap_or_default().to_string(),
@@ -398,7 +399,7 @@ impl Cache {
                 "SELECT id, conversation_id, sender_id, kind, body, client_id, sent_at,
                         delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
                         reply_to_id, reply_sender_name, reply_excerpt, reply_deleted,
-                        forwarded_from_name, forward_batch_id
+                        forwarded_from_name, forward_batch_id, deleted
                  FROM messages WHERE conversation_id = ?1 AND (?2 IS NULL OR id < ?2)
                  ORDER BY id DESC LIMIT ?3",
                 before.unwrap_or_default().to_string(),
@@ -793,12 +794,22 @@ fn migrate(conn: &Connection) -> Result<(), AppError> {
     let _ = conn.execute("ALTER TABLE messages ADD COLUMN reply_sender_name TEXT", []);
     let _ = conn.execute("ALTER TABLE messages ADD COLUMN reply_excerpt TEXT", []);
     let _ = conn.execute("ALTER TABLE messages ADD COLUMN reply_deleted INTEGER", []);
-    let _ = conn.execute("ALTER TABLE messages ADD COLUMN forwarded_from_name TEXT", []);
+    let _ = conn.execute(
+        "ALTER TABLE messages ADD COLUMN forwarded_from_name TEXT",
+        [],
+    );
     let _ = conn.execute("ALTER TABLE messages ADD COLUMN forward_batch_id TEXT", []);
+    let _ = conn.execute(
+        "ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
     let _ = conn.execute("ALTER TABLE outbox ADD COLUMN attachment_ids TEXT", []);
     let _ = conn.execute("ALTER TABLE outbox ADD COLUMN reply_to_id TEXT", []);
     let _ = conn.execute("ALTER TABLE outbox ADD COLUMN forward_ids TEXT", []);
-    let _ = conn.execute("ALTER TABLE conversations ADD COLUMN peer_username TEXT", []);
+    let _ = conn.execute(
+        "ALTER TABLE conversations ADD COLUMN peer_username TEXT",
+        [],
+    );
     Ok(())
 }
 
@@ -832,7 +843,7 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
 const MESSAGE_COLUMNS: &str = "id, conversation_id, sender_id, kind, body, client_id, sent_at,
      delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
      reply_to_id, reply_sender_name, reply_excerpt, reply_deleted, forwarded_from_name,
-     forward_batch_id";
+     forward_batch_id, deleted";
 
 fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
     let delivered_at: Option<i64> = row.get(7)?;
@@ -875,16 +886,16 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         None => None,
     };
 
-    let forwarded_from =
-        row.get::<_, Option<String>>(18)?
-            .map(|display_name| UserPublic {
-                id: String::new(),
-                username: None,
-                display_name,
-                avatar_url: None,
-                online: false,
-                last_seen: None,
-            });
+    let forwarded_from = row
+        .get::<_, Option<String>>(18)?
+        .map(|display_name| UserPublic {
+            id: String::new(),
+            username: None,
+            display_name,
+            avatar_url: None,
+            online: false,
+            last_seen: None,
+        });
 
     Ok(Message {
         id: row.get(0)?,
@@ -904,6 +915,7 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         reply_to,
         forwarded_from,
         forward_batch_id: row.get(19)?,
+        deleted: row.get::<_, Option<i64>>(20)?.unwrap_or(0) != 0,
     })
 }
 
@@ -920,9 +932,9 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
         "INSERT INTO messages (id, conversation_id, sender_id, kind, body, client_id, sent_at,
                                delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
                                reply_to_id, reply_sender_name, reply_excerpt, reply_deleted,
-                               forwarded_from_name, forward_batch_id)
+                               forwarded_from_name, forward_batch_id, deleted)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'synced', ?12, ?13,
-                 ?14, ?15, ?16, ?17, ?18, ?19)
+                 ?14, ?15, ?16, ?17, ?18, ?19, ?20)
          ON CONFLICT(id) DO UPDATE SET
              conversation_id = excluded.conversation_id,
              sender_id = excluded.sender_id,
@@ -942,6 +954,7 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
              reply_deleted = excluded.reply_deleted,
              forwarded_from_name = excluded.forwarded_from_name,
              forward_batch_id = excluded.forward_batch_id,
+             deleted = excluded.deleted,
              state = 'synced'",
         params![
             message.id,
@@ -980,6 +993,7 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
                 .as_ref()
                 .map(|user| user.display_name.clone()),
             message.forward_batch_id.clone(),
+            if message.deleted { 1i64 } else { 0 },
         ],
     )
     .map_err(sql_error)?;
@@ -1052,6 +1066,7 @@ mod tests {
             reply_to: None,
             forwarded_from: None,
             forward_batch_id: None,
+            deleted: false,
         }
     }
 
@@ -1281,7 +1296,10 @@ mod tests {
         let (items, _) = cache.load_messages("c1", None, None, 10).expect("page");
         let stored = &items[0];
         assert_eq!(
-            stored.reply_to.as_ref().map(|reply| reply.sender_name.as_str()),
+            stored
+                .reply_to
+                .as_ref()
+                .map(|reply| reply.sender_name.as_str()),
             Some("Аня")
         );
         assert_eq!(

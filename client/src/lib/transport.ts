@@ -202,8 +202,14 @@ function unwrap<T>(raw: T | { [key: string]: unknown }, key: string): T {
 
 /** `{message, messages}`: вся пачка отправки; `message`, если `messages` пуст. */
 function unwrapMessages(
-  raw: MessageDto | { message?: MessageDto | null; messages?: MessageDto[] },
+  raw:
+    | MessageDto
+    | MessageDto[]
+    | { message?: MessageDto | null; messages?: MessageDto[] },
 ): MessageDto[] {
+  // Tauri возвращает `Vec<Message>` — это массив, а не один DTO.
+  if (Array.isArray(raw)) return raw;
+
   if (raw && typeof raw === 'object' && ('message' in raw || 'messages' in raw)) {
     const envelope = raw as { message?: MessageDto | null; messages?: MessageDto[] };
     if (Array.isArray(envelope.messages) && envelope.messages.length > 0) {
@@ -430,7 +436,9 @@ class TauriTransport implements Transport {
     replyToId?: string | null,
     forwardIds: string[] = [],
   ): Promise<MessageDto[]> {
-    const raw = await invoke<MessageDto | { message: MessageDto; messages?: MessageDto[] }>(
+    const raw = await invoke<
+      MessageDto[] | MessageDto | { message: MessageDto; messages?: MessageDto[] }
+    >(
       'message_send',
       {
         conversationId,

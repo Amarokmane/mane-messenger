@@ -4,9 +4,9 @@
 //! WebSocket продолжают работать. Выход — только пункт «Выйти» в меню трея.
 
 use tauri::{
+    App, AppHandle, Emitter, Manager,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    App, AppHandle, Emitter, Manager,
 };
 
 const TRAY_ID: &str = "main";

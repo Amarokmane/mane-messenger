@@ -327,9 +327,7 @@ pub async fn settings_set_server_url(
 }
 
 #[tauri::command]
-pub async fn appearance_get(
-    state: State<'_, AppState>,
-) -> Result<serde_json::Value, AppError> {
+pub async fn appearance_get(state: State<'_, AppState>) -> Result<serde_json::Value, AppError> {
     let client = state.client();
     state.http.appearance_get(&client).await
 }
@@ -344,18 +342,13 @@ pub async fn appearance_put(
 }
 
 #[tauri::command]
-pub async fn backgrounds_list(
-    state: State<'_, AppState>,
-) -> Result<serde_json::Value, AppError> {
+pub async fn backgrounds_list(state: State<'_, AppState>) -> Result<serde_json::Value, AppError> {
     let client = state.client();
     state.http.backgrounds_list(&client).await
 }
 
 #[tauri::command]
-pub async fn background_url(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<String, AppError> {
+pub async fn background_url(state: State<'_, AppState>, id: String) -> Result<String, AppError> {
     let client = state.client();
     state.http.background_url(&client, &id).await
 }
@@ -423,10 +416,7 @@ pub async fn gif_attachment(
 
 /// Превью GIF как `data:` URL: webview не ходит на сервер сам.
 #[tauri::command]
-pub async fn gif_preview(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<String, AppError> {
+pub async fn gif_preview(state: State<'_, AppState>, id: String) -> Result<String, AppError> {
     let client = state.client();
     state.http.gif_preview(&client, &id).await
 }
@@ -671,6 +661,7 @@ pub async fn message_send(
                     reply_to: None,
                     forwarded_from: None,
                     forward_batch_id: None,
+                    deleted: false,
                 }]);
             }
 
@@ -692,6 +683,7 @@ pub async fn message_send(
                 reply_to: None,
                 forwarded_from: None,
                 forward_batch_id: None,
+                deleted: false,
             }])
         }
         Err(err) => {

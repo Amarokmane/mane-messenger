@@ -130,7 +130,8 @@ impl Http {
         body: Option<Value>,
     ) -> Result<Value, AppError> {
         let url = format!("{}{}", client.base_url(), path);
-        let needs_csrf = method == Method::POST || method == Method::PUT || method == Method::DELETE;
+        let needs_csrf =
+            method == Method::POST || method == Method::PUT || method == Method::DELETE;
         let mut request = self.http.request(method, url).query(query);
 
         if needs_csrf {
@@ -446,7 +447,8 @@ impl Http {
     }
 
     pub async fn backgrounds_list(&self, client: &Client) -> Result<Value, AppError> {
-        self.get_json(client, "/api/v1/appearance/backgrounds", &[]).await
+        self.get_json(client, "/api/v1/appearance/backgrounds", &[])
+            .await
     }
 
     /// Байты SVG/картинки → `data:` URL, чтобы webview Tauri не ходил в сеть сам.
@@ -485,11 +487,7 @@ impl Http {
             .await
     }
 
-    pub async fn push_unsubscribe(
-        &self,
-        client: &Client,
-        endpoint: &str,
-    ) -> Result<(), AppError> {
+    pub async fn push_unsubscribe(&self, client: &Client, endpoint: &str) -> Result<(), AppError> {
         self.post_empty(
             client,
             "/api/v1/push/unsubscribe",
@@ -523,11 +521,7 @@ impl Http {
     }
 
     /// `POST /api/v1/gifs` `{id}` → непривязанное вложение.
-    pub async fn gif_attachment(
-        &self,
-        client: &Client,
-        id: &str,
-    ) -> Result<Attachment, AppError> {
+    pub async fn gif_attachment(&self, client: &Client, id: &str) -> Result<Attachment, AppError> {
         let envelope: AttachmentEnvelope = self
             .post_json(client, "/api/v1/gifs", Some(json!({ "id": id })))
             .await?;
@@ -551,19 +545,11 @@ impl Http {
         minutes: Option<u32>,
     ) -> Result<AdminMetricsResponse, AppError> {
         let minutes = minutes.unwrap_or(5).clamp(1, 120).to_string();
-        self.get_json(
-            client,
-            "/api/v1/admin/metrics",
-            &[("minutes", minutes)],
-        )
-        .await
+        self.get_json(client, "/api/v1/admin/metrics", &[("minutes", minutes)])
+            .await
     }
 
-    async fn get_raw(
-        &self,
-        client: &Client,
-        path: &str,
-    ) -> Result<(String, Vec<u8>), AppError> {
+    async fn get_raw(&self, client: &Client, path: &str) -> Result<(String, Vec<u8>), AppError> {
         self.get_raw_capped(client, path, usize::MAX).await
     }
 

@@ -161,10 +161,7 @@ pub async fn attachment_upload(
         return Err(AppError::validation("Файл пустой"));
     }
     if size > FILE_LIMIT {
-        return Err(AppError::new(
-            "payload_too_large",
-            "Файл больше 50 МБ",
-        ));
+        return Err(AppError::new("payload_too_large", "Файл больше 50 МБ"));
     }
 
     let name = if name.trim().is_empty() {
@@ -206,10 +203,7 @@ pub async fn attachment_upload_bytes(
         return Err(AppError::validation("Файл пустой"));
     }
     if bytes.len() as u64 > FILE_LIMIT {
-        return Err(AppError::new(
-            "payload_too_large",
-            "Файл больше 50 МБ",
-        ));
+        return Err(AppError::new("payload_too_large", "Файл больше 50 МБ"));
     }
 
     let size = bytes.len() as u64;
@@ -314,7 +308,9 @@ async fn download_to(
         if let Err(err) = file.write_all(&chunk) {
             drop(file);
             let _ = fs::remove_file(&part);
-            return Err(AppError::internal(format!("Не удалось записать файл: {err}")));
+            return Err(AppError::internal(format!(
+                "Не удалось записать файл: {err}"
+            )));
         }
 
         received += chunk.len() as u64;
@@ -358,11 +354,7 @@ async fn download_to(
     Ok(())
 }
 
-async fn ensure_cached(
-    app: &AppHandle,
-    state: &AppState,
-    sha: &str,
-) -> Result<PathBuf, AppError> {
+async fn ensure_cached(app: &AppHandle, state: &AppState, sha: &str) -> Result<PathBuf, AppError> {
     let root = files_dir();
     if let Some(path) = cache_hit(&root, sha) {
         return Ok(path);
