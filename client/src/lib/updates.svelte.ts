@@ -13,6 +13,8 @@ export type UpdateState =
 const STORAGE_KEY = 'mm.updates';
 /** Тихая автопроверка не чаще раза в сутки. */
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+/** Пауза перед самостоятельным перезапуском: даём установщику отпустить файлы. */
+const RELAUNCH_DELAY_MS = 800;
 
 interface StoredPrefs {
   autoCheck: boolean;
@@ -62,10 +64,10 @@ function isNewer(candidate: string, current: string): boolean {
   return false;
 }
 
-function errorMessage(error: unknown): string {
+function errorMessage(error: unknown, fallback = 'не удалось проверить обновления'): string {
   if (error instanceof Error && error.message) return error.message;
   if (typeof error === 'string' && error) return error;
-  return 'не удалось проверить обновления';
+  return fallback;
 }
 
 class UpdatesStore {
@@ -80,6 +82,7 @@ class UpdatesStore {
   lastCheck = $state(0);
 
   private pending: Update | null = null;
+  private relaunchTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
     const prefs = readPrefs();
@@ -160,13 +163,14 @@ class UpdatesStore {
     };
 
     try {
-      // На Windows установщик по умолчанию перезапускает приложение сам;
-      // перезапуск остаётся за кнопкой «Перезапустить».
-      await this.pending.downloadAndInstall(onEvent, { restartAfterInstall: true });
+      // Установщик не перезапускает приложение сам: на Windows он завершает
+      // процесс, но не поднимает его обратно. Перезапуск делаем из JS.
+      await this.pending.downloadAndInstall(onEvent, { restartAfterInstall: false });
       // Пакет установлен, ресурс обновления больше не нужен.
       this.pending = null;
       this.progress = 100;
       this.state = 'ready';
+      this.scheduleRelaunch();
     } catch (error) {
       this.error = errorMessage(error);
       this.state = 'error';
@@ -176,12 +180,30 @@ class UpdatesStore {
   /** Перезапуск приложения после установки. */
   async relaunch(): Promise<void> {
     if (!hasTauriBridge()) return;
+    this.cancelRelaunch();
     try {
       const { relaunch } = await import('@tauri-apps/plugin-process');
       await relaunch();
     } catch (error) {
-      this.error = errorMessage(error);
-      this.state = 'error';
+      // Кнопка «Перезапустить» остаётся доступной как запасной путь.
+      this.error = errorMessage(error, 'не удалось перезапустить приложение');
+      this.state = 'ready';
+    }
+  }
+
+  /** Самостоятельный перезапуск: установщик уже отпустил файлы. */
+  private scheduleRelaunch(): void {
+    this.cancelRelaunch();
+    this.relaunchTimer = setTimeout(() => {
+      this.relaunchTimer = null;
+      void this.relaunch();
+    }, RELAUNCH_DELAY_MS);
+  }
+
+  private cancelRelaunch(): void {
+    if (this.relaunchTimer !== null) {
+      clearTimeout(this.relaunchTimer);
+      this.relaunchTimer = null;
     }
   }
 

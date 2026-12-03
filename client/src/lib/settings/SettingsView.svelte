@@ -35,9 +35,13 @@
         : updates.state === 'available'
           ? `Доступна ${updates.availableVersion ?? ''}`
           : updates.state === 'downloading'
-            ? `Скачиваем ${updates.progress}%`
+            ? updates.progress >= 100
+              ? 'Устанавливаем… приложение перезапустится само'
+              : `Скачиваем ${updates.progress}%`
             : updates.state === 'ready'
-              ? 'Готово — перезапустите'
+              ? updates.error
+                ? `Ошибка перезапуска: ${updates.error}. Нажмите «Перезапустить».`
+                : 'Установлено — перезапускаем приложение…'
               : updates.state === 'error'
                 ? `Ошибка: ${updates.error ?? 'неизвестно'}`
                 : 'Не проверялось',
@@ -233,7 +237,11 @@
           <div class="row">
             <span class="label">Обновления</span>
             <div class="update-side">
-              <span class="update-status" class:error={updates.state === 'error'}>
+              <span
+                class="update-status"
+                class:error={updates.state === 'error' ||
+                  (updates.state === 'ready' && updates.error !== null)}
+              >
                 {updateStatus}
               </span>
               {#if updates.state === 'available'}
