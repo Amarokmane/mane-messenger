@@ -812,7 +812,10 @@ async fn get_thumb(
             .fetch_optional(&state.pool)
             .await
             .map_err(|err| db_error(err, rid))?;
-        if mime.as_deref().is_some_and(|value| value.starts_with("image/")) {
+        if mime
+            .as_deref()
+            .is_some_and(|value| value.starts_with("image/"))
+        {
             let blob_path = state.storage.blob_path(&sha);
             if ensure_thumb(&state.pool, &state.storage, &sha, &blob_path).await {
                 thumb = sqlx::query_as("SELECT size FROM thumbs WHERE sha256 = ?")
