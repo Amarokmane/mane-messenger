@@ -48,7 +48,7 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
 /// Предел ответа API поиска.
 const SEARCH_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Предел превью `giphy_s.gif`.
-const PREVIEW_MAX_BYTES: usize = 2 * 1024 * 1024;
+const PREVIEW_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Таймаут скачивания превью.
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(8);
 /// Предел скачиваемого GIF.
@@ -274,25 +274,15 @@ async fn preview(
         return Err(AppError::gif_unavailable(rid.clone()));
     }
 
-    let url = format!("{GIPHY_MEDIA}/{id}/200w.gif");
-    let response = state
-        .http
-        .get(url)
-        .timeout(PREVIEW_TIMEOUT)
-        .send()
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %err, gif = %id, "giphy preview request failed");
-            AppError::gif_upstream(rid.clone())
-        })?;
-    if !response.status().is_success() {
-        return Err(AppError::gif_upstream(rid.clone()));
-    }
-
-    let bytes = read_limited(response, PREVIEW_MAX_BYTES, rid).await?;
-    if !is_gif(&bytes) {
-        return Err(AppError::gif_upstream(rid.clone()));
-    }
+    let bytes = download_first(
+        &state,
+        &id,
+        &["200w.gif", "downsized.gif", "giphy.gif"],
+        PREVIEW_MAX_BYTES,
+        PREVIEW_TIMEOUT,
+        rid,
+    )
+    .await?;
 
     let etag = sha256_hex(&bytes);
     let quoted = format!("\"{etag}\"");
@@ -330,40 +320,15 @@ async fn create(
         return Err(AppError::gif_unavailable(rid.clone()));
     }
 
-    // Оригинал у Giphy часто больше 8 МиБ. Пробуем по убыванию качества:
-    // downsized → 200w → original. Первый вариант, который влез, и сохраняем.
-    let mut chosen: Option<Vec<u8>> = None;
-    let mut last_error: Option<AppError> = None;
-
-    for variant in ["downsized.gif", "200w.gif", "giphy.gif"] {
-        let url = format!("{GIPHY_MEDIA}/{}/{variant}", body.id);
-        let response = match state.http.get(url).timeout(GIF_TIMEOUT).send().await {
-            Ok(response) if response.status().is_success() => response,
-            Ok(_) => continue,
-            Err(err) => {
-                tracing::warn!(error = %err, gif = %body.id, variant, "giphy gif request failed");
-                continue;
-            }
-        };
-
-        match read_limited(response, GIF_MAX_BYTES, rid).await {
-            Ok(bytes) if is_gif(&bytes) => {
-                chosen = Some(bytes);
-                break;
-            }
-            Ok(_) => {
-                tracing::warn!(gif = %body.id, variant, "giphy returned non-gif body");
-            }
-            Err(err) => {
-                tracing::warn!(gif = %body.id, variant, "giphy gif too large or failed");
-                last_error = Some(err);
-            }
-        }
-    }
-
-    let bytes = chosen.ok_or_else(|| {
-        last_error.unwrap_or_else(|| AppError::gif_upstream(rid.clone()))
-    })?;
+    let bytes = download_first(
+        &state,
+        &body.id,
+        &["downsized.gif", "200w.gif", "giphy.gif"],
+        GIF_MAX_BYTES,
+        GIF_TIMEOUT,
+        rid,
+    )
+    .await?;
 
     let attachment = save_gif_attachment(
         &state.pool,
@@ -380,6 +345,43 @@ async fn create(
         Json(serde_json::json!({ "attachment": attachment })),
     )
         .into_response())
+}
+
+/// Скачивает первый вариант GIF, который влез в лимит и оказался GIF.
+async fn download_first(
+    state: &AppState,
+    id: &str,
+    variants: &[&str],
+    limit: usize,
+    timeout: Duration,
+    request_id: &RequestId,
+) -> Result<Vec<u8>, AppError> {
+    let mut last_error: Option<AppError> = None;
+
+    for variant in variants {
+        let url = format!("{GIPHY_MEDIA}/{id}/{variant}");
+        let response = match state.http.get(url).timeout(timeout).send().await {
+            Ok(response) if response.status().is_success() => response,
+            Ok(_) => continue,
+            Err(err) => {
+                tracing::warn!(error = %err, gif = %id, variant, "giphy gif request failed");
+                continue;
+            }
+        };
+
+        match read_limited(response, limit, request_id).await {
+            Ok(bytes) if is_gif(&bytes) => return Ok(bytes),
+            Ok(_) => {
+                tracing::warn!(gif = %id, variant, "giphy returned non-gif body");
+            }
+            Err(err) => {
+                tracing::warn!(gif = %id, variant, "giphy gif too large or failed");
+                last_error = Some(err);
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| AppError::gif_upstream(request_id.clone())))
 }
 
 /// Сохраняет GIF в `blobs` и создаёт непривязанное вложение.
@@ -408,14 +410,16 @@ pub(crate) async fn save_gif_attachment(
     let now = now_ms();
 
     sqlx::query(
-        "INSERT INTO blobs (sha256, size, mime, created_at, last_access_at) \
-         VALUES (?, ?, 'image/gif', ?, ?) \
-         ON CONFLICT(sha256) DO UPDATE SET last_access_at = excluded.last_access_at",
+        "INSERT INTO blobs (sha256, size, mime, created_at, last_access_at, expires_at) \
+         VALUES (?, ?, 'image/gif', ?, ?, ?) \
+         ON CONFLICT(sha256) DO UPDATE SET last_access_at = excluded.last_access_at, \
+                                           expires_at = excluded.expires_at",
     )
     .bind(&sha)
     .bind(size)
     .bind(now)
     .bind(now)
+    .bind(now + crate::files::GIF_TTL_MS)
     .execute(pool)
     .await
     .map_err(|err| {

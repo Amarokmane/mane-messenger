@@ -28,7 +28,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 /// Таймаут установки соединения.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Контракт §5: превью GIF сервер отдаёт не больше 2 МиБ.
-const GIF_PREVIEW_LIMIT: usize = 2 * 1024 * 1024;
+const GIF_PREVIEW_LIMIT: usize = 4 * 1024 * 1024;
 
 /// Ответ отправки: `{message, messages}`. Наружу отдаём всю пачку.
 #[derive(Deserialize)]

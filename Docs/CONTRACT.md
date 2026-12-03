@@ -201,9 +201,10 @@ gif { "id":"abc123", "title":"cat", "preview_url":"/api/v1/gifs/abc123/preview",
 
 - `GET /api/v1/gifs/search?q=&limit=24` — поиск через Giphy API. Пустой `q` — тренды. `limit` 1–50, иначе 400. Ключ `GIPHY_API_KEY` живёт только на сервере.
 - Ответ Giphy кэшируется в памяти на 5 минут по паре `(q,limit)`; ошибка Giphy → 502 `gif_upstream`, ключ не задан → 503 `gif_unavailable`.
-- `GET /api/v1/gifs/{id}/preview` — сервер проксирует анимированное превью Giphy (`200w.gif`), `Content-Type: image/gif`, `Cache-Control: public, max-age=3600`, до 2 МиБ; клиент не ходит на CDN Giphy напрямую.
-- `POST /api/v1/gifs` `{id}` — сервер скачивает GIF от Giphy по убыванию качества (`downsized.gif` → `200w.gif` → `giphy.gif`, до 8 МиБ), проверяет сигнатуру GIF, сохраняет блоб, **превью из первого кадра** и **непривязанное** вложение (`kind:"image"`, `mime:"image/gif"`) и возвращает `{attachment}`. Дальше клиент отправляет его как обычное вложение. Ответы: 400 `validation_failed` (id), 413 `payload_too_large` (если не влез ни один вариант), 502 `gif_upstream`.
+- `GET /api/v1/gifs/{id}/preview` — сервер проксирует анимированное превью Giphy (`200w.gif`, при отсутствии — `downsized.gif`/`giphy.gif`), `Content-Type: image/gif`, `Cache-Control: public, max-age=3600`, до 4 МиБ; клиент не ходит на CDN Giphy напрямую.
+- `POST /api/v1/gifs` — GIF скачивается по убыванию качества (`downsized.gif` → `200w.gif` → `giphy.gif`, до 8 МиБ), проверяется сигнатура, сохраняется блоб, **превью из первого кадра** и **непривязанное** вложение (`kind:"image"`, `mime:"image/gif"`); ответ `{attachment}`. Дальше клиент отправляет его как обычное вложение. Ответы: 400 `validation_failed` (id), 413 `payload_too_large` (если не влез ни один вариант), 502 `gif_upstream`.
 - `id` — только `[A-Za-z0-9]{5,32}`. Лимит загрузок общий, отдельного счётчика нет.
+- **Срок жизни GIF — 24 часа с момента сохранения** (`blobs.expires_at`), независимо от обращений. Очистка раз в 15 минут удаляет блоб и превью; вложение становится `expired`. Остальные файлы живут 7 дней от последнего обращения.
 - В интерфейсе обязательна подпись «Powered by GIPHY».
 
 ### Web Push
@@ -390,7 +391,7 @@ push_subscriptions(id TEXT PK, user_id TEXT NOT NULL REFERENCES users(id) ON DEL
                    ua TEXT, created_at INTEGER NOT NULL, last_success_at INTEGER,
                    fail_count INTEGER NOT NULL DEFAULT 0)
 blobs(sha256 TEXT PK, size INTEGER NOT NULL, mime TEXT NOT NULL,
-      created_at INTEGER NOT NULL, last_access_at INTEGER NOT NULL)
+      created_at INTEGER NOT NULL, last_access_at INTEGER NOT NULL, expires_at INTEGER)
 thumbs(sha256 TEXT PK, size INTEGER NOT NULL, width INTEGER NOT NULL,
        height INTEGER NOT NULL, created_at INTEGER NOT NULL)
 attachments(id TEXT PK, message_id TEXT NULL REFERENCES messages(id) ON DELETE CASCADE,

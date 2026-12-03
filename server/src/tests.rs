@@ -2788,6 +2788,41 @@ async fn blob_range_returns_partial_content() {
 }
 
 #[tokio::test]
+async fn gif_blob_expires_at_blocks_download_even_with_file() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a, cookie) = new_user(&server, "gifttl@b.c", Some(INVITE)).await;
+
+    let (status, body) = upload_file(&server, &cookie, "image/gif", "ttl.gif", MINIMAL_GIF).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let sha = body["attachment"]["blob_sha"]
+        .as_str()
+        .expect("blob sha")
+        .to_string();
+
+    // Блоб и файл на месте, но срок GIF истёк: отдача должна дать 410.
+    sqlx::query("UPDATE blobs SET expires_at = 1 WHERE sha256 = ?")
+        .bind(&sha)
+        .execute(&server.pool)
+        .await
+        .expect("set expiry");
+    assert!(blob_file(&server, &sha).exists());
+
+    let (status, _, error) = send(
+        &server.app,
+        request(
+            Method::GET,
+            &format!("/api/v1/blobs/{sha}"),
+            None,
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(error_code(&error), "blob_expired");
+}
+
+#[tokio::test]
 async fn expired_blob_returns_410_and_attachment_marks_expired() {
     let server = setup(RegistrationMode::Open, None).await;
     let (_a, cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;

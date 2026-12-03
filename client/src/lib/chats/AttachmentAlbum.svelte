@@ -3,6 +3,8 @@
   import AttachmentGlyph from './AttachmentGlyph.svelte';
   import ImageViewer from './ImageViewer.svelte';
   import { downloadProgress, initTransfers, ratio } from './attachment-progress.svelte';
+  import { hasTauriBridge } from '../ipc';
+  import { cachedGifUrl } from './media-cache';
   import {
     ensureCached,
     isCached,
@@ -29,6 +31,7 @@
   let thumbs = $state<Record<string, string>>({});
   let viewer = $state<ViewerState | null>(null);
   let error = $state('');
+  const desktop = hasTauriBridge();
 
   const requested = new Set<string>();
 
@@ -55,7 +58,12 @@
 
       if (attachment.kind === 'image' && !isCached(sha)) void ensureCached(sha);
 
-      if (attachment.mime === 'image/gif' || !attachment.thumb) {
+      if (attachment.mime === 'image/gif' && !desktop) {
+        // GIF: локальный кэш браузера, чтобы играл и после суток на сервере.
+        void cachedGifUrl(sha).then((url) => {
+          if (url) thumbs[sha] = url;
+        });
+      } else if (attachment.mime === 'image/gif' || !attachment.thumb) {
         // GIF должен анимироваться, а без превью иначе будет пустая плитка.
         void originalUrl(sha).then((url) => {
           if (url) thumbs[sha] = url;

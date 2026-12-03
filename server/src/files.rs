@@ -50,6 +50,8 @@ const MAX_PENDING_UPLOADS: i64 = 5;
 const UPLOAD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// Блоб живёт 7 дней с последнего обращения.
 pub(crate) const BLOB_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// GIF из Giphy живут сутки с момента отправки (требование владельца).
+pub(crate) const GIF_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// Длинная сторона превью.
 const THUMB_SIDE: u32 = 320;
 /// Качество JPEG-превью.
@@ -461,7 +463,8 @@ async fn complete_upload(
     sqlx::query(
         "INSERT INTO blobs (sha256, size, mime, created_at, last_access_at) \
          VALUES (?, ?, ?, ?, ?) \
-         ON CONFLICT(sha256) DO UPDATE SET last_access_at = excluded.last_access_at",
+         ON CONFLICT(sha256) DO UPDATE SET last_access_at = excluded.last_access_at, \
+                                           expires_at = NULL",
     )
     .bind(&sha)
     .bind(upload.size)
@@ -725,15 +728,18 @@ async fn get_blob(
         return Err(AppError::not_found(rid.clone()));
     };
 
-    let blob: Option<(String, i64)> =
-        sqlx::query_as("SELECT mime, size FROM blobs WHERE sha256 = ?")
+    let blob: Option<(String, i64, Option<i64>)> =
+        sqlx::query_as("SELECT mime, size, expires_at FROM blobs WHERE sha256 = ?")
             .bind(&sha)
             .fetch_optional(&state.pool)
             .await
             .map_err(|err| db_error(err, rid))?;
-    let Some((mime, size)) = blob else {
+    let Some((mime, size, expires_at)) = blob else {
         return Err(AppError::blob_expired(rid.clone()));
     };
+    if expires_at.is_some_and(|value| value <= now_ms()) {
+        return Err(AppError::blob_expired(rid.clone()));
+    }
 
     let path = state.storage.blob_path(&sha);
     if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
@@ -1233,10 +1239,10 @@ fn now_ms() -> i64 {
         })
 }
 
-/// Запускает часовую очистку: блобы по TTL и брошенные загрузки.
+/// Запускает очистку раз в 15 минут: блобы по TTL/GIF-сроку и брошенные загрузки.
 pub fn spawn_cleanup(pool: SqlitePool, storage: Storage) {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(60 * 60));
+        let mut ticker = tokio::time::interval(Duration::from_secs(15 * 60));
         loop {
             ticker.tick().await;
             match cleanup_once(&pool, &storage).await {
@@ -1254,11 +1260,14 @@ pub fn spawn_cleanup(pool: SqlitePool, storage: Storage) {
 async fn cleanup_once(pool: &SqlitePool, storage: &Storage) -> Result<(usize, usize), sqlx::Error> {
     let now = now_ms();
     let cutoff = now - BLOB_TTL_MS;
-    let expired: Vec<String> =
-        sqlx::query_scalar("SELECT sha256 FROM blobs WHERE last_access_at < ?")
-            .bind(cutoff)
-            .fetch_all(pool)
-            .await?;
+    let expired: Vec<String> = sqlx::query_scalar(
+        "SELECT sha256 FROM blobs \
+         WHERE last_access_at < ? OR (expires_at IS NOT NULL AND expires_at <= ?)",
+    )
+    .bind(cutoff)
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
 
     let mut blobs_removed = 0;
     for sha in expired {
@@ -1292,8 +1301,9 @@ async fn cleanup_once(pool: &SqlitePool, storage: &Storage) -> Result<(usize, us
                 .await?;
         } else {
             // Метаданные вложения остаются: файл уже удалён, отдача даст 410.
-            // Отметка времени сдвигается, чтобы не сканировать блоб каждый час.
-            sqlx::query("UPDATE blobs SET last_access_at = ? WHERE sha256 = ?")
+            // Отметка времени сдвигается, а срок GIF сбрасывается, чтобы не
+            // сканировать один и тот же блоб каждые 15 минут.
+            sqlx::query("UPDATE blobs SET last_access_at = ?, expires_at = NULL WHERE sha256 = ?")
                 .bind(now)
                 .bind(&sha)
                 .execute(pool)

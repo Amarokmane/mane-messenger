@@ -14,6 +14,7 @@
     originalUrl,
     thumbnailUrl,
   } from './attachments';
+  import { cachedGifUrl } from './media-cache';
 
   let { attachment }: { attachment: Attachment } = $props();
 
@@ -30,6 +31,7 @@
     const sha = attachment.sha;
     const kind = attachment.kind;
     const expired = attachment.expired;
+    const gif = attachment.mime === 'image/gif';
 
     thumb = null;
     original = null;
@@ -38,6 +40,14 @@
     error = '';
 
     if (expired) {
+      // Сервер уже удалил GIF, но браузер мог сохранить его локально.
+      if (gif && !desktop) {
+        void cachedGifUrl(sha).then((url) => {
+          if (attachment.sha !== sha) return;
+          if (url) original = url;
+          else error = 'Файл больше не хранится на сервере';
+        });
+      }
       void localPath(sha).then((path) => {
         if (attachment.sha !== sha) return;
         localCopy = path;
@@ -55,7 +65,13 @@
         });
       }
       // GIF должен анимироваться: показываем оригинал, превью остаётся заглушкой.
-      if (attachment.mime === 'image/gif' || !attachment.thumb) {
+      if (gif && !desktop) {
+        void cachedGifUrl(sha).then((url) => {
+          if (attachment.sha !== sha) return;
+          if (url) original = url;
+          else if (!attachment.thumb) error = 'Изображение недоступно';
+        });
+      } else if (gif || !attachment.thumb) {
         void originalUrl(sha).then((url) => {
           if (attachment.sha !== sha) return;
           if (url) original = url;
@@ -113,19 +129,32 @@
 </script>
 
 {#if attachment.expired}
-  <div class="expired">
-    <p class="expired-text">Файл больше не хранится на сервере</p>
-    {#if desktop}
-      {#if localCopy}
-        <button type="button" class="local" onclick={openLocal}>Открыть локальную копию</button>
+  {#if !desktop && attachment.mime === 'image/gif' && original}
+    <button
+      type="button"
+      class="media-button"
+      title="Открыть изображение"
+      aria-label="Открыть сохранённый GIF на весь экран"
+      onclick={openViewer}
+    >
+      <img class="media" src={original} alt={attachment.name} />
+    </button>
+    <p class="browser-note">Сохранено на этом устройстве</p>
+  {:else}
+    <div class="expired">
+      <p class="expired-text">Файл больше не хранится на сервере</p>
+      {#if desktop}
+        {#if localCopy}
+          <button type="button" class="local" onclick={openLocal}>Открыть локальную копию</button>
+        {/if}
+      {:else}
+        <p class="browser-note">Доступно в приложении</p>
       {/if}
-    {:else}
-      <p class="browser-note">Доступно в приложении</p>
-    {/if}
-    {#if error}
-      <p class="error" role="alert">{error}</p>
-    {/if}
-  </div>
+      {#if error}
+        <p class="error" role="alert">{error}</p>
+      {/if}
+    </div>
+  {/if}
 {:else if attachment.kind === 'image'}
   {#if thumb || original}
     <button

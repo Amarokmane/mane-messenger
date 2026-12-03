@@ -163,23 +163,10 @@
     void pump();
   }
 
-  /** Готовое вложение из GIF: в очередь, как после загрузки файла. */
-  function addReadyAttachment(attachment: Attachment): void {
-    keySeq += 1;
-    drafts.push({
-      key: `draft-${keySeq}`,
-      file: null,
-      name: attachment.name || 'GIF',
-      size: attachment.size,
-      mime: attachment.mime || 'image/gif',
-      preview: null,
-      status: 'ready',
-      progress: 1,
-      attachment,
-      error: '',
-    });
-
+  /** GIF отправляется сразу по клику, без очереди и второй кнопки. */
+  function sendGifNow(attachment: Attachment): void {
     closePicker();
+    onSend('', [attachment]);
     field?.focus();
   }
 
@@ -621,7 +608,7 @@
         {#if pickerTab === 'emoji'}
           <EmojiPicker onPick={insertEmoji} />
         {:else}
-          <GifPicker onSelect={addReadyAttachment} />
+          <GifPicker onSelect={sendGifNow} />
         {/if}
       </div>
     </div>
