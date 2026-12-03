@@ -8,7 +8,7 @@ use std::time::Duration;
 use mm_api::{AuthConfig, AvatarResponse, Client, User};
 use tauri::{AppHandle, Emitter, State};
 
-use crate::api::{GifDto, Http};
+use crate::api::{GifDto, Http, PushConfig};
 use crate::auth::{self, AppError};
 use crate::model::{
     ContactCode, Conversation, Items, Message, MessagePage, MessageStatus, Session, StreamState,
@@ -358,6 +358,46 @@ pub async fn background_url(
 ) -> Result<String, AppError> {
     let client = state.client();
     state.http.background_url(&client, &id).await
+}
+
+/// `GET /api/v1/push/config` — доступность Web Push (контракт §5).
+#[tauri::command]
+pub async fn push_config(state: State<'_, AppState>) -> Result<PushConfig, AppError> {
+    let client = state.client();
+    state.http.push_config(&client).await
+}
+
+/// `POST /api/v1/push/subscribe` — регистрация подписки устройства.
+#[tauri::command]
+pub async fn push_subscribe(
+    state: State<'_, AppState>,
+    endpoint: String,
+    p256dh: String,
+    auth: String,
+    ua: Option<String>,
+) -> Result<(), AppError> {
+    let client = state.client();
+    state
+        .http
+        .push_subscribe(&client, &endpoint, &p256dh, &auth, ua.as_deref())
+        .await
+}
+
+/// `POST /api/v1/push/unsubscribe` — отписка по endpoint.
+#[tauri::command]
+pub async fn push_unsubscribe(
+    state: State<'_, AppState>,
+    endpoint: String,
+) -> Result<(), AppError> {
+    let client = state.client();
+    state.http.push_unsubscribe(&client, &endpoint).await
+}
+
+/// `POST /api/v1/push/test` — тестовое уведомление на свои подписки.
+#[tauri::command]
+pub async fn push_test(state: State<'_, AppState>) -> Result<(), AppError> {
+    let client = state.client();
+    state.http.push_test(&client).await
 }
 
 /// `GET /api/v1/gifs/search` — поиск GIF (контракт §5 «GIF»).

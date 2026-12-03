@@ -34,6 +34,12 @@ pub struct Config {
     pub signup_code: Option<String>,
     /// Ключ Giphy API; без него GIF-эндпоинты отвечают `503`.
     pub giphy_api_key: Option<String>,
+    /// Публичный VAPID-ключ (base64url uncompressed point); пара с приватным.
+    pub vapid_public_key: Option<String>,
+    /// Приватный VAPID-ключ (base64url 32-байтовый скаляр). Не логируется.
+    pub vapid_private_key: Option<String>,
+    /// Контакт VAPID, обычно `mailto:`.
+    pub vapid_subject: String,
     /// Размер бакета паддинга сообщений в байтах; `0` отключает паддинг.
     pub pad_bucket: usize,
 }
@@ -58,6 +64,9 @@ impl Config {
             registration: parse_registration(),
             signup_code: optional("MM_SIGNUP_CODE"),
             giphy_api_key: optional("GIPHY_API_KEY"),
+            vapid_public_key: optional("MM_VAPID_PUBLIC_KEY"),
+            vapid_private_key: optional("MM_VAPID_PRIVATE_KEY"),
+            vapid_subject: required("MM_VAPID_SUBJECT", "mailto:admin@localhost"),
             pad_bucket: parse_pad_bucket(),
         }
     }

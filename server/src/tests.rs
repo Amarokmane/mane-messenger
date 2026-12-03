@@ -2,7 +2,10 @@
 
 use std::net::SocketAddr;
 
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
 
 use axum::{
     body::{to_bytes, Body},
@@ -48,12 +51,12 @@ struct TestServer {
 }
 
 async fn setup(registration: RegistrationMode, signup_code: Option<&str>) -> TestServer {
-    setup_inner(registration, signup_code, None, 4096, None).await
+    setup_inner(registration, signup_code, None, 4096, None, None).await
 }
 
 /// Сервер с заданным размером бакета паддинга (`0` — выключен).
 async fn setup_pad(bucket: usize) -> TestServer {
-    setup_inner(RegistrationMode::Open, None, None, bucket, None).await
+    setup_inner(RegistrationMode::Open, None, None, bucket, None, None).await
 }
 
 async fn setup_static() -> TestServer {
@@ -63,7 +66,15 @@ async fn setup_static() -> TestServer {
         "<!doctype html><html><body>mm-spa</body></html>",
     )
     .expect("index.html");
-    setup_inner(RegistrationMode::Open, None, Some(static_dir), 4096, None).await
+    setup_inner(
+        RegistrationMode::Open,
+        None,
+        Some(static_dir),
+        4096,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Сервер с заданным ключом Giphy (`None` — ключ не задан).
@@ -74,8 +85,15 @@ async fn setup_gifs(giphy_api_key: Option<&str>) -> TestServer {
         None,
         4096,
         giphy_api_key.map(str::to_string),
+        None,
     )
     .await
+}
+
+/// Сервер с VAPID-ключами (`enabled=false` — ключи не заданы).
+async fn setup_push(enabled: bool) -> TestServer {
+    let keys = enabled.then(crate::push::generate_vapid);
+    setup_inner(RegistrationMode::Open, None, None, 4096, None, keys).await
 }
 
 async fn setup_inner(
@@ -84,6 +102,7 @@ async fn setup_inner(
     static_dir: Option<TempDir>,
     pad_bucket: usize,
     giphy_api_key: Option<String>,
+    vapid_keys: Option<(String, String)>,
 ) -> TestServer {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("mm.db");
@@ -100,6 +119,9 @@ async fn setup_inner(
         registration,
         signup_code: signup_code.map(str::to_string),
         giphy_api_key,
+        vapid_public_key: vapid_keys.as_ref().map(|keys| keys.0.clone()),
+        vapid_private_key: vapid_keys.as_ref().map(|keys| keys.1.clone()),
+        vapid_subject: "mailto:admin@localhost".to_string(),
         pad_bucket,
     };
     let app = http::router_with_static(
@@ -4848,4 +4870,239 @@ async fn gif_attachment_is_saved_as_unbound_image() {
 
     let path = server._dir.path().join("blobs").join(&sha[..2]).join(&sha);
     assert!(path.exists(), "blob file written to disk");
+}
+
+// ---- Web Push (этап 7) ----
+
+fn push_body(endpoint: &str, ua: &str) -> Value {
+    let p256dh = crate::push::generate_vapid().0;
+    let auth = URL_SAFE_NO_PAD.encode([9u8; 16]);
+    json!({ "endpoint": endpoint, "p256dh": p256dh, "auth": auth, "ua": ua })
+}
+
+async fn push_subscribe(
+    server: &TestServer,
+    cookie: &str,
+    body: &Value,
+) -> (StatusCode, HeaderMap, Value) {
+    send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/push/subscribe",
+            Some(body.clone()),
+            Some(cookie),
+            true,
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn push_config_disabled_and_mutations_unavailable() {
+    let server = setup_push(false).await;
+    let (_, cookie) = new_user(&server, "push-off@b.c", Some(INVITE)).await;
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/push/config",
+            None,
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["enabled"], false);
+    assert!(body["public_key"].is_null());
+
+    let body = push_body("https://push.example.com/sub/1", "Chrome/1");
+    let (status, _, body) = push_subscribe(&server, &cookie, &body).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code(&body), "push_unavailable");
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/push/unsubscribe",
+            Some(json!({ "endpoint": "https://push.example.com/sub/1" })),
+            Some(&cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code(&body), "push_unavailable");
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/push/test",
+            Some(json!({})),
+            Some(&cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code(&body), "push_unavailable");
+}
+
+#[tokio::test]
+async fn push_subscribe_upserts_and_unsubscribe_is_scoped() {
+    let server = setup_push(true).await;
+    let (user_a, cookie_a) = new_user(&server, "push-a@b.c", Some(INVITE)).await;
+    let (user_b, cookie_b) = new_user(&server, "push-b@b.c", Some(INVITE)).await;
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/push/config",
+            None,
+            Some(&cookie_a),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["enabled"], true);
+    assert!(body["public_key"]
+        .as_str()
+        .is_some_and(|key| !key.is_empty()));
+
+    // Без подписок отправка теста ничего не делает и не ходит в сеть.
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/push/test",
+            Some(json!({})),
+            Some(&cookie_a),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let e1 = "https://push.example.com/sub/1";
+    let e2 = "https://push.example.com/sub/2";
+    let (status, _, body) = push_subscribe(&server, &cookie_a, &push_body(e1, "Chrome/1")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _, body) = push_subscribe(&server, &cookie_a, &push_body(e2, "Chrome/2")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions")
+        .fetch_one(&server.pool)
+        .await
+        .expect("count");
+    assert_eq!(count, 2);
+
+    // Повторная подписка обновляет ua, но не создаёт вторую строку.
+    let (status, _, _) = push_subscribe(&server, &cookie_a, &push_body(e1, "Chrome/9")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions")
+        .fetch_one(&server.pool)
+        .await
+        .expect("count");
+    assert_eq!(count, 2);
+    let ua: Option<String> =
+        sqlx::query_scalar("SELECT ua FROM push_subscriptions WHERE endpoint = ?")
+            .bind(e1)
+            .fetch_one(&server.pool)
+            .await
+            .expect("ua");
+    assert_eq!(ua.as_deref(), Some("Chrome/9"));
+
+    // Чужой unsubscribe не удаляет подписку владельца.
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/push/unsubscribe",
+            Some(json!({ "endpoint": e1 })),
+            Some(&cookie_b),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let owner: String =
+        sqlx::query_scalar("SELECT user_id FROM push_subscriptions WHERE endpoint = ?")
+            .bind(e1)
+            .fetch_one(&server.pool)
+            .await
+            .expect("owner");
+    assert_eq!(owner, user_a);
+
+    // Повторная подписка на чужой endpoint переносит владельца.
+    let (status, _, _) = push_subscribe(&server, &cookie_b, &push_body(e2, "Chrome/B")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let owner: String =
+        sqlx::query_scalar("SELECT user_id FROM push_subscriptions WHERE endpoint = ?")
+            .bind(e2)
+            .fetch_one(&server.pool)
+            .await
+            .expect("owner");
+    assert_eq!(owner, user_b);
+
+    // Свой unsubscribe удаляет только свою подписку.
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/push/unsubscribe",
+            Some(json!({ "endpoint": e1 })),
+            Some(&cookie_a),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let endpoints: Vec<String> =
+        sqlx::query_scalar("SELECT endpoint FROM push_subscriptions ORDER BY endpoint")
+            .fetch_all(&server.pool)
+            .await
+            .expect("endpoints");
+    assert_eq!(endpoints, vec![e2.to_string()]);
+}
+
+#[tokio::test]
+async fn push_subscribe_validates_input() {
+    let server = setup_push(true).await;
+    let (_, cookie) = new_user(&server, "push-v@b.c", Some(INVITE)).await;
+
+    let cases = [
+        json!({
+            "endpoint": "http://push.example.com/sub",
+            "p256dh": crate::push::generate_vapid().0,
+            "auth": URL_SAFE_NO_PAD.encode([9u8; 16]),
+        }),
+        json!({
+            "endpoint": "https://push.example.com/sub",
+            "p256dh": URL_SAFE_NO_PAD.encode([1u8; 64]),
+            "auth": URL_SAFE_NO_PAD.encode([9u8; 16]),
+        }),
+        json!({
+            "endpoint": "https://push.example.com/sub",
+            "p256dh": crate::push::generate_vapid().0,
+            "auth": URL_SAFE_NO_PAD.encode([9u8; 15]),
+        }),
+    ];
+
+    for body in cases {
+        let (status, _, response) = push_subscribe(&server, &cookie, &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(error_code(&response), "validation_failed");
+    }
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions")
+        .fetch_one(&server.pool)
+        .await
+        .expect("count");
+    assert_eq!(count, 0);
 }

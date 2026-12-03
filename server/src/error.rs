@@ -301,6 +301,15 @@ impl AppError {
         )
     }
 
+    pub fn push_unavailable(request_id: RequestId) -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "push_unavailable",
+            "push service unavailable",
+            request_id,
+        )
+    }
+
     pub fn busy(request_id: RequestId) -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,

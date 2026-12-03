@@ -11,6 +11,8 @@ import type {
   Appearance,
   AppearanceEnvelope,
   BackgroundPreset,
+  PushConfig,
+  PushSubscriptionInput,
   StreamEvent,
   UserDto,
 } from './api-types';
@@ -109,6 +111,12 @@ export interface Transport {
   backgroundsList(): Promise<BackgroundPreset[]>;
   /** URL пресета: в браузере прямой, в Tauri — data URL из Rust. */
   backgroundUrl(id: string): Promise<string>;
+
+  // push (контракт §5 «Web Push»)
+  pushConfig(): Promise<PushConfig>;
+  pushSubscribe(subscription: PushSubscriptionInput): Promise<void>;
+  pushUnsubscribe(endpoint: string): Promise<void>;
+  pushTest(): Promise<void>;
 
   // chat
   listConversations(): Promise<ConversationDto[]>;
@@ -360,6 +368,27 @@ class TauriTransport implements Transport {
 
   backgroundUrl(id: string): Promise<string> {
     return invoke<string>('background_url', { id });
+  }
+
+  pushConfig(): Promise<PushConfig> {
+    return invoke<PushConfig>('push_config');
+  }
+
+  async pushSubscribe(subscription: PushSubscriptionInput): Promise<void> {
+    await invoke<null>('push_subscribe', {
+      endpoint: subscription.endpoint,
+      p256dh: subscription.p256dh,
+      auth: subscription.auth,
+      ua: subscription.ua,
+    });
+  }
+
+  async pushUnsubscribe(endpoint: string): Promise<void> {
+    await invoke<null>('push_unsubscribe', { endpoint });
+  }
+
+  async pushTest(): Promise<void> {
+    await invoke<null>('push_test');
   }
 
   async listConversations(): Promise<ConversationDto[]> {

@@ -37,6 +37,37 @@
 
   let autoCheckStarted = false;
 
+  /** Беседа из `/?chat=` или из postMessage service worker'а. */
+  let pendingChat = $state<string | null>(null);
+  let deepLinkDone = false;
+
+  function chatFromUrl(): string | null {
+    if (typeof window === 'undefined') return null;
+    const id = new URLSearchParams(window.location.search).get('chat');
+    return id && id.length > 0 ? id : null;
+  }
+
+  function clearChatParam(): void {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has('chat')) return;
+    url.searchParams.delete('chat');
+    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+  }
+
+  /** Неизвестный id или устаревшая ссылка просто игнорируются. */
+  async function openChat(id: string): Promise<void> {
+    try {
+      if (!chats.conversations.some((conversation) => conversation.id === id)) {
+        await chats.loadConversations({ silent: true });
+      }
+      if (chats.conversations.some((conversation) => conversation.id === id)) {
+        chats.select(id);
+      }
+    } catch {
+      // Беседа могла быть удалена — переходить некуда.
+    }
+  }
+
   // Токены внешнего вида ставим до первого кадра интерфейса.
   appearance.init();
 
@@ -60,18 +91,56 @@
     }
   });
 
+  // Переход из уведомления: ждём вход и загруженный список бесед.
+  $effect(() => {
+    if (deepLinkDone) return;
+    if (auth.state !== 'authenticated' || route.isAdmin) return;
+    if (chats.conversations.length === 0) return;
+
+    deepLinkDone = true;
+    const id = pendingChat;
+    pendingChat = null;
+
+    if (id) {
+      clearChatParam();
+      void openChat(id);
+    }
+  });
+
   onMount(() => {
     const stopViewport = initViewport();
     const stopRoute = route.init();
     const stopFocusRefresh = initFocusRefresh();
     focusState.init();
     notifications.init();
+    pendingChat = chatFromUrl();
+
+    const onServiceWorkerMessage = (event: MessageEvent): void => {
+      const data = event.data as { type?: unknown; conversationId?: unknown } | null;
+      if (!data || data.type !== 'mm:open-chat' || typeof data.conversationId !== 'string') return;
+
+      const id = data.conversationId;
+      if (!id) return;
+
+      if (auth.state === 'authenticated' && !route.isAdmin) void openChat(id);
+      else pendingChat = id;
+    };
+
+    const listensToWorker =
+      typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
+    if (listensToWorker) {
+      navigator.serviceWorker.addEventListener('message', onServiceWorkerMessage);
+    }
+
     void auth.restore();
 
     return () => {
       stopViewport();
       stopRoute();
       stopFocusRefresh();
+      if (listensToWorker) {
+        navigator.serviceWorker.removeEventListener('message', onServiceWorkerMessage);
+      }
     };
   });
 

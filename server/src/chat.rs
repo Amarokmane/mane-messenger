@@ -28,6 +28,7 @@ use crate::{
     error::{AppError, RequestId},
     files::{Attachment, AttachmentData, Storage},
     http::{ApiJson, AppState},
+    push,
 };
 
 const MAX_TEXT_BODY: usize = 4096;
@@ -1182,6 +1183,22 @@ async fn send_message(
         state.hub.send_to(&auth.user.id, &failed);
     }
 
+    if state.push.is_some() && message.failed_at.is_none() {
+        let body = push::preview(
+            &message.kind,
+            message.body.as_deref().unwrap_or(""),
+            message.forwarded_from.is_some(),
+        );
+        tokio::spawn(push::notify_conversation(
+            state.clone(),
+            message.conversation_id.clone(),
+            auth.user.id.clone(),
+            auth.user.display_name.clone(),
+            body,
+            message.id.clone(),
+        ));
+    }
+
     let messages = [message.clone()];
     Ok((
         StatusCode::CREATED,
@@ -1494,6 +1511,21 @@ async fn forward_messages(
             })
             .to_string();
             state.hub.send_to(&auth.user.id, &failed);
+        }
+        if state.push.is_some() && message.failed_at.is_none() {
+            let body = push::preview(
+                &message.kind,
+                message.body.as_deref().unwrap_or(""),
+                message.forwarded_from.is_some(),
+            );
+            tokio::spawn(push::notify_conversation(
+                state.clone(),
+                message.conversation_id.clone(),
+                auth.user.id.clone(),
+                auth.user.display_name.clone(),
+                body,
+                message.id.clone(),
+            ));
         }
     }
 
@@ -1946,7 +1978,11 @@ fn now_ms() -> i64 {
         .map_or(0, |duration| duration.as_millis() as i64)
 }
 
-fn db_error(err: sqlx::Error, request_id: &RequestId, context: &'static str) -> AppError {
+pub(crate) fn db_error(
+    err: sqlx::Error,
+    request_id: &RequestId,
+    context: &'static str,
+) -> AppError {
     tracing::error!(error = %err, context, "database error");
     AppError::internal(request_id.clone())
 }

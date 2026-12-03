@@ -8,6 +8,8 @@ import type {
   GifDto,
   MessageDto,
   MessagePage,
+  PushConfig,
+  PushSubscriptionInput,
   StreamEvent,
   UserDto,
 } from './api-types';
@@ -421,6 +423,24 @@ export class WebTransport implements Transport {
       new URL(`/api/v1/appearance/backgrounds/${encodeURIComponent(id)}`, window.location.origin)
         .toString(),
     );
+  }
+
+  // ── push ────────────────────────────────────────────────────────────────
+
+  pushConfig(): Promise<PushConfig> {
+    return this.request<PushConfig>('GET', '/api/v1/push/config');
+  }
+
+  async pushSubscribe(subscription: PushSubscriptionInput): Promise<void> {
+    await this.request<void>('POST', '/api/v1/push/subscribe', { body: subscription });
+  }
+
+  async pushUnsubscribe(endpoint: string): Promise<void> {
+    await this.request<void>('POST', '/api/v1/push/unsubscribe', { body: { endpoint } });
+  }
+
+  async pushTest(): Promise<void> {
+    await this.request<void>('POST', '/api/v1/push/test');
   }
 
   // ── chat ────────────────────────────────────────────────────────────────

@@ -107,6 +107,10 @@ CORS не включается нигде: браузер ходит тольк�
 | GET | `/api/v1/gifs/search` | `?q=&limit=24` → 200 `{items:[gif]}` |
 | GET | `/api/v1/gifs/{id}/preview` | прокси превью Giphy, `image/gif` |
 | POST | `/api/v1/gifs` | `{id}` → 201 `{attachment}` |
+| GET | `/api/v1/push/config` | → 200 `{enabled,public_key}` |
+| POST | `/api/v1/push/subscribe` | `{endpoint,p256dh,auth,ua?}` → 204 |
+| POST | `/api/v1/push/unsubscribe` | `{endpoint}` → 204 |
+| POST | `/api/v1/push/test` | → 204, тестовое уведомление на свои подписки |
 | GET | `/api/v1/admin/users` | `?q=&before=<ulid>&limit=50` → `{items,total}` |
 | POST | `/api/v1/admin/users/{id}/disable` | `{disabled:bool}` → 204 |
 | POST | `/api/v1/admin/users/{id}/reset-password` | → 200 `{token,expires_at}` |
@@ -201,6 +205,24 @@ gif { "id":"abc123", "title":"cat", "preview_url":"/api/v1/gifs/abc123/preview",
 - `POST /api/v1/gifs` `{id}` — сервер скачивает `https://media.giphy.com/media/{id}/giphy.gif` (до 8 МиБ), проверяет сигнатуру GIF, сохраняет блоб и **непривязанное** вложение (`kind:"image"`, `mime:"image/gif"`) и возвращает `{attachment}`. Дальше клиент отправляет его как обычное вложение. Ответы: 400 `validation_failed` (id), 413 `payload_too_large`, 502 `gif_upstream`.
 - `id` — только `[A-Za-z0-9]{5,32}`. Лимит загрузок общий, отдельного счётчика нет.
 - В интерфейсе обязательна подпись «Powered by GIPHY».
+
+### Web Push
+
+```
+push_subscription { "endpoint":"https://fcm.googleapis.com/…", "p256dh":"base64url",
+                    "auth":"base64url", "ua":"Chrome/…" }
+push payload      { "title":"Аня", "body":"привет", "conversation_id":"01J…",
+                    "message_id":"01J…", "tag":"conv:01J…" }
+```
+
+- `GET /api/v1/push/config` → `{"enabled":true,"public_key":"base64url"|null}`. `enabled=true` только если заданы `MM_VAPID_PUBLIC_KEY` и `MM_VAPID_PRIVATE_KEY`; иначе `enabled=false`, `public_key=null`, а subscribe/test → 503 `push_unavailable`.
+- `POST /api/v1/push/subscribe` — upsert по `endpoint`; endpoint только `https://`, до 2048 символов; `p256dh` (65 байт) и `auth` (16 байт) в base64url; `ua` до 200 символов. Повторная подписка обновляет владельца и `ua`.
+- `POST /api/v1/push/unsubscribe` — удаляет подписку текущего пользователя по endpoint; чужой endpoint не трогается (204 в любом случае).
+- `POST /api/v1/push/test` — отправляет payload `{"title":"Mane Messenger","body":"Уведомления работают","tag":"test"}` на все свои подписки; невалидные (404/410) удаляются.
+- Отправка при новом сообщении: получателям беседы, у которых нет активного WS-соединения. Payload — автор и превью (текст, «Фото», «Видео», «Вложение», «Переслано»); `tag` = `conv:<id>` — несколько сообщений схлопываются в одно уведомление. Ошибки 404/410 удаляют подписку; после 5 подряд ошибок — тоже.
+- Шифрование — RFC 8291 (`aes128gcm`), авторизация — RFC 8292 (VAPID, ES256, `sub` из `MM_VAPID_SUBJECT`). Ключи VAPID генерируются командой `mm-server vapid` и хранятся только в `.env`.
+- Service worker `sw.js` показывает уведомление, только если нет видимого окна клиента; клик открывает/фокусирует приложение на беседе.
+- Web Push только в веб-клиенте и PWA; в desktop уведомления нативные.
 
 ## 6. Форматы объектов
 
@@ -363,6 +385,10 @@ conversation_hidden(conversation_id TEXT NOT NULL REFERENCES conversations(id) O
                     hidden_at INTEGER NOT NULL, PRIMARY KEY(conversation_id, user_id))
 user_settings(user_id TEXT PK REFERENCES users(id) ON DELETE CASCADE,
               appearance TEXT NOT NULL, updated_at INTEGER NOT NULL)
+push_subscriptions(id TEXT PK, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                   endpoint TEXT NOT NULL UNIQUE, p256dh TEXT NOT NULL, auth TEXT NOT NULL,
+                   ua TEXT, created_at INTEGER NOT NULL, last_success_at INTEGER,
+                   fail_count INTEGER NOT NULL DEFAULT 0)
 blobs(sha256 TEXT PK, size INTEGER NOT NULL, mime TEXT NOT NULL,
       created_at INTEGER NOT NULL, last_access_at INTEGER NOT NULL)
 thumbs(sha256 TEXT PK, size INTEGER NOT NULL, width INTEGER NOT NULL,
@@ -523,6 +549,9 @@ Argon2id требует 64 МиБ на проверку. Одновременн�
 | `MM_STATIC_DIR` | каталог собранного SPA; не задан — статика выключена | не задан |
 | `MM_REGISTRATION` | режим регистрации | `open` |
 | `MM_SIGNUP_CODE` | общий код для знакомых | не задан |
+| `MM_VAPID_PUBLIC_KEY` | публичный VAPID-ключ (base64url) | не задан |
+| `MM_VAPID_PRIVATE_KEY` | приватный VAPID-ключ (base64url) | не задан |
+| `MM_VAPID_SUBJECT` | контакт для VAPID, `mailto:` | `mailto:admin@localhost` |
 
 Клиент:
 

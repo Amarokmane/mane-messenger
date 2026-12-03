@@ -29,7 +29,7 @@ use crate::{
     auth, backgrounds, chat,
     config::Config,
     error::{AppError, RequestId},
-    files, gifs,
+    files, gifs, push,
     ratelimit::RateLimiter,
     users,
     ws::{self, Hub},
@@ -67,6 +67,8 @@ pub struct AppState {
     pub gif_cache: Arc<gifs::GifCache>,
     /// Клиент исходящих запросов к Giphy.
     pub http: reqwest::Client,
+    /// Web Push; `None` — VAPID-ключи не заданы.
+    pub push: Option<Arc<push::PushService>>,
     /// Каталог собранного SPA; `None` — статика выключена.
     pub static_dir: Option<std::path::PathBuf>,
     /// Момент старта процесса для `admin.stats`.
@@ -91,6 +93,12 @@ impl AppState {
             .build()
             .map_err(|err| format!("cannot create http client: {err}"))?;
 
+        let push = push::PushService::from_config(
+            config.vapid_public_key.as_deref(),
+            config.vapid_private_key.as_deref(),
+            &config.vapid_subject,
+        )?;
+
         Ok(Self {
             pool,
             config: Arc::new(config),
@@ -105,6 +113,7 @@ impl AppState {
             storage,
             gif_cache: Arc::new(gifs::GifCache::new()),
             http,
+            push,
             static_dir: static_dir_from_env(),
             started_at: Instant::now(),
         })
@@ -228,6 +237,7 @@ fn router_with_state(state: AppState) -> Router {
         .merge(users::routes())
         .merge(backgrounds::routes())
         .merge(gifs::routes())
+        .merge(push::routes())
         .merge(admin::routes())
         .merge(ws::routes())
         .layer(middleware::from_fn_with_state(

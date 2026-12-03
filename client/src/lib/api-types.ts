@@ -177,6 +177,20 @@ export interface BackgroundPreset {
   height: number;
 }
 
+/** `GET /api/v1/push/config` — контракт §5 «Web Push». */
+export interface PushConfig {
+  enabled: boolean;
+  public_key: string | null;
+}
+
+/** `POST /api/v1/push/subscribe`: поля `PushSubscription.toJSON()` плюс UA. */
+export interface PushSubscriptionInput {
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  ua?: string;
+}
+
 export type StreamEvent =
   | { t: 'hello'; user_id: string; server_time: number }
   | { t: 'message.new'; message: MessageDto }

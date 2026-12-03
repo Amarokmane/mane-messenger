@@ -73,6 +73,14 @@ struct AttachmentEnvelope {
     attachment: Attachment,
 }
 
+/// `GET /api/v1/push/config` (контракт §5 «Web Push»).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushConfig {
+    pub enabled: bool,
+    #[serde(default)]
+    pub public_key: Option<String>,
+}
+
 /// Один сэмпл истории нагрузки (`GET /api/v1/admin/metrics`).
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct AdminMetricSample {
@@ -447,6 +455,51 @@ impl Http {
         let (content_type, bytes) = self.get_raw(client, &path).await?;
         let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
         Ok(format!("data:{content_type};base64,{encoded}"))
+    }
+
+    // --- Web Push (контракт §5 «Web Push») ---------------------------------
+
+    pub async fn push_config(&self, client: &Client) -> Result<PushConfig, AppError> {
+        self.get_json(client, "/api/v1/push/config", &[]).await
+    }
+
+    pub async fn push_subscribe(
+        &self,
+        client: &Client,
+        endpoint: &str,
+        p256dh: &str,
+        auth: &str,
+        ua: Option<&str>,
+    ) -> Result<(), AppError> {
+        let mut body = json!({
+            "endpoint": endpoint,
+            "p256dh": p256dh,
+            "auth": auth,
+        });
+
+        if let Some(ua) = ua.filter(|value| !value.is_empty()) {
+            body["ua"] = json!(ua);
+        }
+
+        self.post_empty(client, "/api/v1/push/subscribe", Some(body))
+            .await
+    }
+
+    pub async fn push_unsubscribe(
+        &self,
+        client: &Client,
+        endpoint: &str,
+    ) -> Result<(), AppError> {
+        self.post_empty(
+            client,
+            "/api/v1/push/unsubscribe",
+            Some(json!({ "endpoint": endpoint })),
+        )
+        .await
+    }
+
+    pub async fn push_test(&self, client: &Client) -> Result<(), AppError> {
+        self.post_empty(client, "/api/v1/push/test", None).await
     }
 
     // --- GIF (контракт §5 «GIF») --------------------------------------------

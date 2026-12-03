@@ -11,6 +11,7 @@ mod files;
 mod gifs;
 mod http;
 mod metrics;
+mod push;
 mod ratelimit;
 mod users;
 mod ws;
@@ -27,6 +28,21 @@ use crate::config::{Config, LogFormat};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if args.first().map(String::as_str) == Some("vapid") {
+        if args.len() > 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "usage: mm-server vapid",
+            )
+            .into());
+        }
+        let (public, private) = push::generate_vapid();
+        println!("MM_VAPID_PUBLIC_KEY={public}");
+        println!("MM_VAPID_PRIVATE_KEY={private}");
+        println!("MM_VAPID_SUBJECT=mailto:you@example.com");
+        return Ok(());
+    }
 
     if args.first().map(String::as_str) == Some("reset-password") {
         let email = args.get(1).ok_or_else(|| {
@@ -54,7 +70,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if !args.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "usage: mm-server [reset-password <email>]",
+            "usage: mm-server [vapid | reset-password <email>]",
         )
         .into());
     }
@@ -71,6 +87,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         trust_proxy = config.trust_proxy,
         invite_set = !config.invite.is_empty(),
         signup_code_set = config.signup_code.is_some(),
+        push_enabled = config.vapid_public_key.is_some() && config.vapid_private_key.is_some(),
         "starting mm-server"
     );
 

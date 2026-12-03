@@ -24,6 +24,9 @@ services:
       MM_REGISTRATION: ${MM_REGISTRATION:-open}
       MM_SIGNUP_CODE: ""
       GIPHY_API_KEY: ${GIPHY_API_KEY:-}
+      MM_VAPID_PUBLIC_KEY: ${MM_VAPID_PUBLIC_KEY:-}
+      MM_VAPID_PRIVATE_KEY: ${MM_VAPID_PRIVATE_KEY:-}
+      MM_VAPID_SUBJECT: ${MM_VAPID_SUBJECT:-mailto:admin@localhost}
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
       interval: 30s

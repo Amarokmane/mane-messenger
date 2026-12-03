@@ -965,6 +965,9 @@ mod tests {
             registration: RegistrationMode::Open,
             signup_code: None,
             giphy_api_key: None,
+            vapid_public_key: None,
+            vapid_private_key: None,
+            vapid_subject: "mailto:admin@localhost".to_string(),
             pad_bucket: 4096,
         };
         let app = http::router(pool.clone(), config).await.expect("router");

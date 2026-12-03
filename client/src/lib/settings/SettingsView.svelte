@@ -6,16 +6,8 @@
   import { layout } from '../layout.svelte';
   import { notifications } from '../notifications.svelte';
   import { updates } from '../updates.svelte';
-
-  const permissionLabel = (state: string): string =>
-    state === 'granted'
-      ? 'разрешено'
-      : state === 'denied'
-        ? 'запрещено'
-        : state === 'unsupported'
-          ? 'недоступно'
-          : 'не запрошено';
   import AppearanceSettings from '../appearance/AppearanceSettings.svelte';
+  import PushSettings from '../notifications/PushSettings.svelte';
 
   /** Автозапуск существует только в десктопном приложении. */
   const isDesktop = hasTauriBridge();
@@ -137,45 +129,38 @@
 
     <section class="section">
       <h2 class="section-label">Уведомления</h2>
-      <div class="rows">
-        <div class="row">
-          <span class="label">Показывать уведомления</span>
-          <Toggle
-            checked={notifications.enabled}
-            label="Показывать уведомления"
-            disabled={notifications.permission === 'unsupported'}
-            onchange={(value) => void notifications.setEnabled(value)}
-          />
+      {#if isDesktop}
+        <div class="rows">
+          <div class="row">
+            <span class="label">Показывать уведомления</span>
+            <Toggle
+              checked={notifications.enabled}
+              label="Показывать уведомления"
+              disabled={notifications.permission === 'unsupported'}
+              onchange={(value) => void notifications.setEnabled(value)}
+            />
+          </div>
+          {#if notifications.enabled && notifications.permission === 'denied'}
+            <p class="hint warn">
+              Разрешите уведомления в настройках системы или браузера
+            </p>
+          {:else if notifications.permission === 'unsupported'}
+            <p class="hint">Уведомления недоступны в этом окружении</p>
+          {/if}
+          <p class="hint">Уведомления показывает система — звук и баннеры настраиваются в параметрах Windows</p>
+          <div class="row">
+            <span class="label" class:dim={!notifications.enabled}>Звук уведомлений</span>
+            <Toggle
+              checked={notifications.sound}
+              label="Звук уведомлений"
+              disabled={!notifications.enabled}
+              onchange={(value) => notifications.setSound(value)}
+            />
+          </div>
         </div>
-        {#if notifications.enabled && notifications.permission === 'denied'}
-          <p class="hint warn">
-            Разрешите уведомления в настройках системы или браузера
-          </p>
-        {:else if notifications.permission === 'unsupported'}
-          <p class="hint">Уведомления недоступны в этом окружении</p>
-        {/if}
-        <p class="hint">Уведомления приходят, пока приложение запущено или вкладка открыта</p>
-        <div class="row">
-          <span class="label">Разрешение: {permissionLabel(notifications.permission)}</span>
-          <button
-            type="button"
-            class="test-btn"
-            disabled={!notifications.enabled}
-            onclick={() => notifications.test()}
-          >
-            Проверить
-          </button>
-        </div>
-        <div class="row">
-          <span class="label" class:dim={!notifications.enabled}>Звук уведомлений</span>
-          <Toggle
-            checked={notifications.sound}
-            label="Звук уведомлений"
-            disabled={!notifications.enabled}
-            onchange={(value) => notifications.setSound(value)}
-          />
-        </div>
-      </div>
+      {:else}
+        <PushSettings />
+      {/if}
     </section>
 
     <section class="section">
