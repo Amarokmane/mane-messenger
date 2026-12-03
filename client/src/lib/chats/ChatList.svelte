@@ -874,7 +874,12 @@
 
   @media (max-width: 720px) {
     .list-head {
+      height: 52px;
       padding: 0 12px;
+    }
+
+    h1 {
+      font-size: 15px;
     }
 
     .add-contact {

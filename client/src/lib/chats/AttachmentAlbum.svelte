@@ -159,6 +159,14 @@
     border-radius: var(--radius-album);
   }
 
+  @media (max-width: 640px) {
+    .album {
+      gap: 3px;
+      max-height: 360px;
+      border-radius: 12px;
+    }
+  }
+
   /* 2 — две колонки, один ряд. */
   .album-2 {
     grid-template-columns: repeat(2, minmax(0, 1fr));

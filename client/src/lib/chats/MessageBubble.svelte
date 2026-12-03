@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import Avatar from '../Avatar.svelte';
   import MessageStatus from './MessageStatus.svelte';
   import AttachmentView from './AttachmentView.svelte';
   import AttachmentAlbum from './AttachmentAlbum.svelte';
@@ -12,6 +13,9 @@
     message,
     batch = [],
     peerName = '',
+    peerAvatar = null,
+    peerInitials = '',
+    firstInGroup = true,
     selectionMode = false,
     selected = false,
     highlight = false,
@@ -22,6 +26,12 @@
     message: Message;
     batch?: Message[];
     peerName?: string;
+    /** Аватар собеседника для входящих сообщений. */
+    peerAvatar?: string | null;
+    /** Инициалы собеседника, если аватара нет. */
+    peerInitials?: string;
+    /** Первое сообщение серии: у остальных аватар скрыт. */
+    firstInGroup?: boolean;
     selectionMode?: boolean;
     selected?: boolean;
     highlight?: boolean;
@@ -40,6 +50,18 @@
     items.reduce((total, item) => total + albumOf(item).length, 0),
   );
   const last = $derived(items[items.length - 1]);
+  const hasMedia = $derived(albumCount > 0);
+  const showPeerName = $derived(!own && (hasMedia || firstInGroup));
+  const initials = $derived.by(() => {
+    if (peerInitials) return peerInitials;
+    return peerName
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((part) => part[0] ?? '')
+      .join('')
+      .toUpperCase();
+  });
 
   let pressTimer: number | null = null;
   let suppressClick = false;
@@ -168,15 +190,31 @@
     </button>
   {/if}
 
+  {#if !own}
+    <span class="peer-avatar" class:ghost={!firstInGroup}>
+      <Avatar initials={initials} size={26} src={peerAvatar} />
+    </span>
+  {/if}
+
   <div
-    class="bubble"
-    class:own
-    class:failed={!multi && primary.status === 'failed'}
-    class:deleted={!multi && primary.deleted}
-    class:album-2={albumCount === 2}
-    class:album-3={albumCount > 2}
-    class:batch-bubble={multi}
+    class="stack"
+    class:media={albumCount === 1}
+    class:album={albumCount > 1}
+    class:batch={multi}
   >
+    {#if showPeerName}
+      <span class="peer-name">{peerName}</span>
+    {/if}
+
+    <div
+      class="bubble"
+      class:own
+      class:failed={!multi && primary.status === 'failed'}
+      class:deleted={!multi && primary.deleted}
+      class:album-2={albumCount === 2}
+      class:album-3={albumCount > 2}
+      class:batch-bubble={multi}
+    >
     {#if multi}
       <div class="forward-head">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -264,6 +302,7 @@
         <MessageStatus status={primary.status} reason={primary.failReason ?? null} />
       {/if}
     </div>
+    </div>
   </div>
 
   {#if onmenu}
@@ -289,7 +328,7 @@
     position: relative;
     display: flex;
     flex: none;
-    align-items: center;
+    align-items: flex-end;
     gap: 6px;
     justify-content: flex-start;
     width: 100%;
@@ -321,6 +360,7 @@
   .checkbox {
     display: inline-flex;
     flex: none;
+    align-self: center;
     align-items: center;
     justify-content: center;
     width: 20px;
@@ -331,6 +371,48 @@
     color: var(--accent-text);
   }
 
+  .peer-avatar {
+    display: inline-flex;
+    flex: none;
+    align-self: flex-end;
+    margin-bottom: 2px;
+  }
+
+  /* Место под аватар сохраняется, чтобы пузыри серии не «прыгали». */
+  .peer-avatar.ghost {
+    visibility: hidden;
+  }
+
+  .stack {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    min-width: 0;
+    max-width: max(240px, 68%);
+  }
+
+  .stack.media {
+    max-width: min(420px, 100%);
+  }
+
+  .stack.album,
+  .stack.batch {
+    max-width: min(500px, 100%);
+  }
+
+  .peer-name {
+    max-width: 100%;
+    overflow: hidden;
+    padding: 0 2px;
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 600;
+    line-height: 1.25;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .checkbox.on {
     border-color: var(--accent);
     background: var(--accent);
@@ -339,7 +421,7 @@
   .bubble {
     display: flex;
     flex-direction: column;
-    max-width: max(240px, 68%);
+    max-width: 100%;
     padding: 9px 13px;
     border: 1px solid color-mix(in srgb, var(--border) 85%, var(--surface));
     border-radius: var(--bubble-radius);
@@ -360,15 +442,6 @@
         color-mix(in srgb, var(--accent) 17%, var(--surface)),
         color-mix(in srgb, var(--accent) 9%, var(--surface))
       );
-  }
-
-  .bubble.album-2 {
-    max-width: min(420px, 100%);
-  }
-
-  .bubble.album-3,
-  .bubble.batch-bubble {
-    max-width: min(500px, 100%);
   }
 
   .bubble.failed {
@@ -579,8 +652,40 @@
   }
 
   @media (max-width: 640px) {
-    .bubble {
+    .row {
+      gap: 5px;
+    }
+
+    .stack {
+      max-width: 82%;
+    }
+
+    .stack.media {
+      max-width: 78%;
+    }
+
+    .stack.album,
+    .stack.batch {
       max-width: 86%;
+    }
+
+    .bubble {
+      max-width: 100%;
+      padding: 8px 11px;
+    }
+
+    .peer-name {
+      font-size: 11px;
+      line-height: 1.2;
+    }
+
+    .text {
+      font-size: 13.5px;
+      line-height: 1.42;
+    }
+
+    .time {
+      font-size: 10px;
     }
   }
 

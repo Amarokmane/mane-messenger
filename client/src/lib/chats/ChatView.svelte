@@ -25,6 +25,23 @@
     items: ThreadItem[];
   }
 
+  function firstMessageOf(item: ThreadItem): Message {
+    return item.kind === 'single' ? item.message : item.messages[0];
+  }
+
+  /** Первое входящее подряд: у остальных серии аватар и имя скрываются. */
+  function startsPeerSeries(items: ThreadItem[], index: number): boolean {
+    const current = items[index];
+    if (!current || firstMessageOf(current).own) return true;
+    const previous = items[index - 1];
+    if (!previous) return true;
+    const previousLast =
+      previous.kind === 'single'
+        ? previous.message
+        : previous.messages[previous.messages.length - 1];
+    return previousLast.own;
+  }
+
   let scroller = $state<HTMLDivElement | null>(null);
   let focusSignal = $state(0);
   let newCount = $state(0);
@@ -413,7 +430,11 @@
         aria-expanded={chats.profileOpen}
         onclick={toggleProfile}
       >
-        <Avatar initials={chats.active.initials} size={28} src={chats.active.avatarUrl} />
+        <Avatar
+          initials={chats.active.initials}
+          size={layout.isMobile ? 24 : 28}
+          src={chats.active.avatarUrl}
+        />
         <span class="who">
           <span class="name">{chats.active.name}</span>
           <span class="presence" class:typing={chats.active.typing}>
@@ -451,11 +472,14 @@
           <div class="day" role="separator">
             <span>{group.label}</span>
           </div>
-          {#each group.items as item (item.kind === 'single' ? item.message.id : item.key)}
+          {#each group.items as item, index (item.kind === 'single' ? item.message.id : item.key)}
             {#if item.kind === 'single'}
               <MessageBubble
                 message={item.message}
                 peerName={chats.active.name}
+                peerAvatar={chats.active.avatarUrl}
+                peerInitials={chats.active.initials}
+                firstInGroup={startsPeerSeries(group.items, index)}
                 selectionMode={selectionMode}
                 selected={selectedIds.includes(item.message.id)}
                 highlight={highlightId === item.message.id}
@@ -468,6 +492,9 @@
                 message={item.messages[0]}
                 batch={item.messages}
                 peerName={chats.active.name}
+                peerAvatar={chats.active.avatarUrl}
+                peerInitials={chats.active.initials}
+                firstInGroup={startsPeerSeries(group.items, index)}
                 selectionMode={selectionMode}
                 selected={item.messages.every((message) => selectedIds.includes(message.id))}
                 highlight={item.messages.some((message) => message.id === highlightId)}
@@ -1097,16 +1124,32 @@
   @media (max-width: 720px) {
     .chat-head {
       gap: 4px;
+      height: 52px;
       padding: 0 8px;
     }
 
     .back {
-      width: 44px;
-      height: 44px;
+      width: 34px;
+      height: 34px;
     }
 
     .messages {
-      padding: 12px;
+      gap: 4px;
+      padding: 10px 8px;
+    }
+
+    .name {
+      font-size: 15px;
+    }
+
+    .presence {
+      gap: 5px;
+      font-size: 11px;
+    }
+
+    .day {
+      margin: 2px 0;
+      font-size: 10.5px;
     }
 
     .profile-panel {

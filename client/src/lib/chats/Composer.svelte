@@ -49,6 +49,7 @@
   let filePicker = $state<HTMLInputElement | null>(null);
   let drafts = $state<Draft[]>([]);
   let notice = $state('');
+  let dragActive = $state(false);
 
   let keySeq = 0;
   let queueBusy = false;
@@ -110,11 +111,8 @@
     }
   }
 
-  /** Файлы из одного выбора добавляются в очередь; невалидные отсеиваются. */
-  function selectFiles(event: Event): void {
-    const input = event.currentTarget as HTMLInputElement;
-    const files = Array.from(input.files ?? []);
-    input.value = '';
+  /** Файлы из выбора, вставки или drag&drop идут в одну очередь. */
+  function addFiles(files: File[]): void {
     if (files.length === 0) return;
 
     const accepted: Draft[] = [];
@@ -144,6 +142,58 @@
 
     drafts.push(...accepted);
     void pump();
+  }
+
+  /** Файлы из одного выбора добавляются в очередь; невалидные отсеиваются. */
+  function selectFiles(event: Event): void {
+    const input = event.currentTarget as HTMLInputElement;
+    const files = Array.from(input.files ?? []);
+    input.value = '';
+    addFiles(files);
+  }
+
+  /**
+   * Скриншот в буфере приходит файлом (image/png), а не текстом.
+   * Текстовую вставку не трогаем — отдаём textarea.
+   */
+  function onPaste(event: ClipboardEvent): void {
+    const items = event.clipboardData?.items;
+    if (!items) return;
+
+    const files: File[] = [];
+    for (const item of items) {
+      if (item.kind !== 'file') continue;
+      const file = item.getAsFile();
+      if (file) files.push(file);
+    }
+
+    if (files.length === 0) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    addFiles(files);
+  }
+
+  function onDragOver(event: DragEvent): void {
+    if (!event.dataTransfer?.types.includes('Files')) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    dragActive = true;
+  }
+
+  function onDragLeave(event: DragEvent): void {
+    const container = event.currentTarget as HTMLElement | null;
+    const next = event.relatedTarget as Node | null;
+    if (container && next && container.contains(next)) return;
+    dragActive = false;
+  }
+
+  function onDrop(event: DragEvent): void {
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    dragActive = false;
+    if (files.length === 0) return;
+    event.preventDefault();
+    addFiles(files);
   }
 
   function retry(item: Draft): void {
@@ -215,7 +265,16 @@
   });
 </script>
 
-<div class="composer">
+<div
+  class="composer"
+  class:dragging={dragActive}
+  role="form"
+  aria-label="Новое сообщение"
+  onpaste={onPaste}
+  ondragover={onDragOver}
+  ondragleave={onDragLeave}
+  ondrop={onDrop}
+>
   {#if reply}
     <div class="reply">
       <span class="reply-mark" aria-hidden="true"></span>
@@ -366,6 +425,7 @@
       aria-label="Текст сообщения"
       oninput={onInput}
       onkeydown={onKeydown}
+      onpaste={onPaste}
     ></textarea>
 
     <button
@@ -730,13 +790,31 @@
   @media (pointer: coarse) {
     .icon-button,
     .send {
-      width: 44px;
-      height: 44px;
+      width: 38px;
+      height: 38px;
     }
 
     .field {
-      min-height: 56px;
+      min-height: 46px;
+      padding: 4px;
     }
+
+    .input {
+      min-height: 30px;
+      padding: 5px 0;
+      font-size: 15px;
+    }
+
+    .hint {
+      display: none;
+    }
+  }
+
+  .composer.dragging .field {
+    border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+    box-shadow:
+      var(--shadow-float),
+      0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
   }
 
   .send:focus-visible {
@@ -753,7 +831,30 @@
 
   @media (max-width: 640px) {
     .composer {
-      padding: 6px 10px calc(10px + env(safe-area-inset-bottom));
+      padding: 5px 8px calc(8px + env(safe-area-inset-bottom));
+    }
+
+    .icon-button,
+    .send {
+      width: 38px;
+      height: 38px;
+    }
+
+    .field {
+      gap: 2px;
+      min-height: 46px;
+      padding: 4px;
+      border-radius: 13px;
+    }
+
+    .input {
+      min-height: 30px;
+      padding: 5px 0;
+      font-size: 15px;
+    }
+
+    .hint {
+      display: none;
     }
   }
 </style>

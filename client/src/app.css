@@ -425,3 +425,55 @@ html[data-density="compact"] {
   --folder-bar: 34px;
 }
 
+/* Телефон: компактная база и навигация, панели не выходят за экран. */
+@media (max-width: 640px) {
+  body {
+    font-size: 13.5px;
+  }
+
+  :root body .bottom-nav {
+    height: calc(52px + env(safe-area-inset-bottom));
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  :root body .bottom-nav .tab {
+    gap: 1px;
+    min-height: 44px;
+  }
+
+  :root body .bottom-nav .tab .label {
+    font-size: 10.5px;
+    line-height: 1.15;
+  }
+
+  :root body .rail {
+    width: 52px;
+    gap: 2px;
+    padding: 6px 0;
+  }
+
+  :root body .rail .rail-item {
+    height: 48px;
+    gap: 3px;
+    padding: 6px 0;
+  }
+
+  :root body .rail .rail-item .label {
+    font-size: 10.5px;
+  }
+
+  :root body .rail .rail-item svg {
+    width: 22px;
+    height: 22px;
+  }
+
+  :root body .overlay {
+    padding: 10px;
+  }
+
+  :root body .dialog {
+    max-height: calc(100dvh - 20px);
+    overflow-y: auto;
+  }
+}
+
