@@ -500,7 +500,7 @@ async fn run_send(client: &Client, args: SendArgs, json: bool) -> i32 {
             .clone()
             .unwrap_or_else(|| ulid::Ulid::new().to_string());
         match client
-            .message_send(&conversation.id, &cid, &body, "text")
+            .message_send(&conversation.id, &cid, &body, "text", &[], None)
             .await
         {
             Ok(message) => {
@@ -1122,6 +1122,11 @@ fn describe(err: &Error) -> (String, String, Option<String>) {
         ),
         Error::InvalidCursor(message) => ("invalid_cursor".to_string(), message.clone(), None),
         Error::NotFound(message) => ("not_found".to_string(), message.clone(), None),
+        Error::EmptyMessage => (
+            "invalid_response".to_string(),
+            "сервер вернул пустой ответ на отправку".to_string(),
+            None,
+        ),
     }
 }
 
@@ -1163,7 +1168,9 @@ fn exit_code(err: &Error) -> i32 {
         }
         Error::HttpStatus { status } => exit_for_http_status(*status),
         Error::Network(_) => EXIT_NETWORK,
-        Error::Decode(_) | Error::MissingToken | Error::InvalidCursor(_) => EXIT_ERROR,
+        Error::Decode(_) | Error::MissingToken | Error::InvalidCursor(_) | Error::EmptyMessage => {
+            EXIT_ERROR
+        }
         Error::NotFound(_) => EXIT_NOT_FOUND,
     }
 }

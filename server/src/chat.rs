@@ -16,7 +16,10 @@ use rand::{thread_rng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{FromRow, SqlitePool};
-use std::sync::{Mutex, OnceLock};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Mutex, OnceLock},
+};
 use ulid::{Generator, Ulid};
 
 use crate::{
@@ -83,6 +86,7 @@ pub struct Message {
     pub fail_reason: Option<String>,
     pub deleted: bool,
     pub attachment: Option<Attachment>,
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Debug, FromRow)]
@@ -100,54 +104,10 @@ struct MessageRow {
     failed_at: Option<i64>,
     fail_reason: Option<String>,
     deleted_at: Option<i64>,
-    att_id: Option<String>,
-    att_name: Option<String>,
-    att_mime: Option<String>,
-    att_size: Option<i64>,
-    att_kind: Option<String>,
-    att_width: Option<i64>,
-    att_height: Option<i64>,
-    att_duration_ms: Option<i64>,
-    att_blob_sha: Option<String>,
-    att_blob_present: Option<String>,
-    att_thumb_present: Option<String>,
-}
-
-impl MessageRow {
-    /// Собирает вложение из колонок `LEFT JOIN`, если оно привязано.
-    async fn attachment(&self, storage: &Storage) -> Option<Attachment> {
-        let (Some(id), Some(name), Some(mime), Some(size), Some(kind), Some(blob_sha)) = (
-            self.att_id.clone(),
-            self.att_name.clone(),
-            self.att_mime.clone(),
-            self.att_size,
-            self.att_kind.clone(),
-            self.att_blob_sha.clone(),
-        ) else {
-            return None;
-        };
-        let file_exists = storage.blob_exists(&blob_sha).await;
-        Some(Attachment::from_parts(
-            AttachmentData {
-                id,
-                name,
-                mime,
-                size,
-                kind,
-                width: self.att_width,
-                height: self.att_height,
-                duration_ms: self.att_duration_ms,
-                blob_sha,
-            },
-            self.att_blob_present.is_some(),
-            self.att_thumb_present.is_some(),
-            file_exists,
-        ))
-    }
 }
 
 impl Message {
-    async fn from_row(storage: &Storage, row: MessageRow) -> Self {
+    fn from_row(row: MessageRow, attachments: Vec<Attachment>) -> Self {
         let status = if row.failed_at.is_some() {
             "failed"
         } else if row.read_at.is_some() {
@@ -163,7 +123,7 @@ impl Message {
         } else {
             Some(String::from_utf8_lossy(&row.body).into_owned())
         };
-        let attachment = row.attachment(storage).await;
+        let attachment = attachments.first().cloned();
         let padding = row.padding.as_deref().map(|bytes| STANDARD.encode(bytes));
         Self {
             id: row.id,
@@ -181,6 +141,7 @@ impl Message {
             fail_reason: row.fail_reason,
             deleted,
             attachment,
+            attachments,
         }
     }
 }
@@ -263,16 +224,8 @@ const MESSAGE_SELECT: &str = "SELECT messages.id AS id, \
      messages.client_id AS client_id, \
      messages.sent_at AS sent_at, messages.delivered_at AS delivered_at, \
      messages.read_at AS read_at, messages.failed_at AS failed_at, \
-     messages.fail_reason AS fail_reason, messages.deleted_at AS deleted_at, \
-     a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, \
-     a.kind AS att_kind, a.width AS att_width, a.height AS att_height, \
-     a.duration_ms AS att_duration_ms, a.blob_sha AS att_blob_sha, \
-     b.sha256 AS att_blob_present, t.sha256 AS att_thumb_present \
-     FROM messages \
-     LEFT JOIN attachments a ON a.id = \
-       (SELECT id FROM attachments WHERE message_id = messages.id ORDER BY id LIMIT 1) \
-     LEFT JOIN blobs b ON b.sha256 = a.blob_sha \
-     LEFT JOIN thumbs t ON t.sha256 = a.blob_sha";
+     messages.fail_reason AS fail_reason, messages.deleted_at AS deleted_at \
+     FROM messages";
 
 /// `GET /api/v1/conversations`
 async fn list_conversations(
@@ -580,10 +533,15 @@ async fn list_messages(
         rows.reverse();
     }
 
-    let mut items: Vec<Message> = Vec::with_capacity(rows.len());
-    for row in rows {
-        items.push(Message::from_row(&state.storage, row).await);
-    }
+    let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    let mut by_message = attachments_for(&state.pool, &state.storage, &ids, request_id).await?;
+    let items: Vec<Message> = rows
+        .into_iter()
+        .map(|row| {
+            let attachments = by_message.remove(&row.id).unwrap_or_default();
+            Message::from_row(row, attachments)
+        })
+        .collect();
     Ok(Json(json!({ "items": items, "has_more": has_more })))
 }
 
@@ -595,6 +553,8 @@ struct SendMessageRequest {
     kind: Option<String>,
     #[serde(default)]
     attachment_id: Option<String>,
+    #[serde(default)]
+    attachment_ids: Vec<String>,
 }
 
 const ATTACHMENT_LOOKUP_SELECT: &str = "SELECT a.id AS id, a.name AS name, a.mime AS mime, \
@@ -645,6 +605,54 @@ impl AttachmentLookup {
     }
 }
 
+/// Вложения для набора сообщений одним запросом: `WHERE message_id IN (...)`.
+async fn attachments_for(
+    pool: &SqlitePool,
+    storage: &Storage,
+    message_ids: &[String],
+    request_id: &RequestId,
+) -> Result<HashMap<String, Vec<Attachment>>, AppError> {
+    if message_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = vec!["?"; message_ids.len()].join(", ");
+    let sql = format!(
+        "{ATTACHMENT_LOOKUP_SELECT} WHERE a.message_id IN ({placeholders}) \
+         ORDER BY a.message_id, a.id"
+    );
+    let mut query = sqlx::query_as::<_, AttachmentLookup>(&sql);
+    for id in message_ids {
+        query = query.bind(id);
+    }
+    let rows: Vec<AttachmentLookup> = query
+        .fetch_all(pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "message attachments"))?;
+
+    let mut by_message: HashMap<String, Vec<Attachment>> = HashMap::new();
+    for row in rows {
+        let Some(message_id) = row.message_id.clone() else {
+            continue;
+        };
+        let attachment = row.into_attachment(storage).await;
+        by_message.entry(message_id).or_default().push(attachment);
+    }
+    Ok(by_message)
+}
+
+/// Собирает сообщение с полным набором вложений (для одной строки).
+async fn message_from_row(
+    pool: &SqlitePool,
+    storage: &Storage,
+    row: MessageRow,
+    request_id: &RequestId,
+) -> Result<Message, AppError> {
+    let ids = [row.id.clone()];
+    let mut by_message = attachments_for(pool, storage, &ids, request_id).await?;
+    let attachments = by_message.remove(&row.id).unwrap_or_default();
+    Ok(Message::from_row(row, attachments))
+}
+
 /// `POST /api/v1/conversations/{id}/messages`
 async fn send_message(
     State(state): State<AppState>,
@@ -677,36 +685,66 @@ async fn send_message(
         if existing.conversation_id != conversation_id {
             return Err(AppError::validation_failed(request_id.clone()));
         }
-        let message = Message::from_row(&state.storage, existing).await;
-        return Ok((StatusCode::OK, Json(json!({ "message": message }))).into_response());
+        let message = message_from_row(&state.pool, &state.storage, existing, request_id).await?;
+        let messages = [message.clone()];
+        return Ok((
+            StatusCode::OK,
+            Json(json!({ "message": message, "messages": messages })),
+        )
+            .into_response());
     }
 
-    let attachment = match request.attachment_id.as_deref() {
-        None => None,
-        Some(attachment_id) => {
-            let row: Option<AttachmentLookup> =
-                sqlx::query_as(&format!("{ATTACHMENT_LOOKUP_SELECT} WHERE a.id = ?"))
-                    .bind(attachment_id)
-                    .fetch_optional(&state.pool)
-                    .await
-                    .map_err(|err| db_error(err, request_id, "message attachment"))?;
-            let Some(row) = row else {
-                return Err(AppError::validation_failed(request_id.clone()));
-            };
-            if row.owner_id != auth.user.id || row.message_id.is_some() {
-                return Err(AppError::validation_failed(request_id.clone()));
-            }
-            Some(row.into_attachment(&state.storage).await)
+    let mut selected_ids: Vec<String> = request.attachment_ids.clone();
+    if let Some(single) = request.attachment_id.as_deref() {
+        if !selected_ids.iter().any(|id| id == single) {
+            selected_ids.push(single.to_string());
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut attachments: Vec<Attachment> = Vec::with_capacity(selected_ids.len());
+    for attachment_id in &selected_ids {
+        if !seen.insert(attachment_id.as_str()) {
+            return Err(AppError::validation_failed(request_id.clone()));
+        }
+        let row: Option<AttachmentLookup> =
+            sqlx::query_as(&format!("{ATTACHMENT_LOOKUP_SELECT} WHERE a.id = ?"))
+                .bind(attachment_id)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|err| db_error(err, request_id, "message attachment"))?;
+        let Some(row) = row else {
+            return Err(AppError::validation_failed(request_id.clone()));
+        };
+        if row.owner_id != auth.user.id || row.message_id.is_some() {
+            return Err(AppError::validation_failed(request_id.clone()));
+        }
+        attachments.push(row.into_attachment(&state.storage).await);
+    }
+
+    let kind = if !attachments.is_empty() {
+        if attachments
+            .iter()
+            .all(|attachment| attachment.kind() == "image")
+        {
+            "image"
+        } else if attachments
+            .iter()
+            .all(|attachment| attachment.kind() == "video")
+        {
+            "video"
+        } else {
+            "file"
+        }
+        .to_string()
+    } else {
+        match explicit_kind {
+            Some(kind) if kind != "text" => kind.to_string(),
+            _ => "text".to_string(),
         }
     };
 
-    let kind = match (explicit_kind, attachment.as_ref()) {
-        (Some(kind), _) if kind != "text" => kind.to_string(),
-        (_, Some(attachment)) => attachment.kind().to_string(),
-        _ => "text".to_string(),
-    };
-
-    let body_bytes = if attachment.is_some() {
+    let body_bytes = if !attachments.is_empty() {
         // Подпись к вложению: обычный текст, может быть пустой.
         if request.body.len() > MAX_TEXT_BODY {
             return Err(AppError::validation_failed(request_id.clone()));
@@ -798,7 +836,7 @@ async fn send_message(
             .await
             .map_err(|err| db_error(err, request_id, "conversation unhide"))?;
 
-            if let Some(attachment) = attachment.as_ref() {
+            for attachment in &attachments {
                 let bound = sqlx::query(
                     "UPDATE attachments SET message_id = ? \
                      WHERE id = ? AND message_id IS NULL AND owner_id = ?",
@@ -845,7 +883,8 @@ async fn send_message(
                 failed_at: fail_reason.map(|_| now),
                 fail_reason: fail_reason.map(str::to_string),
                 deleted: false,
-                attachment,
+                attachment: attachments.first().cloned(),
+                attachments,
             }
         }
         Err(err) if is_unique_violation(&err) => {
@@ -860,8 +899,14 @@ async fn send_message(
             if existing.conversation_id != conversation_id {
                 return Err(AppError::validation_failed(request_id.clone()));
             }
-            let message = Message::from_row(&state.storage, existing).await;
-            return Ok((StatusCode::OK, Json(json!({ "message": message }))).into_response());
+            let message =
+                message_from_row(&state.pool, &state.storage, existing, request_id).await?;
+            let messages = [message.clone()];
+            return Ok((
+                StatusCode::OK,
+                Json(json!({ "message": message, "messages": messages })),
+            )
+                .into_response());
         }
         Err(err) => return Err(db_error(err, request_id, "message insert")),
     };
@@ -882,7 +927,12 @@ async fn send_message(
         state.hub.send_to(&auth.user.id, &failed);
     }
 
-    Ok((StatusCode::CREATED, Json(json!({ "message": message }))).into_response())
+    let messages = [message.clone()];
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "message": message, "messages": messages })),
+    )
+        .into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1156,7 +1206,9 @@ async fn fetch_last_message(
     .await
     .map_err(|err| db_error(err, request_id, "last message"))?;
     match row {
-        Some(row) => Ok(Some(Message::from_row(storage, row).await)),
+        Some(row) => Ok(Some(
+            message_from_row(pool, storage, row, request_id).await?,
+        )),
         None => Ok(None),
     }
 }

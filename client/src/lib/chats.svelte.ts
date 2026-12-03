@@ -1,6 +1,11 @@
 import type { ConversationDto, MessageDto, StreamEvent } from './api-types';
 import { auth } from './auth.svelte';
-import { attachmentLabel, attachmentOf, sendWithAttachment } from './chats/attachments';
+import {
+  albumOf,
+  attachmentsLabel,
+  attachmentsOf,
+  sendWithAttachments,
+} from './chats/attachments';
 import { connection } from './connection.svelte';
 import { toAppError } from './ipc';
 import { layout } from './layout.svelte';
@@ -74,6 +79,7 @@ function statusOf(message: MessageDto): MessageStatus {
 
 function toMessage(message: MessageDto, myId: string): Message {
   const deleted = message.deleted === true || message.deleted_at != null;
+  const attachments = deleted ? [] : attachmentsOf(message);
 
   return {
     id: message.id,
@@ -83,8 +89,9 @@ function toMessage(message: MessageDto, myId: string): Message {
     status: statusOf(message),
     failReason: message.fail_reason,
     deleted,
-    attachment: deleted ? null : attachmentOf(message),
-  };
+    attachment: attachments[0] ?? null,
+    attachments,
+  } as Message;
 }
 
 function previewOf(message: MessageDto): string {
@@ -93,13 +100,12 @@ function previewOf(message: MessageDto): string {
   const body = message.body ?? '';
   if (body) return body;
 
-  const attachment = attachmentOf(message);
-  return attachment ? attachmentLabel(attachment) : '';
+  return attachmentsLabel(attachmentsOf(message));
 }
 
 function messagePreview(message: Message): string {
   if (message.deleted) return DELETED_PREVIEW;
-  return message.text || (message.attachment ? attachmentLabel(message.attachment) : '');
+  return message.text || attachmentsLabel(albumOf(message));
 }
 
 function sortMessages(messages: Message[]): Message[] {  const real = messages.filter((message) => !isPending(message));
@@ -484,22 +490,23 @@ class ChatsStore {
     if (last) {
       conversation.preview = last.deleted
         ? DELETED_PREVIEW
-        : last.text || (last.attachment ? attachmentLabel(last.attachment) : '');
+        : last.text || attachmentsLabel(albumOf(last));
     } else {
       conversation.preview = '';
     }
   }
 
   /**
-   * Отправка: текст — подпись, может быть пустым, если есть вложение.
-   * Загрузка к этому моменту завершена, передаётся только `attachment_id`.
+   * Отправка: текст — подпись, может быть пустым, если есть вложения.
+   * Загрузка к этому моменту завершена, передаются только `attachment_id`.
    */
-  async send(text: string, attachment: Attachment | null = null): Promise<void> {
+  async send(text: string, attachments: Attachment[] = []): Promise<void> {
     const conversation = this.active;
     const body = text.trim();
-    if (!conversation || (!body && !attachment)) return;
+    const files = attachments.filter(Boolean);
+    if (!conversation || (!body && files.length === 0)) return;
 
-    const preview = body || (attachment ? attachmentLabel(attachment) : '');
+    const preview = body || attachmentsLabel(files);
 
     this.pendingSeq += 1;
     const pending: Message = {
@@ -508,8 +515,9 @@ class ChatsStore {
       sentAt: Date.now(),
       own: true,
       status: 'sending',
-      attachment,
-    };
+      attachment: files[0] ?? null,
+      attachments: files,
+    } as Message;
 
     conversation.messages.push(pending);
     conversation.preview = preview;
@@ -517,7 +525,11 @@ class ChatsStore {
     this.sort();
 
     try {
-      const sent = await sendWithAttachment(conversation.id, body, attachment?.id);
+      const sent = await sendWithAttachments(
+        conversation.id,
+        body,
+        files.map((item) => item.id),
+      );
       conversation.messages = conversation.messages.filter(
         (message) => message.id !== pending.id,
       );
@@ -671,9 +683,10 @@ class ChatsStore {
     this.upsert(conversation, message);
 
     if (message.own) {
+      const sentIds = new Set(albumOf(message).map((item) => item.id));
       conversation.messages = conversation.messages.filter((item) => {
         if (!isPending(item)) return true;
-        if (message.attachment) return item.attachment?.id !== message.attachment.id;
+        if (sentIds.size > 0) return !albumOf(item).some((attachment) => sentIds.has(attachment.id));
         return item.text !== message.text;
       });
     } else if (wasActive && focused) {

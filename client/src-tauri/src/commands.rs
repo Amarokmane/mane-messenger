@@ -487,9 +487,10 @@ pub async fn message_send(
     state: State<'_, AppState>,
     conversation_id: String,
     text: String,
-    attachment_id: Option<String>,
+    attachment_ids: Vec<String>,
+    reply_to_id: Option<String>,
 ) -> Result<Message, AppError> {
-    if text.trim().is_empty() && attachment_id.is_none() {
+    if text.trim().is_empty() && attachment_ids.is_empty() {
         return Err(AppError::validation("Введите сообщение"));
     }
 
@@ -503,7 +504,7 @@ pub async fn message_send(
     let now = now_ms();
     let me = cache.user_id()?.unwrap_or_default();
 
-    cache.enqueue_outgoing(&conversation_id, &client_id, &me, &text, now)?;
+    cache.enqueue_outgoing(&conversation_id, &client_id, &me, &text, &attachment_ids, now)?;
     emit_outbox(&app, &client_id, "sending", None, None);
 
     match state
@@ -513,7 +514,8 @@ pub async fn message_send(
             &conversation_id,
             &client_id,
             &text,
-            attachment_id.as_deref(),
+            &attachment_ids,
+            reply_to_id.as_deref(),
         )
         .await
     {
@@ -525,14 +527,6 @@ pub async fn message_send(
             Ok(message)
         }
         Err(err) if err.is_network() => {
-            // В outbox нет attachment_id: повтор без файла отправил бы битый
-            // текст. Вложение не ставим в очередь — UI покажет ошибку.
-            if attachment_id.is_some() {
-                let _ = cache.outbox_drop(&client_id);
-                emit_outbox(&app, &client_id, "failed", None, Some(&err.error.code));
-                return Err(err);
-            }
-
             let attempts = cache
                 .outbox_attempt_failed(&client_id, &err.error.message)
                 .unwrap_or(MAX_SEND_ATTEMPTS);
@@ -555,6 +549,7 @@ pub async fn message_send(
                     failed_at: Some(now_ms()),
                     fail_reason: None,
                     attachment: None,
+                    attachments: Vec::new(),
                 });
             }
 
@@ -572,6 +567,7 @@ pub async fn message_send(
                 failed_at: None,
                 fail_reason: None,
                 attachment: None,
+                attachments: Vec::new(),
             })
         }
         Err(err) => {

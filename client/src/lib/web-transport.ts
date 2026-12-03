@@ -146,6 +146,21 @@ function unwrap<T>(raw: T | { [key: string]: unknown }, key: string): T {
   return raw as T;
 }
 
+/** `{message, messages}`: первое сообщение, как в контракте ответа на отправку. */
+function unwrapFirstMessage(
+  raw: MessageDto | { message?: MessageDto | null; messages?: MessageDto[] },
+): MessageDto {
+  if (raw && typeof raw === 'object' && 'message' in raw) {
+    const message = (raw as { message?: MessageDto | null }).message;
+    if (message) return message;
+
+    const first = (raw as { messages?: MessageDto[] }).messages?.[0];
+    if (first) return first;
+  }
+
+  return raw as MessageDto;
+}
+
 function withQuery(path: string, query: Query | undefined): string {
   if (!query) return path;
 
@@ -418,17 +433,23 @@ export class WebTransport implements Transport {
   async sendMessage(
     conversationId: string,
     body: string,
-    attachmentId?: string,
+    attachmentIds: string[] = [],
+    replyToId?: string | null,
   ): Promise<MessageDto> {
-    const payload: Record<string, unknown> = { body, client_id: newClientId() };
-    if (attachmentId) payload.attachment_id = attachmentId;
-
-    const raw = await this.request<MessageDto | { message: MessageDto }>(
+    const raw = await this.request<MessageDto | { message?: MessageDto; messages?: MessageDto[] }>(
       'POST',
       `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
-      { body: payload },
+      {
+        body: {
+          client_id: newClientId(),
+          body,
+          kind: 'text',
+          attachment_ids: attachmentIds,
+          reply_to_id: replyToId ?? null,
+        },
+      },
     );
-    return unwrap<MessageDto>(raw, 'message');
+    return unwrapFirstMessage(raw);
   }
 
   async markRead(conversationId: string, upTo: string): Promise<void> {

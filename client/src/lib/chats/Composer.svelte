@@ -11,7 +11,7 @@
     onTyping,
     focusSignal = 0,
   }: {
-    onSend: (text: string, attachment?: Attachment | null) => void;
+    onSend: (text: string, attachments: Attachment[]) => void;
     onTyping?: () => void;
     focusSignal?: number;
   } = $props();
@@ -19,13 +19,19 @@
   /** Пять строк по 20.3px + вертикальные отступы 12px. */
   const MAX_HEIGHT = 114;
 
-  const ACCEPT = 'image/*,video/*,application/pdf,text/plain,application/zip,.pdf,.txt,.zip';
+  /** Галерея — на Android системный выбор медиа. */
+  const MEDIA_ACCEPT = 'image/*,video/*';
+  /** Проводник — любой файл. */
+  const FILE_ACCEPT = '*/*';
+
+  type DraftStatus = 'queued' | 'uploading' | 'ready' | 'failed';
 
   interface Draft {
+    key: string;
     file: File;
     /** Локальный object URL только для картинок. */
     preview: string | null;
-    status: 'uploading' | 'ready' | 'failed';
+    status: DraftStatus;
     /** 0…1, null — размер ещё неизвестен. */
     progress: number | null;
     attachment: Attachment | null;
@@ -34,14 +40,22 @@
 
   let value = $state('');
   let field = $state<HTMLTextAreaElement | null>(null);
-  let picker = $state<HTMLInputElement | null>(null);
-  let draft = $state<Draft | null>(null);
+  let mediaPicker = $state<HTMLInputElement | null>(null);
+  let filePicker = $state<HTMLInputElement | null>(null);
+  let drafts = $state<Draft[]>([]);
   let notice = $state('');
-  let uploadToken = 0;
+
+  let keySeq = 0;
+  let queueBusy = false;
+
+  const readyCount = $derived(drafts.filter((item) => item.status === 'ready').length);
+  const failedCount = $derived(drafts.filter((item) => item.status === 'failed').length);
+  const uploading = $derived(
+    drafts.some((item) => item.status === 'queued' || item.status === 'uploading'),
+  );
 
   const canSend = $derived(
-    (draft === null || draft.status === 'ready') &&
-      (value.trim().length > 0 || draft?.status === 'ready'),
+    !uploading && (value.trim().length > 0 || readyCount > 0),
   );
 
   function grow(): void {
@@ -53,85 +67,116 @@
     el.style.overflowY = el.scrollHeight > MAX_HEIGHT ? 'auto' : 'hidden';
   }
 
-  function releasePreview(item: Draft | null): void {
-    if (item?.preview) URL.revokeObjectURL(item.preview);
+  function releasePreview(item: Draft): void {
+    if (item.preview) URL.revokeObjectURL(item.preview);
   }
 
-  async function startUpload(token: number, file: File): Promise<void> {
+  /** Очередь строго последовательная: один файл за раз, у каждого свой прогресс. */
+  async function pump(): Promise<void> {
+    if (queueBusy) return;
+    queueBusy = true;
+
     try {
-      const attachment = await uploadFile(file, (sent, total) => {
-        if (token !== uploadToken || !draft) return;
-        draft.progress = total > 0 ? Math.min(1, sent / total) : null;
-      });
+      for (;;) {
+        const item = drafts.find((draft) => draft.status === 'queued');
+        if (!item) break;
 
-      if (token !== uploadToken || !draft) return;
-      draft.attachment = attachment;
-      draft.progress = 1;
-      draft.status = 'ready';
-    } catch (cause) {
-      if (token !== uploadToken || !draft) return;
-      draft.status = 'failed';
-      draft.error =
-        cause instanceof Error && cause.message
-          ? cause.message
-          : 'Не удалось загрузить файл';
+        item.status = 'uploading';
+        item.progress = null;
+
+        try {
+          const attachment = await uploadFile(item.file, (sent, total) => {
+            item.progress = total > 0 ? Math.min(1, sent / total) : null;
+          });
+
+          item.attachment = attachment;
+          item.progress = 1;
+          item.status = 'ready';
+        } catch (cause) {
+          item.status = 'failed';
+          item.error =
+            cause instanceof Error && cause.message
+              ? cause.message
+              : 'Не удалось загрузить файл';
+        }
+      }
+    } finally {
+      queueBusy = false;
     }
   }
 
-  function selectFile(event: Event): void {
+  /** Файлы из одного выбора добавляются в очередь; невалидные отсеиваются. */
+  function selectFiles(event: Event): void {
     const input = event.currentTarget as HTMLInputElement;
-    const file = input.files?.[0] ?? null;
+    const files = Array.from(input.files ?? []);
     input.value = '';
-    if (!file) return;
+    if (files.length === 0) return;
 
-    const problem = validateFile(file);
-    if (problem) {
-      notice = problem;
-      return;
+    const accepted: Draft[] = [];
+    const problems: string[] = [];
+
+    for (const file of files) {
+      const problem = validateFile(file);
+      if (problem) {
+        problems.push(files.length > 1 ? `${file.name}: ${problem}` : problem);
+        continue;
+      }
+
+      keySeq += 1;
+      accepted.push({
+        key: `draft-${keySeq}`,
+        file,
+        preview: file.type.startsWith('image/') ? URL.createObjectURL(file) : null,
+        status: 'queued',
+        progress: null,
+        attachment: null,
+        error: '',
+      });
     }
 
-    notice = '';
-    releasePreview(draft);
-    uploadToken += 1;
+    notice = problems.join('; ');
+    if (accepted.length === 0) return;
 
-    const item: Draft = {
-      file,
-      preview: file.type.startsWith('image/') ? URL.createObjectURL(file) : null,
-      status: 'uploading',
-      progress: null,
-      attachment: null,
-      error: '',
-    };
-
-    draft = item;
-    void startUpload(uploadToken, file);
+    drafts.push(...accepted);
+    void pump();
   }
 
-  function retry(): void {
-    if (!draft || draft.status === 'uploading') return;
-    uploadToken += 1;
-    draft.status = 'uploading';
-    draft.progress = null;
-    draft.error = '';
-    void startUpload(uploadToken, draft.file);
+  function retry(item: Draft): void {
+    if (item.status !== 'failed') return;
+    item.status = 'queued';
+    item.progress = null;
+    item.error = '';
+    void pump();
   }
 
-  function remove(): void {
-    uploadToken += 1;
-    releasePreview(draft);
-    draft = null;
-    notice = '';
+  function remove(item: Draft): void {
+    drafts = drafts.filter((draft) => draft.key !== item.key);
+    releasePreview(item);
+    if (drafts.length === 0) notice = '';
+    field?.focus();
+  }
+
+  function removeFailed(): void {
+    for (const item of drafts) {
+      if (item.status === 'failed') releasePreview(item);
+    }
+    drafts = drafts.filter((item) => item.status !== 'failed');
     field?.focus();
   }
 
   function submit(): void {
     if (!canSend) return;
 
-    const attachment = draft?.status === 'ready' ? draft.attachment : null;
-    onSend(value, attachment);
+    const attachments = drafts
+      .filter((item) => item.status === 'ready' && item.attachment !== null)
+      .map((item) => item.attachment as Attachment);
+
+    onSend(value, attachments);
     value = '';
-    releasePreview(draft);
-    draft = null;
+
+    for (const item of drafts) releasePreview(item);
+    drafts = [];
+    notice = '';
     field?.focus();
   }
 
@@ -147,6 +192,10 @@
     if (value.trim().length > 0) onTyping?.();
   }
 
+  function percentOf(item: Draft): string {
+    return item.progress == null ? '' : ` ${Math.round(item.progress * 100)}%`;
+  }
+
   $effect(() => {
     value;
     grow();
@@ -157,56 +206,87 @@
   });
 
   onDestroy(() => {
-    releasePreview(draft);
+    for (const item of drafts) releasePreview(item);
   });
 </script>
 
 <div class="composer">
-  {#if draft}
-    <div class="draft" class:failed={draft.status === 'failed'}>
-      <div class="draft-head">
-        <span class="thumb" class:image={draft.preview !== null}>
-          {#if draft.preview}
-            <img src={draft.preview} alt="" />
-          {:else}
-            <AttachmentGlyph
-              name={draft.file.type.startsWith('video/') ? 'video' : 'file'}
-              size={20}
-            />
+  {#if drafts.length > 0}
+    <div class="drafts">
+      {#if drafts.length > 1}
+        <div class="queue-head">
+          <span class="queue-label">Файлы</span>
+          <span class="queue-count num">{readyCount} из {drafts.length}</span>
+          {#if failedCount > 0}
+            <button type="button" class="queue-clear" onclick={removeFailed}>
+              Убрать неудачные
+            </button>
           {/if}
-        </span>
-
-        <span class="draft-info">
-          <span class="draft-name" title={draft.file.name}>{draft.file.name}</span>
-          <span class="draft-meta num">
-            {formatSize(draft.file.size)}
-            {#if draft.status === 'uploading'}
-              · загрузка{draft.progress != null ? ` ${Math.round(draft.progress * 100)}%` : ''}
-            {:else if draft.status === 'failed'}
-              · не загружено
-            {/if}
-          </span>
-        </span>
-
-        <button
-          type="button"
-          class="icon-button remove"
-          title="Убрать вложение"
-          aria-label="Убрать вложение"
-          onclick={remove}
-        >
-          <Icon name="close" size={16} />
-        </button>
-      </div>
-
-      {#if draft.status === 'uploading'}
-        <div class="draft-bar">
-          <AttachmentProgress value={draft.progress} label="Загрузка вложения" />
         </div>
-      {:else if draft.status === 'failed'}
-        <p class="draft-error" role="alert">
-          <span>{draft.error}</span>
-          <button type="button" class="retry" onclick={retry}>Повторить</button>
+      {/if}
+
+      <ul class="draft-list">
+        {#each drafts as item (item.key)}
+          <li
+            class="draft-item"
+            class:single={drafts.length === 1}
+            class:failed={item.status === 'failed'}
+          >
+            <span class="thumb" class:image={item.preview !== null}>
+              {#if item.preview}
+                <img src={item.preview} alt="" />
+              {:else}
+                <AttachmentGlyph
+                  name={item.file.type.startsWith('video/') ? 'video' : 'file'}
+                  size={drafts.length > 1 ? 16 : 20}
+                />
+              {/if}
+            </span>
+
+            <span class="draft-info">
+              <span class="draft-name" title={item.file.name}>{item.file.name}</span>
+              <span class="draft-meta num">
+                {formatSize(item.file.size)}
+                {#if item.status === 'queued'}
+                  · в очереди
+                {:else if item.status === 'uploading'}
+                  · загрузка{percentOf(item)}
+                {:else if item.status === 'failed'}
+                  · не загружено
+                {:else if drafts.length > 1}
+                  · готово
+                {/if}
+              </span>
+              {#if item.status === 'uploading'}
+                <span class="row-bar">
+                  <AttachmentProgress value={item.progress} label="Загрузка вложения" />
+                </span>
+              {/if}
+              {#if item.status === 'failed'}
+                <span class="draft-error-text">{item.error}</span>
+              {/if}
+            </span>
+
+            {#if item.status === 'failed'}
+              <button type="button" class="retry" onclick={() => retry(item)}>Повторить</button>
+            {/if}
+
+            <button
+              type="button"
+              class="icon-button remove"
+              title="Убрать вложение"
+              aria-label="Убрать вложение"
+              onclick={() => remove(item)}
+            >
+              <Icon name="close" size={16} />
+            </button>
+          </li>
+        {/each}
+      </ul>
+
+      {#if failedCount > 0}
+        <p class="draft-warning" role="status">
+          Не загрузилось: {failedCount}. Эти файлы не будут отправлены.
         </p>
       {/if}
     </div>
@@ -218,19 +298,38 @@
 
   <div class="field">
     <input
-      bind:this={picker}
+      bind:this={mediaPicker}
       type="file"
       class="picker"
-      accept={ACCEPT}
-      onchange={selectFile}
+      accept={MEDIA_ACCEPT}
+      multiple
+      onchange={selectFiles}
+      aria-label="Выбрать фото или видео"
+    />
+    <input
+      bind:this={filePicker}
+      type="file"
+      class="picker"
+      accept={FILE_ACCEPT}
+      multiple
+      onchange={selectFiles}
       aria-label="Выбрать файл"
     />
     <button
       type="button"
       class="icon-button attach"
-      title="Прикрепить файл"
+      title="Фото и видео"
+      aria-label="Прикрепить фото или видео"
+      onclick={() => mediaPicker?.click()}
+    >
+      <AttachmentGlyph name="image" size={18} />
+    </button>
+    <button
+      type="button"
+      class="icon-button attach"
+      title="Файл"
       aria-label="Прикрепить файл"
-      onclick={() => picker?.click()}
+      onclick={() => filePicker?.click()}
     >
       <AttachmentGlyph name="paperclip" size={18} />
     </button>
@@ -269,10 +368,10 @@
     background: var(--surface);
   }
 
-  .draft {
+  .drafts {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
     margin-bottom: 8px;
     padding: 8px;
     border: 1px solid var(--border);
@@ -280,15 +379,59 @@
     background: var(--surface-2);
   }
 
-  .draft.failed {
-    border-color: color-mix(in srgb, var(--danger) 45%, transparent);
-  }
-
-  .draft-head {
+  .queue-head {
     display: flex;
     align-items: center;
     gap: 8px;
     min-width: 0;
+  }
+
+  .queue-label {
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 16px;
+  }
+
+  .queue-count {
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 16px;
+  }
+
+  .queue-clear {
+    margin-left: auto;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 16px;
+  }
+
+  .queue-clear:hover {
+    text-decoration: underline;
+  }
+
+  .draft-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .draft-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .draft-item.failed {
+    align-items: flex-start;
   }
 
   .thumb {
@@ -296,13 +439,18 @@
     flex: none;
     align-items: center;
     justify-content: center;
-    width: 40px;
-    height: 40px;
+    width: 32px;
+    height: 32px;
     overflow: hidden;
     border: 1px solid var(--border);
     border-radius: 8px;
     background: var(--surface);
     color: var(--muted);
+  }
+
+  .draft-item.single .thumb {
+    width: 40px;
+    height: 40px;
   }
 
   .thumb.image {
@@ -320,7 +468,7 @@
     display: flex;
     flex: 1;
     flex-direction: column;
-    gap: 4px;
+    gap: 2px;
     min-width: 0;
   }
 
@@ -340,15 +488,19 @@
     line-height: 16px;
   }
 
-  .draft-bar {
-    padding: 0 2px;
+  .row-bar {
+    display: block;
+    padding: 2px 0 0;
   }
 
-  .draft-error {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
+  .draft-error-text {
+    color: var(--danger);
+    font-size: 12px;
+    line-height: 16px;
+    overflow-wrap: anywhere;
+  }
+
+  .draft-warning {
     margin: 0;
     color: var(--danger);
     font-size: 12px;
@@ -377,14 +529,15 @@
     color: var(--danger);
     font-size: 12px;
     line-height: 16px;
+    overflow-wrap: anywhere;
   }
 
   .field {
     display: flex;
     align-items: flex-end;
-    gap: 8px;
+    gap: 4px;
     min-height: 42px;
-    padding: 4px 4px 4px 8px;
+    padding: 4px 4px 4px 4px;
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--surface-2);

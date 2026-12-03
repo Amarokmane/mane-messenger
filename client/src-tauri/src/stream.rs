@@ -533,6 +533,7 @@ async fn flush_outbox(ctx: &Ctx<'_>) {
                 &entry.conversation_id,
                 &entry.client_id,
                 &entry.body,
+                &entry.attachment_ids,
                 None,
             )
             .await
@@ -811,6 +812,7 @@ mod tests {
             client_id: "01J8ZQ8Q8Q8Q8Q8Q8Q8Q8Q8Q8Q".to_string(),
             conversation_id: "01J8ZQ8Q8Q8Q8Q8Q8Q8Q8Q8Q8R".to_string(),
             body: "привет".to_string(),
+            attachment_ids: vec!["01A".to_string(), "01B".to_string()],
             created_at: 1,
             attempts: 2,
             last_error: Some("local.network".to_string()),
@@ -824,6 +826,8 @@ mod tests {
             "client_id": back.client_id,
             "body": back.body,
             "kind": "text",
+            "attachment_ids": back.attachment_ids,
+            "reply_to_id": null,
         });
         assert_eq!(payload["client_id"], entry.client_id);
         assert_eq!(payload["kind"], "text");

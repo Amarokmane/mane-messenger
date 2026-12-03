@@ -703,6 +703,33 @@ async fn send_attachment(
     (status, body)
 }
 
+async fn send_attachments(
+    server: &TestServer,
+    cookie: &str,
+    conversation_id: &str,
+    client_id: &str,
+    body: &str,
+    attachment_ids: &[&str],
+) -> (StatusCode, Value) {
+    let payload = json!({
+        "client_id": client_id,
+        "body": body,
+        "attachment_ids": attachment_ids,
+    });
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            &format!("/api/v1/conversations/{conversation_id}/messages"),
+            Some(payload),
+            Some(cookie),
+            true,
+        ),
+    )
+    .await;
+    (status, body)
+}
+
 #[tokio::test]
 async fn conversation_create_is_idempotent() {
     let server = setup(RegistrationMode::Open, None).await;
@@ -3420,4 +3447,287 @@ async fn admin_cancels_foreign_upload_and_owner_complete_is_404() {
 
     let (status, body) = complete_upload(&server, &a_cookie, &upload_id).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn message_with_multiple_images_returns_attachments_array() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (a_id, a_cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let (_b_id, b_cookie) = new_user(&server, "b@b.c", None).await;
+    let conversation_id = open_conversation(&server, &a_cookie, "b@b.c").await;
+
+    let (status, first) = upload_file(
+        &server,
+        &a_cookie,
+        "image/png",
+        "one.png",
+        &png_bytes(320, 200),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let first_id = first["attachment"]["id"]
+        .as_str()
+        .expect("first id")
+        .to_string();
+    let (status, second) = upload_file(
+        &server,
+        &a_cookie,
+        "image/png",
+        "two.png",
+        &png_bytes(200, 320),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let second_id = second["attachment"]["id"]
+        .as_str()
+        .expect("second id")
+        .to_string();
+
+    let (status, body) = send_attachments(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &Ulid::new().to_string(),
+        "два фото",
+        &[&first_id, &second_id],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let message = &body["message"];
+    assert_eq!(message["sender_id"], a_id.as_str());
+    assert_eq!(message["kind"], "image");
+    assert_eq!(message["body"], "два фото");
+    let attachments = message["attachments"].as_array().expect("attachments");
+    assert_eq!(attachments.len(), 2, "{body}");
+    assert_eq!(attachments[0]["id"], first_id.as_str());
+    assert_eq!(attachments[1]["id"], second_id.as_str());
+    // `attachment` — первое вложение, для совместимости.
+    assert_eq!(message["attachment"]["id"], first_id.as_str());
+
+    let messages = body["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 1, "{body}");
+    assert_eq!(messages[0]["id"], message["id"]);
+
+    // История и last_message у обоих участников содержат массив.
+    for cookie in [&a_cookie, &b_cookie] {
+        let (status, page) = messages_page(&server, cookie, &conversation_id, "").await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let items = page["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1, "{page}");
+        let history = items[0]["attachments"].as_array().expect("history");
+        assert_eq!(history.len(), 2, "{page}");
+        assert_eq!(history[1]["id"], second_id.as_str());
+        assert_eq!(items[0]["attachment"]["id"], first_id.as_str());
+
+        let (status, list) = conversations(&server, cookie).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let last = &list["items"][0]["last_message"];
+        assert_eq!(
+            last["attachments"].as_array().expect("last").len(),
+            2,
+            "{list}"
+        );
+        assert_eq!(last["attachment"]["id"], first_id.as_str());
+    }
+}
+
+#[tokio::test]
+async fn message_with_image_and_document_has_file_kind() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let _ = new_user(&server, "b@b.c", None).await;
+    let conversation_id = open_conversation(&server, &a_cookie, "b@b.c").await;
+
+    let (status, image) = upload_file(
+        &server,
+        &a_cookie,
+        "image/png",
+        "photo.png",
+        &png_bytes(64, 64),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{image}");
+    let image_id = image["attachment"]["id"]
+        .as_str()
+        .expect("image id")
+        .to_string();
+    let (status, document) =
+        upload_file(&server, &a_cookie, "text/plain", "notes.txt", b"notes").await;
+    assert_eq!(status, StatusCode::CREATED, "{document}");
+    let document_id = document["attachment"]["id"]
+        .as_str()
+        .expect("document id")
+        .to_string();
+
+    let (status, body) = send_attachments(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &Ulid::new().to_string(),
+        "",
+        &[&image_id, &document_id],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["message"]["kind"], "file");
+    assert_eq!(body["message"]["attachments"].as_array().unwrap().len(), 2);
+    assert_eq!(body["message"]["attachment"]["id"], image_id.as_str());
+}
+
+#[tokio::test]
+async fn message_with_foreign_or_bound_attachment_in_batch_is_rejected() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let (_b_id, b_cookie) = new_user(&server, "b@b.c", None).await;
+    let conversation_id = open_conversation(&server, &a_cookie, "b@b.c").await;
+
+    let (status, foreign) =
+        upload_file(&server, &b_cookie, "text/plain", "b.txt", b"foreign").await;
+    assert_eq!(status, StatusCode::CREATED, "{foreign}");
+    let foreign_id = foreign["attachment"]["id"]
+        .as_str()
+        .expect("foreign id")
+        .to_string();
+    let (status, own) = upload_file(&server, &a_cookie, "text/plain", "a.txt", b"own").await;
+    assert_eq!(status, StatusCode::CREATED, "{own}");
+    let own_id = own["attachment"]["id"]
+        .as_str()
+        .expect("own id")
+        .to_string();
+
+    // Только чужое.
+    let (status, body) = send_attachments(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &Ulid::new().to_string(),
+        "",
+        &[&foreign_id],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "validation_failed");
+
+    // Своё + чужое: вся пачка отклоняется, своё остаётся непривязанным.
+    let (status, body) = send_attachments(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &Ulid::new().to_string(),
+        "",
+        &[&own_id, &foreign_id],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "validation_failed");
+    let unbound: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE id = ? AND message_id IS NULL")
+            .bind(&own_id)
+            .fetch_one(&server.pool)
+            .await
+            .expect("bound attachment");
+    assert_eq!(unbound, 1);
+
+    // Привязанное повторно не принимается.
+    let (status, body) = send_attachments(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &Ulid::new().to_string(),
+        "",
+        &[&own_id],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = send_attachments(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &Ulid::new().to_string(),
+        "",
+        &[&own_id],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "validation_failed");
+}
+
+#[tokio::test]
+async fn message_retry_with_same_client_id_keeps_attachments() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let _ = new_user(&server, "b@b.c", None).await;
+    let conversation_id = open_conversation(&server, &a_cookie, "b@b.c").await;
+
+    let (status, first) = upload_file(
+        &server,
+        &a_cookie,
+        "image/png",
+        "one.png",
+        &png_bytes(128, 96),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let first_id = first["attachment"]["id"]
+        .as_str()
+        .expect("first id")
+        .to_string();
+    let (status, second) = upload_file(
+        &server,
+        &a_cookie,
+        "image/png",
+        "two.png",
+        &png_bytes(96, 128),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let second_id = second["attachment"]["id"]
+        .as_str()
+        .expect("second id")
+        .to_string();
+
+    let client_id = Ulid::new().to_string();
+    let (status, sent) = send_attachments(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &client_id,
+        "",
+        &[&first_id, &second_id],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{sent}");
+    let message_id = sent["message"]["id"]
+        .as_str()
+        .expect("message id")
+        .to_string();
+
+    // Повтор с тем же client_id возвращает исходное сообщение с теми же
+    // вложениями, даже если тело запроса другое.
+    let (status, retry) = send_attachments(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &client_id,
+        "повтор",
+        &[&second_id],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{retry}");
+    assert_eq!(retry["message"]["id"], message_id.as_str());
+    assert_eq!(retry["message"]["body"], "");
+    let attachments = retry["message"]["attachments"]
+        .as_array()
+        .expect("attachments");
+    assert_eq!(attachments.len(), 2, "{retry}");
+    assert_eq!(attachments[0]["id"], first_id.as_str());
+    assert_eq!(attachments[1]["id"], second_id.as_str());
+    let messages = retry["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["id"], message_id.as_str());
+
+    let (status, page) = messages_page(&server, &a_cookie, &conversation_id, "").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"].as_array().expect("items").len(), 1);
 }

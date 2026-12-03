@@ -57,6 +57,8 @@ export interface MessageDto {
   deleted_by?: string | null;
   /** Контракт §6: вложение рядом с текстом; null — обычное сообщение. */
   attachment?: AttachmentDto | null;
+  /** Все вложения сообщения; пусто у обычного текста. */
+  attachments?: AttachmentDto[];
 }
 
 export interface ConversationDto {

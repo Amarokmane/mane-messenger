@@ -87,7 +87,7 @@ CORS не включается нигде: браузер ходит тольк�
 | POST | `/api/v1/conversations` | `{peer_email}` → 201 новый / 200 существующий `{conversation}` |
 | DELETE | `/api/v1/conversations/{id}` | → 204, скрывает беседу у текущего пользователя |
 | GET | `/api/v1/conversations/{id}/messages` | `?before=<ulid>` или `?after=<ulid>`, `limit=50` → `{items,has_more}` |
-| POST | `/api/v1/conversations/{id}/messages` | `{client_id,body,kind,attachment_id?}` → 201 новое / 200 повтор `{message}` |
+| POST | `/api/v1/conversations/{id}/messages` | `{client_id,body?,kind?,attachment_ids?,reply_to_id?,forward_ids?}` → 201 новое / 200 повтор `{message,messages}` |
 | POST | `/api/v1/conversations/{id}/read` | `{up_to:<ulid>}` → 204 |
 | DELETE | `/api/v1/messages/{id}` | `{scope:"me"\|"all"}` → 204 |
 | POST | `/api/v1/uploads` | `{size,mime,name}` → 201 `{upload_id,chunk_size}` |
@@ -145,7 +145,11 @@ message      { "id":"01J...", "conversation_id":"01J...", "sender_id":"01J...",
                "status":"sent", "sent_at":1735700000000,
                "delivered_at":null, "read_at":null,
                "failed_at":null, "fail_reason":null,
-               "attachment":attachment|null }
+               "attachment":attachment|null, "attachments":[attachment],
+               "reply_to":reply|null, "forwarded_from":user_public|null,
+               "forward_batch_id":"01J..."|null }
+reply        { "id":"01J...", "sender_id":"01J...", "sender_name":"Аня",
+               "kind":"text", "excerpt":"первые 120 символов", "has_attachment":false }
 attachment   { "id":"01J...", "name":"photo.jpg", "mime":"image/jpeg", "size":184320,
                "kind":"image", "width":1920, "height":1080, "duration_ms":null,
                "blob_sha":"…", "thumb":"/api/v1/thumbs/…"|null, "expired":false }
@@ -270,6 +274,9 @@ messages(id TEXT PK, conversation_id TEXT NOT NULL REFERENCES conversations(id) 
          sent_at INTEGER NOT NULL, delivered_at INTEGER, read_at INTEGER,
          failed_at INTEGER, fail_reason TEXT,
          deleted_at INTEGER, deleted_by TEXT,
+         reply_to_id TEXT REFERENCES messages(id),
+         forwarded_from TEXT REFERENCES users(id),
+         forward_batch_id TEXT,
          padding BLOB)
 invites(code TEXT PK, created_by TEXT REFERENCES users(id), created_at INTEGER NOT NULL,
         expires_at INTEGER, used_by TEXT REFERENCES users(id), used_at INTEGER)

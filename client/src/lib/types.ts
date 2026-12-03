@@ -77,6 +77,8 @@ export interface Message {
   deleted?: boolean;
   /** Вложение из `attachment`; null — обычный текст. */
   attachment?: Attachment | null;
+  /** Все вложения сообщения. */
+  attachments?: Attachment[];
 }
 
 export interface UserFolder {

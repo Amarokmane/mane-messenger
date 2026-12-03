@@ -1,6 +1,6 @@
 import type { MessageDto } from '../api-types';
 import { transport } from '../transport';
-import type { Attachment, AttachmentKind } from '../types';
+import type { Attachment, AttachmentKind, Message } from '../types';
 
 /**
  * SPEC-FILES §6: лимиты проверяются до загрузки, чтобы не гонять 50 МБ зря.
@@ -167,6 +167,45 @@ export function attachmentOf(message: MessageDto): Attachment | null {
   return toAttachment((message as MessageDto & { attachment?: unknown }).attachment ?? null);
 }
 
+/**
+ * Все вложения сообщения: `attachments[]` (контракт §6), иначе одиночный
+ * `attachment`. Дубликаты по `id` отбрасываются: сервер может прислать оба поля.
+ */
+export function attachmentsOf(message: MessageDto): Attachment[] {
+  const raw = (message as MessageDto & { attachments?: unknown }).attachments;
+  const list: Attachment[] = [];
+
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const attachment = toAttachment(item);
+      if (attachment) list.push(attachment);
+    }
+  }
+
+  const single = attachmentOf(message);
+  if (single && !list.some((item) => item.id === single.id)) list.unshift(single);
+
+  return list;
+}
+
+/** Вложения в модели клиента: массив или одиночное поле. */
+export function albumOf(message: Message): Attachment[] {
+  const list = (message as Message & { attachments?: Attachment[] }).attachments;
+  if (Array.isArray(list) && list.length > 0) return list;
+  return message.attachment ? [message.attachment] : [];
+}
+
+/** Короткая подпись для списка чатов, когда текста нет. */
+export function attachmentsLabel(attachments: Attachment[]): string {
+  if (attachments.length === 0) return '';
+  if (attachments.length === 1) return attachmentLabel(attachments[0]);
+
+  const count = attachments.length;
+  if (attachments.every((item) => item.kind === 'image')) return `Фото: ${count}`;
+  if (attachments.every((item) => item.kind === 'video')) return `Видео: ${count}`;
+  return `Вложения: ${count}`;
+}
+
 export async function uploadFile(
   file: File,
   onProgress?: (sent: number, total: number) => void,
@@ -272,16 +311,14 @@ export function onAttachmentEvent(handler: (event: unknown) => void): () => void
   return transport.onEvent(handler as never);
 }
 
-/** Отправка с вложением; пустая подпись допустима (SPEC-FILES §5). */
-export function sendWithAttachment(
+/**
+ * Отправка сообщения с вложениями: загрузка завершена, уходят только `attachment_id`.
+ * Транспорт принимает массив `attachmentIds` (контракт §6).
+ */
+export async function sendWithAttachments(
   conversationId: string,
   body: string,
-  attachmentId?: string,
+  attachmentIds: string[] = [],
 ): Promise<MessageDto> {
-  if (!attachmentId) return transport.sendMessage(conversationId, body);
-
-  const sender = transport as unknown as {
-    sendMessage(id: string, text: string, attachmentId?: string): Promise<MessageDto>;
-  };
-  return sender.sendMessage(conversationId, body, attachmentId);
+  return transport.sendMessage(conversationId, body, attachmentIds);
 }

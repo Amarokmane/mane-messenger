@@ -1,6 +1,8 @@
 <script lang="ts">
   import MessageStatus from './MessageStatus.svelte';
   import AttachmentView from './AttachmentView.svelte';
+  import AttachmentAlbum from './AttachmentAlbum.svelte';
+  import { albumOf } from './attachments';
   import { formatTime } from '../time';
   import type { Message } from '../types';
 
@@ -16,6 +18,8 @@
     if (!onmenu) return;
     onmenu(event, message);
   }
+
+  const attachments = $derived(albumOf(message));
 </script>
 
 <div class="row" class:own={message.own} role="article" oncontextmenu={openMenu}>
@@ -28,9 +32,13 @@
     {#if message.deleted}
       <p class="text deleted-text">Сообщение удалено</p>
     {:else}
-      {#if message.attachment}
+      {#if attachments.length === 1}
         <div class="attachment">
-          <AttachmentView attachment={message.attachment} />
+          <AttachmentView attachment={attachments[0]} />
+        </div>
+      {:else if attachments.length > 1}
+        <div class="attachment">
+          <AttachmentAlbum {attachments} />
         </div>
       {/if}
       {#if message.text}

@@ -9,9 +9,16 @@
     alt,
     sha = null,
     name = 'image',
+    kind = 'image',
     onclose,
-  }: { src: string; alt: string; sha?: string | null; name?: string; onclose: () => void } =
-    $props();
+  }: {
+    src: string;
+    alt: string;
+    sha?: string | null;
+    name?: string;
+    kind?: 'image' | 'video';
+    onclose: () => void;
+  } = $props();
 
   let closeButton = $state<HTMLButtonElement | null>(null);
   let saving = $state(false);
@@ -52,7 +59,12 @@
 
 <div class="overlay" role="dialog" aria-modal="true" aria-label={alt}>
   <button type="button" class="backdrop" aria-label="Закрыть просмотр" onclick={onclose}></button>
-  <img class="image" {src} {alt} />
+  {#if kind === 'video'}
+    <!-- svelte-ignore a11y_media_has_caption -->
+    <video class="image" {src} controls playsinline aria-label={alt}></video>
+  {:else}
+    <img class="image" {src} {alt} />
+  {/if}
   {#if sha}
     <div class="save-wrap">
       <button type="button" class="save" disabled={saving} onclick={save}>

@@ -240,8 +240,12 @@ pub struct Message {
     pub failed_at: Option<i64>,
     #[serde(default)]
     pub fail_reason: Option<String>,
+    /// Первое вложение: совместимость со старым контрактом.
     #[serde(default)]
     pub attachment: Option<Attachment>,
+    /// Все вложения сообщения. Пусто у обычного текста.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
 }
 
 /// Беседа из [[CONTRACT|Контракт]] §6.

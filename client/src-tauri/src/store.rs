@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS messages (
     failed_at       INTEGER,
     fail_reason     TEXT,
     attachment      TEXT,
+    attachments     TEXT,
     state           TEXT NOT NULL DEFAULT 'synced'
 );
 
@@ -53,6 +54,7 @@ CREATE TABLE IF NOT EXISTS outbox (
     client_id       TEXT PRIMARY KEY NOT NULL,
     conversation_id TEXT NOT NULL,
     body            TEXT NOT NULL,
+    attachment_ids  TEXT,
     created_at      INTEGER NOT NULL,
     attempts        INTEGER NOT NULL DEFAULT 0,
     last_error      TEXT
@@ -85,6 +87,8 @@ pub struct OutboxEntry {
     pub client_id: String,
     pub conversation_id: String,
     pub body: String,
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
     pub created_at: i64,
     #[serde(default)]
     pub attempts: i64,
@@ -369,7 +373,7 @@ impl Cache {
         let (sql, cursor) = if after.is_some() {
             (
                 "SELECT id, conversation_id, sender_id, kind, body, client_id, sent_at,
-                        delivered_at, read_at, failed_at, fail_reason, state, attachment
+                        delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments
                  FROM messages WHERE conversation_id = ?1 AND id > ?2
                  ORDER BY id ASC LIMIT ?3",
                 after.unwrap_or_default().to_string(),
@@ -377,7 +381,7 @@ impl Cache {
         } else {
             (
                 "SELECT id, conversation_id, sender_id, kind, body, client_id, sent_at,
-                        delivered_at, read_at, failed_at, fail_reason, state, attachment
+                        delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments
                  FROM messages WHERE conversation_id = ?1 AND (?2 IS NULL OR id < ?2)
                  ORDER BY id DESC LIMIT ?3",
                 before.unwrap_or_default().to_string(),
@@ -511,6 +515,7 @@ impl Cache {
         client_id: &str,
         sender_id: &str,
         body: &str,
+        attachment_ids: &[String],
         now: i64,
     ) -> Result<(), AppError> {
         let mut conn = self.lock()?;
@@ -524,11 +529,12 @@ impl Cache {
         )
         .map_err(sql_error)?;
 
+        let attachment_ids = serde_json::to_string(attachment_ids).unwrap_or_else(|_| "[]".into());
         tx.execute(
-            "INSERT INTO outbox (client_id, conversation_id, body, created_at, attempts, last_error)
-             VALUES (?1, ?2, ?3, ?4, 0, NULL)
+            "INSERT INTO outbox (client_id, conversation_id, body, attachment_ids, created_at, attempts, last_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL)
              ON CONFLICT(client_id) DO NOTHING",
-            params![client_id, conversation_id, body, now],
+            params![client_id, conversation_id, body, attachment_ids, now],
         )
         .map_err(sql_error)?;
 
@@ -556,13 +562,14 @@ impl Cache {
         let conn = self.lock()?;
         let mut statement = conn
             .prepare(
-                "SELECT client_id, conversation_id, body, created_at, attempts, last_error
+                "SELECT client_id, conversation_id, body, created_at, attempts, last_error, attachment_ids
                  FROM outbox ORDER BY created_at ASC",
             )
             .map_err(sql_error)?;
 
         let rows = statement
             .query_map([], |row| {
+                let raw_attachment_ids: Option<String> = row.get(6)?;
                 Ok(OutboxEntry {
                     client_id: row.get(0)?,
                     conversation_id: row.get(1)?,
@@ -570,6 +577,9 @@ impl Cache {
                     created_at: row.get(3)?,
                     attempts: row.get(4)?,
                     last_error: row.get(5)?,
+                    attachment_ids: raw_attachment_ids
+                        .and_then(|raw| serde_json::from_str(&raw).ok())
+                        .unwrap_or_default(),
                 })
             })
             .map_err(sql_error)?;
@@ -743,6 +753,8 @@ fn parse_kind(value: &str) -> ConversationKind {
 fn migrate(conn: &Connection) -> Result<(), AppError> {
     // Ошибку «duplicate column name» (колонка уже есть) игнорируем.
     let _ = conn.execute("ALTER TABLE messages ADD COLUMN attachment TEXT", []);
+    let _ = conn.execute("ALTER TABLE messages ADD COLUMN attachments TEXT", []);
+    let _ = conn.execute("ALTER TABLE outbox ADD COLUMN attachment_ids TEXT", []);
     let _ = conn.execute("ALTER TABLE conversations ADD COLUMN peer_username TEXT", []);
     Ok(())
 }
@@ -775,7 +787,7 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
 }
 
 const MESSAGE_COLUMNS: &str = "id, conversation_id, sender_id, kind, body, client_id, sent_at,
-     delivered_at, read_at, failed_at, fail_reason, state, attachment";
+     delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments";
 
 fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
     let delivered_at: Option<i64> = row.get(7)?;
@@ -788,6 +800,20 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         "failed" => MessageStatus::Failed,
         _ => Message::status_from_times(delivered_at, read_at, failed_at),
     };
+
+    let attachment = row
+        .get::<_, Option<String>>(12)?
+        .and_then(|raw| serde_json::from_str::<crate::model::Attachment>(&raw).ok());
+
+    let mut attachments: Vec<crate::model::Attachment> = row
+        .get::<_, Option<String>>(13)?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if attachments.is_empty()
+        && let Some(item) = attachment.clone()
+    {
+        attachments.push(item);
+    }
 
     Ok(Message {
         id: row.get(0)?,
@@ -802,9 +828,8 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         read_at,
         failed_at,
         fail_reason: row.get(10)?,
-        attachment: row
-            .get::<_, Option<String>>(12)?
-            .and_then(|raw| serde_json::from_str::<crate::model::Attachment>(&raw).ok()),
+        attachment,
+        attachments,
     })
 }
 
@@ -819,8 +844,8 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
 
     conn.execute(
         "INSERT INTO messages (id, conversation_id, sender_id, kind, body, client_id, sent_at,
-                               delivered_at, read_at, failed_at, fail_reason, state, attachment)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'synced', ?12)
+                               delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'synced', ?12, ?13)
          ON CONFLICT(id) DO UPDATE SET
              conversation_id = excluded.conversation_id,
              sender_id = excluded.sender_id,
@@ -833,6 +858,7 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
              failed_at = excluded.failed_at,
              fail_reason = excluded.fail_reason,
              attachment = excluded.attachment,
+             attachments = excluded.attachments,
              state = 'synced'",
         params![
             message.id,
@@ -854,6 +880,11 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
                 .attachment
                 .as_ref()
                 .and_then(|item| serde_json::to_string(item).ok()),
+            if message.attachments.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&message.attachments).ok()
+            },
         ],
     )
     .map_err(sql_error)?;
@@ -922,6 +953,7 @@ mod tests {
             failed_at: None,
             fail_reason: None,
             attachment: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -929,7 +961,7 @@ mod tests {
     fn outbox_roundtrip_and_attempts() {
         let cache = Cache::open_memory();
         cache
-            .enqueue_outgoing("c1", "k1", "me", "hello", 10)
+            .enqueue_outgoing("c1", "k1", "me", "hello", &["01A".into()], 10)
             .expect("enqueue");
 
         let entries = cache.outbox_entries().expect("list");
@@ -965,7 +997,7 @@ mod tests {
     fn complete_outgoing_replaces_placeholder() {
         let cache = Cache::open_memory();
         cache
-            .enqueue_outgoing("c1", "k1", "me", "hi", 10)
+            .enqueue_outgoing("c1", "k1", "me", "hi", &[], 10)
             .expect("enqueue");
 
         let mut server = message("srv1", "c1", "me", "k1");
@@ -1028,7 +1060,7 @@ mod tests {
             .upsert_message(&message("a1", "c1", "p1", ""))
             .expect("insert");
         cache
-            .enqueue_outgoing("c1", "k9", "me", "x", 1)
+            .enqueue_outgoing("c1", "k9", "me", "x", &[], 1)
             .expect("enqueue");
         assert_eq!(cache.max_message_id().expect("max"), Some("a1".to_string()));
     }

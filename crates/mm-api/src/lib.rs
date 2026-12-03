@@ -169,9 +169,13 @@ pub struct Message {
     /// Удалено (`scope=me` или `scope=all`), но остаётся в истории.
     #[serde(default)]
     pub deleted: bool,
-    /// Вложение сообщения (`kind != "text"`), см. SPEC-FILES §5.
+    /// Первое вложение сообщения (`kind != "text"`), см. SPEC-FILES §5.
+    /// Оставлено для совместимости: полный список — `attachments`.
     #[serde(default)]
     pub attachment: Option<Attachment>,
+    /// Все вложения сообщения. Пусто у обычного текста.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
 }
 
 /// Сессия пользователя.
@@ -438,10 +442,26 @@ struct UserPublicEnvelope {
     user: UserPublic,
 }
 
-/// Ответ `{"message":{...}}`.
+/// Ответ `{"message":{...},"messages":[...]}`.
+///
+/// `message` — первое отправленное сообщение, `messages` — все. Наружу отдаём
+/// первое, как раньше.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct MessageEnvelope {
-    message: Message,
+    #[serde(default)]
+    message: Option<Message>,
+    #[serde(default)]
+    messages: Vec<Message>,
+}
+
+impl MessageEnvelope {
+    fn into_first(self) -> Result<Message, Error> {
+        if let Some(message) = self.message {
+            return Ok(message);
+        }
+
+        self.messages.into_iter().next().ok_or(Error::EmptyMessage)
+    }
 }
 
 /// Ответ `{"attachment":{...}}` (`POST /uploads/{id}/complete`).
@@ -508,6 +528,10 @@ pub enum Error {
     /// Поиск по нику не нашёл пользователя.
     #[error("not found: {0}")]
     NotFound(String),
+
+    /// Сервер вернул `{message,messages}` без единого сообщения.
+    #[error("response contains no message")]
+    EmptyMessage,
 }
 
 impl Error {
@@ -519,7 +543,8 @@ impl Error {
             | Error::Decode(_)
             | Error::MissingToken
             | Error::InvalidCursor(_)
-            | Error::NotFound(_) => None,
+            | Error::NotFound(_)
+            | Error::EmptyMessage => None,
         }
     }
 
@@ -532,7 +557,8 @@ impl Error {
             | Error::Decode(_)
             | Error::MissingToken
             | Error::InvalidCursor(_)
-            | Error::NotFound(_) => None,
+            | Error::NotFound(_)
+            | Error::EmptyMessage => None,
         }
     }
 }
@@ -1014,12 +1040,16 @@ impl Client {
         client_id: &str,
         body: &str,
         kind: &str,
+        attachment_ids: &[String],
+        reply_to_id: Option<&str>,
     ) -> Result<Message, Error> {
         #[derive(Serialize)]
         struct Body<'a> {
             client_id: &'a str,
             body: &'a str,
             kind: &'a str,
+            attachment_ids: &'a [String],
+            reply_to_id: Option<&'a str>,
         }
 
         let reply = self
@@ -1032,11 +1062,13 @@ impl Client {
                     client_id,
                     body,
                     kind,
+                    attachment_ids,
+                    reply_to_id,
                 }),
             )
             .await?;
         let envelope: MessageEnvelope = decode(&reply)?;
-        Ok(envelope.message)
+        envelope.into_first()
     }
 
     /// `POST /api/v1/conversations/{id}/read`.
@@ -1701,6 +1733,41 @@ mod tests {
                 .map(|item| item.blob_sha.as_str()),
             Some("abc")
         );
+    }
+
+    #[test]
+    fn message_carries_attachments() {
+        let message: Message = serde_json::from_str(
+            r#"{"id":"01J","conversation_id":"01C","sender_id":"01U",
+                "kind":"image","body":"","client_id":"01K","status":"sent",
+                "sent_at":1,
+                "attachment":{"id":"01A","name":"a.jpg","mime":"image/jpeg",
+                    "size":2,"kind":"image","blob_sha":"abc"},
+                "attachments":[
+                  {"id":"01A","name":"a.jpg","mime":"image/jpeg","size":2,"kind":"image","blob_sha":"abc"},
+                  {"id":"01B","name":"b.pdf","mime":"application/pdf","size":3,"kind":"file","blob_sha":"def"}
+                ]}"#,
+        )
+        .unwrap();
+        assert_eq!(message.attachments.len(), 2);
+        assert_eq!(message.attachments[1].blob_sha, "def");
+        assert_eq!(
+            message.attachment.as_ref().map(|item| item.id.as_str()),
+            Some("01A")
+        );
+    }
+
+    #[test]
+    fn message_envelope_falls_back_to_first_message() {
+        let envelope: MessageEnvelope = serde_json::from_str(
+            r#"{"messages":[{"id":"01J","conversation_id":"01C","sender_id":"01U",
+                "kind":"text","body":"hi","client_id":"01K","status":"sent","sent_at":1},
+                {"id":"01K","conversation_id":"01C","sender_id":"01U",
+                "kind":"text","body":"second","client_id":"01L","status":"sent","sent_at":2}]}"#,
+        )
+        .unwrap();
+        let message = envelope.into_first().unwrap();
+        assert_eq!(message.id, "01J");
     }
 
     #[test]

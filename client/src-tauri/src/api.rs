@@ -13,6 +13,7 @@ use std::time::Duration;
 use mm_api::{Client, SESSION_COOKIE};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::AppError;
@@ -24,6 +25,27 @@ use crate::model::{
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 /// Таймаут установки соединения.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Ответ отправки: `{message, messages}`. Наружу отдаём первое сообщение.
+#[derive(Deserialize)]
+struct MessageEnvelope {
+    #[serde(default)]
+    message: Option<Message>,
+    #[serde(default)]
+    messages: Vec<Message>,
+}
+
+impl MessageEnvelope {
+    fn into_first(self) -> Result<Message, AppError> {
+        if let Some(message) = self.message {
+            return Ok(message);
+        }
+
+        self.messages.into_iter().next().ok_or_else(|| {
+            AppError::internal("Некорректный ответ сервера: нет отправленного сообщения")
+        })
+    }
+}
 
 /// Общий `reqwest`-клиент с ограниченными таймаутами.
 pub struct Http {
@@ -231,17 +253,22 @@ impl Http {
         conversation_id: &str,
         client_id: &str,
         text: &str,
-        attachment_id: Option<&str>,
+        attachment_ids: &[String],
+        reply_to_id: Option<&str>,
     ) -> Result<Message, AppError> {
         let path = format!(
             "/api/v1/conversations/{}/messages",
             encode_segment(conversation_id)
         );
-        let mut body = json!({ "client_id": client_id, "body": text });
-        if let Some(attachment_id) = attachment_id {
-            body["attachment_id"] = json!(attachment_id);
-        }
-        self.post_json(client, &path, Some(body)).await
+        let body = json!({
+            "client_id": client_id,
+            "body": text,
+            "kind": "text",
+            "attachment_ids": attachment_ids,
+            "reply_to_id": reply_to_id,
+        });
+        let envelope: MessageEnvelope = self.post_json(client, &path, Some(body)).await?;
+        envelope.into_first()
     }
 
     pub async fn conversation_read(

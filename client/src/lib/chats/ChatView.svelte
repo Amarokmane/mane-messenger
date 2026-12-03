@@ -278,7 +278,7 @@
     </div>
 
     <Composer
-      onSend={(text, attachment) => chats.send(text, attachment)}
+      onSend={(text, attachments) => chats.send(text, attachments)}
       onTyping={() => chats.notifyTyping()}
       {focusSignal}
     />
