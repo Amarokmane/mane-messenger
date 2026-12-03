@@ -1,12 +1,23 @@
 const DAY_MS = 86_400_000;
 
+/** Допустимая дата или null: защита от undefined/NaN из старых кэшей и IPC. */
+function validDate(ms: number | null | undefined): Date | null {
+  if (ms === null || ms === undefined) return null;
+  const value = typeof ms === 'number' ? ms : Number(ms);
+  if (!Number.isFinite(value)) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
 function startOfDay(date: Date): number {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 }
 
 /** Локальное время машины: ЧЧ:ММ. */
 export function formatTime(ms: number): string {
-  return new Date(ms).toLocaleTimeString('ru-RU', {
+  const date = validDate(ms);
+  if (!date) return '';
+  return date.toLocaleTimeString('ru-RU', {
     hour: '2-digit',
     minute: '2-digit',
   });
@@ -14,7 +25,8 @@ export function formatTime(ms: number): string {
 
 /** «Сегодня», «Вчера» или «2 декабря». */
 export function formatDay(ms: number, now = Date.now()): string {
-  const date = new Date(ms);
+  const date = validDate(ms);
+  if (!date) return '';
   const diff = Math.round((startOfDay(new Date(now)) - startOfDay(date)) / DAY_MS);
 
   if (diff === 0) return 'Сегодня';
@@ -25,7 +37,7 @@ export function formatDay(ms: number, now = Date.now()): string {
 
 /** Ключ календарного дня для группировки сообщений. */
 export function dayKey(ms: number): number {
-  return startOfDay(new Date(ms));
+  return startOfDay(validDate(ms) ?? new Date());
 }
 
 /**
@@ -34,10 +46,10 @@ export function dayKey(ms: number): number {
  */
 export function formatLastSeen(ms: number | null | undefined, online: boolean): string {
   if (online) return 'в сети';
-  if (ms == null) return 'был(а) недавно';
+  const date = validDate(ms);
+  if (!date) return 'был(а) недавно';
 
-  const time = formatTime(ms);
-  const date = new Date(ms);
+  const time = formatTime(ms as number);
   const diff = Math.round((startOfDay(new Date()) - startOfDay(date)) / DAY_MS);
 
   if (diff === 0) return `был(а) в ${time}`;
@@ -50,7 +62,9 @@ export function formatLastSeen(ms: number | null | undefined, online: boolean): 
 
 /** Дата без времени: ДД.ММ.ГГГГ. */
 export function formatDate(ms: number): string {
-  return new Date(ms).toLocaleDateString('ru-RU', {
+  const date = validDate(ms);
+  if (!date) return '';
+  return date.toLocaleDateString('ru-RU', {
     day: '2-digit',
     month: '2-digit',
     year: 'numeric',
@@ -74,6 +88,7 @@ const MONTHS_GENITIVE = [
 
 /** «марта 2024» — для фразы «В Mane Messenger с …». */
 export function formatMonthYear(ms: number): string {
-  const date = new Date(ms);
+  const date = validDate(ms);
+  if (!date) return '';
   return `${MONTHS_GENITIVE[date.getMonth()]} ${date.getFullYear()}`;
 }

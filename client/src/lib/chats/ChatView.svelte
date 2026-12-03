@@ -469,9 +469,11 @@
           <div class="load-older">Загрузка…</div>
         {/if}
         {#each groups as group (group.key)}
-          <div class="day" role="separator">
-            <span>{group.label}</span>
-          </div>
+          {#if group.label}
+            <div class="day" role="separator">
+              <span>{group.label}</span>
+            </div>
+          {/if}
           {#each group.items as item, index (item.kind === 'single' ? item.message.id : item.key)}
             {#if item.kind === 'single'}
               <MessageBubble

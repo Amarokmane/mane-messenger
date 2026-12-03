@@ -78,6 +78,15 @@ function statusOf(message: MessageDto): MessageStatus {
   return 'sent';
 }
 
+/** Метка времени из DTO; кривые/отсутствующие значения не дают «Invalid Date». */
+function timestampOf(message: MessageDto): number {
+  const raw =
+    (message as MessageDto & { sentAt?: unknown }).sent_at ??
+    (message as unknown as { sentAt?: unknown }).sentAt;
+  const value = typeof raw === 'number' ? raw : Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : Date.now();
+}
+
 function toMessage(message: MessageDto, myId: string): Message {
   const deleted = message.deleted === true || message.deleted_at != null;
   const attachments = deleted ? [] : attachmentsOf(message);
@@ -85,7 +94,7 @@ function toMessage(message: MessageDto, myId: string): Message {
   return {
     id: message.id,
     text: deleted ? '' : (message.body ?? ''),
-    sentAt: message.sent_at,
+    sentAt: timestampOf(message),
     own: message.sender_id === myId,
     status: statusOf(message),
     failReason: message.fail_reason,
