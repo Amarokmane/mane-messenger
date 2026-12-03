@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Conversation } from '../types';
+  import Avatar from '../Avatar.svelte';
 
   let {
     conversations,
@@ -32,7 +33,7 @@
               disabled={busy}
               onclick={() => onpick(conversation.id)}
             >
-              <span class="avatar" aria-hidden="true">{conversation.initials}</span>
+              <Avatar initials={conversation.initials} size={32} src={conversation.avatarUrl} />
               <span class="name">{conversation.name}</span>
             </button>
           </li>
@@ -115,20 +116,6 @@
 
   .peer:hover:not(:disabled) {
     background: var(--surface-2);
-  }
-
-  .avatar {
-    display: inline-flex;
-    flex: none;
-    align-items: center;
-    justify-content: center;
-    width: 30px;
-    height: 30px;
-    border-radius: 999px;
-    background: var(--surface-2);
-    color: var(--muted);
-    font-size: 12px;
-    font-weight: 600;
   }
 
   .name {

@@ -317,14 +317,6 @@ export function onAttachmentEvent(handler: (event: unknown) => void): () => void
  * Возвращает список созданных сообщений: обычная отправка — одно,
  * пересылка пачки — по одному на каждый исходный id.
  */
-type SendMessageFn = (
-  conversationId: string,
-  body: string,
-  attachmentIds?: string[],
-  replyToId?: string | null,
-  forwardIds?: string[],
-) => Promise<unknown>;
-
 function sentList(raw: unknown): MessageDto[] {
   if (Array.isArray(raw)) return raw as MessageDto[];
   if (raw && typeof raw === 'object') {
@@ -341,7 +333,14 @@ export async function sendWithAttachments(
   replyToId: string | null = null,
   forwardIds: string[] = [],
 ): Promise<MessageDto[]> {
-  const send = transport.sendMessage as unknown as SendMessageFn;
-  const raw = await send(conversationId, body, attachmentIds, replyToId, forwardIds);
+  // Вызываем метод на самом транспорте: WebTransport использует `this.request`,
+  // при отрыве метода от объекта `this` становится undefined.
+  const raw = await transport.sendMessage(
+    conversationId,
+    body,
+    attachmentIds,
+    replyToId,
+    forwardIds,
+  );
   return sentList(raw);
 }
