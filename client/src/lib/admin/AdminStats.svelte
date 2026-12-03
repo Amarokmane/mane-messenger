@@ -3,6 +3,7 @@
   import { toAppError } from '../ipc';
   import { transport } from '../transport';
   import AdminIcon from './AdminIcon.svelte';
+  import AdminMetricsCharts from './AdminMetricsCharts.svelte';
   import {
     adminErrorText,
     formatBytes,
@@ -277,5 +278,7 @@
         </div>
       </section>
     </div>
+
+    <AdminMetricsCharts refreshToken={snapshotAt} />
   {/if}
 </section>

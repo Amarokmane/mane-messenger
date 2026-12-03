@@ -51,6 +51,27 @@ impl MessageEnvelope {
     }
 }
 
+/// Один сэмпл истории нагрузки (`GET /api/v1/admin/metrics`).
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub struct AdminMetricSample {
+    pub ts: i64,
+    pub cpu_percent: f64,
+    pub mem_used_bytes: u64,
+    pub mem_total_bytes: u64,
+    pub disk_free_bytes: u64,
+    pub disk_total_bytes: u64,
+    pub rss_bytes: u64,
+}
+
+/// Ответ истории нагрузки: шаг между сэмплами и сами сэмплы.
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub struct AdminMetricsResponse {
+    #[serde(default)]
+    pub step_sec: u64,
+    #[serde(default)]
+    pub items: Vec<AdminMetricSample>,
+}
+
 /// Общий `reqwest`-клиент с ограниченными таймаутами.
 pub struct Http {
     http: reqwest::Client,
@@ -404,6 +425,21 @@ impl Http {
         let (content_type, bytes) = self.get_raw(client, &path).await?;
         let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
         Ok(format!("data:{content_type};base64,{encoded}"))
+    }
+
+    /// `GET /api/v1/admin/metrics?minutes=` → `{step_sec,items}`.
+    pub async fn admin_metrics(
+        &self,
+        client: &Client,
+        minutes: Option<u32>,
+    ) -> Result<AdminMetricsResponse, AppError> {
+        let minutes = minutes.unwrap_or(5).clamp(1, 120).to_string();
+        self.get_json(
+            client,
+            "/api/v1/admin/metrics",
+            &[("minutes", minutes)],
+        )
+        .await
     }
 
     async fn get_raw(

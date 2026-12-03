@@ -46,6 +46,10 @@ const INVITE_CODE_LEN: usize = 12;
 const INVITE_TTL_MS: i64 = 604_800_000;
 /// Срок жизни токена сброса: 15 минут.
 const RESET_TTL_MS: i64 = 900_000;
+/// Окно истории метрик по умолчанию: 5 минут.
+const DEFAULT_METRICS_MINUTES: i64 = 5;
+/// Максимальное окно истории метрик: 30 минут.
+const MAX_METRICS_MINUTES: i64 = 30;
 /// Энтропия токена сброса.
 /// Алфавит инвайта: Crockford-подобный без I, O, 0, 1.
 const INVITE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -77,6 +81,7 @@ pub fn routes() -> Router<AppState> {
             get(list_invites).post(create_invite),
         )
         .route("/api/v1/admin/stats", get(stats))
+        .route("/api/v1/admin/metrics", get(metrics_history))
         .route("/api/v1/admin/audit", get(list_audit))
         .route("/api/v1/admin/blobs", get(list_blobs))
         .route("/api/v1/admin/blobs/{sha}", delete(delete_blob))
@@ -810,13 +815,25 @@ async fn stats(State(state): State<AppState>, auth: AuthUser) -> Result<Response
         .await
         .map_err(|err| internal_error(err, &auth.request_id, "stats users_24h"))?;
 
-    // Обход каталогов и опрос дисков/ЦП — блокирующая работа: уводим её
-    // с async-рантайма одним заданием.
+    // Обход каталогов — блокирующая работа: уводим её с async-рантайма.
     let data_root = data_root(&state.config.db_path);
-    let db_path = state.config.db_path.clone();
-    let host = tokio::task::spawn_blocking(move || host_metrics(&data_root, &db_path))
+    let host = tokio::task::spawn_blocking(move || dir_sizes(&data_root))
         .await
         .unwrap_or_default();
+
+    // CPU, память, диск и RSS — из последней точки истории, чтобы не считать
+    // дельту ЦП дважды. Если истории ещё нет, снимаем точку на месте.
+    let sample = if let Some(sample) = state.metrics.latest() {
+        sample
+    } else {
+        let history = state.metrics.clone();
+        let db_path = state.config.db_path.clone();
+        let sample = tokio::task::spawn_blocking(move || history.sample(&db_path))
+            .await
+            .unwrap_or_default();
+        state.metrics.record(sample.clone());
+        sample
+    };
 
     let db_size_bytes = page_count * page_size;
     let storage_bytes = db_size_bytes as u64
@@ -841,15 +858,37 @@ async fn stats(State(state): State<AppState>, auth: AuthUser) -> Result<Response
         "avatars_bytes": host.avatars_bytes,
         "uploads_bytes": host.uploads_bytes,
         "storage_bytes": storage_bytes,
-        "disk_total_bytes": host.disk_total_bytes,
-        "disk_free_bytes": host.disk_free_bytes,
-        "cpu_percent": host.cpu_percent,
-        "mem_total_bytes": host.mem_total_bytes,
-        "mem_used_bytes": host.mem_used_bytes,
-        "rss_bytes": rss_bytes(),
+        "disk_total_bytes": sample.disk_total_bytes,
+        "disk_free_bytes": sample.disk_free_bytes,
+        "cpu_percent": sample.cpu_percent,
+        "mem_total_bytes": sample.mem_total_bytes,
+        "mem_used_bytes": sample.mem_used_bytes,
+        "rss_bytes": sample.rss_bytes,
     });
 
     Ok(Json(json!({ "stats": stats })).into_response())
+}
+
+#[derive(Deserialize)]
+struct MetricsQuery {
+    minutes: Option<i64>,
+}
+
+/// `GET /api/v1/admin/metrics?minutes=5` — точки истории в окне.
+async fn metrics_history(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<MetricsQuery>,
+) -> Result<Response, Response> {
+    require_admin(&state, &auth).await?;
+
+    let minutes = query.minutes.unwrap_or(DEFAULT_METRICS_MINUTES);
+    if !(1..=MAX_METRICS_MINUTES).contains(&minutes) {
+        return Err(AppError::validation_failed(auth.request_id.clone()).into_response());
+    }
+
+    let items = state.metrics.series(minutes, now_ms());
+    Ok(Json(json!({ "step_sec": crate::metrics::STEP_SEC, "items": items })).into_response())
 }
 
 /// Каталог данных рядом с файлом базы.
@@ -879,157 +918,22 @@ fn dir_size(path: &FsPath) -> u64 {
     total
 }
 
-/// Метрики хоста для `admin.stats`: каталоги данных, диск, ЦП и память.
-fn host_metrics(root: &FsPath, db_path: &FsPath) -> HostMetrics {
-    let (disk_total_bytes, disk_free_bytes) = disk_usage(db_path);
-    let (mem_total_bytes, mem_used_bytes) = memory_usage();
-    HostMetrics {
+/// Размеры каталогов данных для `admin.stats`.
+fn dir_sizes(root: &FsPath) -> DirSizes {
+    DirSizes {
         media_bytes: dir_size(&root.join("blobs")),
         thumbs_bytes: dir_size(&root.join("thumbs")),
         avatars_bytes: dir_size(&root.join("avatars")),
         uploads_bytes: dir_size(&root.join("uploads")),
-        disk_total_bytes,
-        disk_free_bytes,
-        cpu_percent: cpu_percent(),
-        mem_total_bytes,
-        mem_used_bytes,
     }
 }
 
 #[derive(Debug, Default)]
-struct HostMetrics {
+struct DirSizes {
     media_bytes: u64,
     thumbs_bytes: u64,
     avatars_bytes: u64,
     uploads_bytes: u64,
-    disk_total_bytes: u64,
-    disk_free_bytes: u64,
-    cpu_percent: f64,
-    mem_total_bytes: u64,
-    mem_used_bytes: u64,
-}
-
-/// Объём и свободное место файловой системы с данными.
-fn disk_usage(db_path: &FsPath) -> (u64, u64) {
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    let mut target = db_path
-        .canonicalize()
-        .unwrap_or_else(|_| db_path.to_path_buf())
-        .to_string_lossy()
-        .to_lowercase();
-    // Windows canonicalize возвращает verbatim-путь `\\?\C:\…`.
-    if let Some(stripped) = target.strip_prefix(r"\\?\") {
-        target = stripped.to_string();
-    }
-    let mount = |disk: &&sysinfo::Disk| disk.mount_point().to_string_lossy().to_lowercase();
-    let disk = disks
-        .list()
-        .iter()
-        .filter(|disk| target.starts_with(&mount(disk)))
-        .max_by_key(|disk| disk.mount_point().as_os_str().len())
-        .or_else(|| {
-            disks
-                .list()
-                .iter()
-                .find(|disk| disk.mount_point() == FsPath::new("/"))
-        })
-        .or_else(|| disks.list().iter().max_by_key(|disk| disk.total_space()));
-    disk.map_or((0, 0), |disk| (disk.total_space(), disk.available_space()))
-}
-
-/// Загрузка ЦП в процентах. Linux — дельта `/proc/stat` между вызовами;
-/// первая выборка и другие ОС — 0.
-fn cpu_percent() -> f64 {
-    #[cfg(target_os = "linux")]
-    {
-        static PREV: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
-        let Some((total, idle)) = read_proc_stat() else {
-            return 0.0;
-        };
-        let mut prev = PREV.lock().unwrap_or_else(|err| err.into_inner());
-        let Some((prev_total, prev_idle)) = *prev else {
-            *prev = Some((total, idle));
-            return 0.0;
-        };
-        *prev = Some((total, idle));
-        let total_delta = total.saturating_sub(prev_total);
-        let idle_delta = idle.saturating_sub(prev_idle);
-        if total_delta == 0 {
-            return 0.0;
-        }
-        let busy = total_delta.saturating_sub(idle_delta);
-        busy as f64 * 100.0 / total_delta as f64
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        0.0
-    }
-}
-
-/// Первая строка `/proc/stat`: (всего тиков, тиков простоя).
-#[cfg(target_os = "linux")]
-fn read_proc_stat() -> Option<(u64, u64)> {
-    let content = fs::read_to_string("/proc/stat").ok()?;
-    let line = content.lines().next()?;
-    let mut fields = line.split_whitespace();
-    if fields.next()? != "cpu" {
-        return None;
-    }
-    let ticks: Vec<u64> = fields.filter_map(|field| field.parse().ok()).collect();
-    // user nice system idle iowait irq softirq steal ...; гость входит в user/nice.
-    if ticks.len() < 4 {
-        return None;
-    }
-    let total: u64 = ticks.iter().take(8).sum();
-    let idle = ticks[3] + ticks.get(4).copied().unwrap_or(0);
-    Some((total, idle))
-}
-
-/// Память: Linux — `/proc/meminfo` (`MemTotal`, `MemAvailable`),
-/// иначе — `sysinfo`.
-fn memory_usage() -> (u64, u64) {
-    #[cfg(target_os = "linux")]
-    if let Some(usage) = read_proc_meminfo() {
-        return usage;
-    }
-    let mut system = sysinfo::System::new();
-    system.refresh_memory();
-    (system.total_memory(), system.used_memory())
-}
-
-#[cfg(target_os = "linux")]
-fn read_proc_meminfo() -> Option<(u64, u64)> {
-    let content = fs::read_to_string("/proc/meminfo").ok()?;
-    let mut total_kib = None;
-    let mut available_kib = None;
-    for line in content.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(key) = parts.next() else {
-            continue;
-        };
-        match key {
-            "MemTotal:" => {
-                total_kib = parts.next().and_then(|value| value.parse::<u64>().ok());
-            }
-            "MemAvailable:" => {
-                available_kib = parts.next().and_then(|value| value.parse::<u64>().ok());
-            }
-            _ => {}
-        }
-    }
-    let total_kib = total_kib?;
-    let available_kib = available_kib.unwrap_or(0).min(total_kib);
-    let total = total_kib * 1024;
-    let used = (total_kib - available_kib) * 1024;
-    Some((total, used))
-}
-
-fn rss_bytes() -> u64 {
-    let mut system = sysinfo::System::new();
-    system.refresh_processes();
-    system
-        .process(sysinfo::Pid::from_u32(std::process::id()))
-        .map_or(0, sysinfo::Process::memory)
 }
 
 #[derive(Deserialize)]

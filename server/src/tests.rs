@@ -31,6 +31,7 @@ use crate::{
     auth,
     config::{Config, LogFormat, RegistrationMode},
     db, http,
+    metrics::{MetricsHistory, Sample},
 };
 
 const INVITE: &str = "7K3M9QX2AB4C";
@@ -4562,4 +4563,89 @@ async fn appearance_is_per_user() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["appearance"], Value::Null);
     assert_eq!(body["updated_at"], 0);
+}
+
+#[tokio::test]
+async fn admin_metrics_requires_admin_and_validates_minutes() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (cookie, _admin_id) = admin_cookie(&server).await;
+    let (_, user_cookie) = new_user(&server, "user@b.c", None).await;
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/admin/metrics",
+            None,
+            Some(&user_cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(error_code(&body), "forbidden");
+
+    for minutes in [0, 31] {
+        let (status, _, body) = send(
+            &server.app,
+            request(
+                Method::GET,
+                &format!("/api/v1/admin/metrics?minutes={minutes}"),
+                None,
+                Some(&cookie),
+                false,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "minutes={minutes}");
+        assert_eq!(error_code(&body), "validation_failed");
+    }
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/admin/metrics?minutes=5",
+            None,
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["step_sec"], 10);
+    assert!(body["items"].as_array().expect("items").is_empty());
+}
+
+#[test]
+fn metrics_series_filters_window_and_sorts() {
+    let history = MetricsHistory::new();
+    let now = 1_000_000;
+    for ts in [now - 120_000, now - 10_000, now - 60_000] {
+        history.record(Sample {
+            ts,
+            ..Default::default()
+        });
+    }
+
+    let items = history.series(1, now);
+    let ts: Vec<i64> = items.iter().map(|sample| sample.ts).collect();
+    assert_eq!(ts, vec![now - 60_000, now - 10_000]);
+}
+
+#[test]
+fn metrics_ring_caps_at_capacity() {
+    let history = MetricsHistory::new();
+    for ts in 0..200 {
+        history.record(Sample {
+            ts,
+            ..Default::default()
+        });
+    }
+
+    assert_eq!(history.count(), 180);
+    let items = history.series(30, 200);
+    assert_eq!(items.len(), 180);
+    assert_eq!(items.first().expect("first").ts, 20);
+    assert_eq!(items.last().expect("last").ts, 199);
 }

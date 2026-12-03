@@ -113,6 +113,7 @@ CORS не включается нигде: браузер ходит тольк�
 | GET | `/api/v1/admin/invites` | → `{items}` |
 | POST | `/api/v1/admin/invites` | → 201 `{invite}` |
 | GET | `/api/v1/admin/stats` | → 200 `{stats}` |
+| GET | `/api/v1/admin/metrics` | `?minutes=5` → `{step_sec,items:[sample]}` |
 | GET | `/api/v1/admin/audit` | `?before=<id>&limit=50` → `{items,has_more}` |
 | GET | `/api/v1/admin/blobs` | `?before=<sha>&limit=50` → `{items,has_more}` |
 | DELETE | `/api/v1/admin/blobs/{sha}` | → 204, удаляет блоб, превью и файлы; вложения помечаются `expired` |

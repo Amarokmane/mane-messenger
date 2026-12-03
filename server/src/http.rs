@@ -59,6 +59,8 @@ pub struct AppState {
     pub reset_limiter: Arc<RateLimiter>,
     pub general_limiter: Arc<RateLimiter>,
     pub hub: Arc<Hub>,
+    /// Кольцо истории метрик хоста для `admin/metrics`.
+    pub metrics: Arc<crate::metrics::MetricsHistory>,
     /// Каталоги блобов, превью и незавершённых загрузок.
     pub storage: files::Storage,
     /// Каталог собранного SPA; `None` — статика выключена.
@@ -89,6 +91,7 @@ impl AppState {
             reset_limiter: Arc::new(RateLimiter::new(5, Duration::from_secs(60 * 60))),
             general_limiter: Arc::new(RateLimiter::new(300, Duration::from_secs(60))),
             hub: Arc::new(Hub::new()),
+            metrics: Arc::new(crate::metrics::MetricsHistory::new()),
             storage,
             static_dir: static_dir_from_env(),
             started_at: Instant::now(),
@@ -160,7 +163,28 @@ pub async fn router(pool: SqlitePool, config: Config) -> Result<Router, std::io:
     let state = AppState::new(pool, config)
         .await
         .map_err(std::io::Error::other)?;
+    spawn_metrics_collector(state.clone());
     Ok(router_with_state(state))
+}
+
+/// Фоновый съём метрик: сразу после старта, затем каждые 10 секунд.
+/// Задание живёт всё время процесса; съём уводится в `spawn_blocking`.
+fn spawn_metrics_collector(state: AppState) {
+    let metrics = state.metrics.clone();
+    let db_path = state.config.db_path.clone();
+    tokio::spawn(async move {
+        loop {
+            let history = metrics.clone();
+            let path = db_path.clone();
+            if let Ok(sample) = tokio::task::spawn_blocking(move || history.sample(&path)).await {
+                metrics.record(sample);
+            }
+            tokio::time::sleep(Duration::from_secs(
+                u64::try_from(crate::metrics::STEP_SEC).unwrap_or(10),
+            ))
+            .await;
+        }
+    });
 }
 
 /// Роутер с явно заданным каталогом статики — только для тестов.

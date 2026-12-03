@@ -15,6 +15,7 @@ import type {
   AdminBlobsResponse,
   AdminInvite,
   AdminInvitesResponse,
+  AdminMetricsResponse,
   AdminSessionsResponse,
   AdminStats,
   AdminUpload,
@@ -810,6 +811,19 @@ export class WebTransport implements Transport {
       '/api/v1/admin/stats',
     );
     return unwrap<AdminStats>(raw, 'stats');
+  }
+
+  async adminMetrics(minutes = 5): Promise<AdminMetricsResponse> {
+    const raw = await this.request<AdminMetricsResponse>(
+      'GET',
+      '/api/v1/admin/metrics',
+      { query: { minutes } },
+    );
+
+    return {
+      step_sec: Number.isFinite(raw?.step_sec) ? raw.step_sec : 0,
+      items: Array.isArray(raw?.items) ? raw.items : [],
+    };
   }
 
   async adminAudit(before: string | null, limit: number): Promise<AdminAuditResponse> {

@@ -9,6 +9,7 @@ mod db;
 mod error;
 mod files;
 mod http;
+mod metrics;
 mod ratelimit;
 mod users;
 mod ws;

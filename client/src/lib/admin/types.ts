@@ -127,3 +127,19 @@ export interface AdminUpload {
 export interface AdminUploadsResponse {
   items: AdminUpload[];
 }
+
+/** Один сэмпл истории нагрузки (`GET /api/v1/admin/metrics`). */
+export interface AdminMetricSample {
+  ts: number;
+  cpu_percent: number;
+  mem_used_bytes: number;
+  mem_total_bytes: number;
+  disk_free_bytes: number;
+  disk_total_bytes: number;
+  rss_bytes: number;
+}
+
+export interface AdminMetricsResponse {
+  step_sec: number;
+  items: AdminMetricSample[];
+}

@@ -18,6 +18,7 @@ import type {
   AdminBlobsResponse,
   AdminInvite,
   AdminInvitesResponse,
+  AdminMetricsResponse,
   AdminSessionsResponse,
   AdminStats,
   AdminUploadsResponse,
@@ -137,6 +138,7 @@ export interface Transport {
   adminInvites(): Promise<AdminInvitesResponse>;
   adminInviteCreate(confirmPassword: string): Promise<AdminInvite>;
   adminStats(): Promise<AdminStats>;
+  adminMetrics(minutes?: number): Promise<AdminMetricsResponse>;
   adminAudit(before: string | null, limit: number): Promise<AdminAuditResponse>;
   adminBlobs(before: string | null, limit: number): Promise<AdminBlobsResponse>;
   adminBlobDelete(sha: string, confirmPassword: string): Promise<void>;
@@ -587,6 +589,10 @@ class TauriTransport implements Transport {
 
   adminStats(): Promise<AdminStats> {
     return invoke<AdminStats>('admin_stats');
+  }
+
+  adminMetrics(minutes?: number): Promise<AdminMetricsResponse> {
+    return invoke<AdminMetricsResponse>('admin_metrics', { minutes });
   }
 
   adminAudit(before: string | null, limit: number): Promise<AdminAuditResponse> {

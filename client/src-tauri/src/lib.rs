@@ -83,6 +83,7 @@ pub fn run() {
             admin::admin_invites,
             admin::admin_invite_create,
             admin::admin_stats,
+            admin::admin_metrics,
             admin::admin_audit,
             admin::admin_user_conversations,
             admin::admin_conversation_messages,

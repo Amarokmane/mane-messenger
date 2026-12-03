@@ -10,6 +10,7 @@ use mm_api::{
 };
 use tauri::State;
 
+use crate::api::{AdminMetricsResponse, Http};
 use crate::auth::AppError;
 use crate::commands::AppState;
 use crate::model::Items;
@@ -120,6 +121,16 @@ pub async fn admin_invite_create(
 pub async fn admin_stats(state: State<'_, AppState>) -> Result<AdminStats, AppError> {
     let client = state.client();
     client.admin_stats().await.map_err(AppError::from)
+}
+
+/// `GET /api/v1/admin/metrics?minutes=` → `{step_sec,items}`.
+#[tauri::command]
+pub async fn admin_metrics(
+    state: State<'_, AppState>,
+    minutes: Option<u32>,
+) -> Result<AdminMetricsResponse, AppError> {
+    let client = state.client();
+    Http::new().admin_metrics(&client, minutes).await
 }
 
 /// `GET /api/v1/admin/audit?before=&limit=` → `{items,has_more}`.
