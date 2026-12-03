@@ -32,6 +32,8 @@ pub struct Config {
     pub trust_proxy: bool,
     pub registration: RegistrationMode,
     pub signup_code: Option<String>,
+    /// Ключ Giphy API; без него GIF-эндпоинты отвечают `503`.
+    pub giphy_api_key: Option<String>,
     /// Размер бакета паддинга сообщений в байтах; `0` отключает паддинг.
     pub pad_bucket: usize,
 }
@@ -55,6 +57,7 @@ impl Config {
             trust_proxy: parse_bool("MM_TRUST_PROXY", false),
             registration: parse_registration(),
             signup_code: optional("MM_SIGNUP_CODE"),
+            giphy_api_key: optional("GIPHY_API_KEY"),
             pad_bucket: parse_pad_bucket(),
         }
     }

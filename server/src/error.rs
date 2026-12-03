@@ -283,6 +283,24 @@ impl AppError {
         )
     }
 
+    pub fn gif_unavailable(request_id: RequestId) -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gif_unavailable",
+            "gif service unavailable",
+            request_id,
+        )
+    }
+
+    pub fn gif_upstream(request_id: RequestId) -> Self {
+        Self::new(
+            StatusCode::BAD_GATEWAY,
+            "gif_upstream",
+            "gif upstream failed",
+            request_id,
+        )
+    }
+
     pub fn busy(request_id: RequestId) -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,

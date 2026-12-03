@@ -21,6 +21,15 @@ export interface UserDto {
   last_seen: number | null;
 }
 
+/** Контракт §5 «GIF»: результат поиска Giphy. */
+export interface GifDto {
+  id: string;
+  title: string;
+  preview_url: string;
+  width: number;
+  height: number;
+}
+
 export interface AttachmentDto {
   id: string;
   name: string;

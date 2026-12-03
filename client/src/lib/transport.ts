@@ -5,6 +5,7 @@ import type {
   ConnectionState,
   ContactCode,
   ConversationDto,
+  GifDto,
   MessageDto,
   MessagePage,
   Appearance,
@@ -58,6 +59,24 @@ export interface AuthRegisterInput {
 export interface ProfileUpdate {
   displayName?: string;
   username?: string;
+}
+
+/**
+ * Превью GIF в памяти: повторный показ того же id не ходит в сеть.
+ * Значение — промис, чтобы параллельные плитки не дублировали запрос.
+ */
+const gifPreviewCache = new Map<string, Promise<string>>();
+
+function cachedGifPreview(id: string, load: () => Promise<string>): Promise<string> {
+  const cached = gifPreviewCache.get(id);
+  if (cached) return cached;
+
+  const pending = load();
+  gifPreviewCache.set(id, pending);
+  pending.catch(() => {
+    if (gifPreviewCache.get(id) === pending) gifPreviewCache.delete(id);
+  });
+  return pending;
 }
 
 /** Контракт §6 / SPEC-FILES §5: вложение в ответе `complete` и в сообщении. */
@@ -118,6 +137,13 @@ export interface Transport {
   attachmentSave(sha: string, name: string): Promise<string | null>;
   blobUrl(sha: string): string | Promise<string | null>;
   thumbUrl(sha: string): string | Promise<string | null>;
+
+  // gifs (контракт §5 «GIF»)
+  gifsSearch(query: string, limit?: number): Promise<GifDto[]>;
+  gifToAttachment(id: string): Promise<AttachmentDto>;
+  /** Превью: в браузере object URL, в Tauri — `data:` URL из Rust. */
+  gifPreview(id: string): Promise<string>;
+
   searchUsers(query: string): Promise<UserDto[]>;
   createContactCode(): Promise<ContactCode>;
   resolveContactCode(code: string): Promise<UserDto>;
@@ -502,6 +528,26 @@ class TauriTransport implements Transport {
     } catch {
       return this.blobUrl(sha);
     }
+  }
+
+  async gifsSearch(query: string, limit = 24): Promise<GifDto[]> {
+    const raw = await invoke<GifDto[] | ItemsResponse<GifDto>>('gifs_search', {
+      query,
+      limit,
+    });
+    return itemsOf(raw);
+  }
+
+  async gifToAttachment(id: string): Promise<AttachmentDto> {
+    const raw = await invoke<AttachmentDto | { attachment: AttachmentDto }>(
+      'gif_attachment',
+      { id },
+    );
+    return withSha(unwrap<AttachmentDto>(raw, 'attachment'));
+  }
+
+  gifPreview(id: string): Promise<string> {
+    return cachedGifPreview(id, () => invoke<string>('gif_preview', { id }));
   }
 
   async searchUsers(query: string): Promise<UserDto[]> {

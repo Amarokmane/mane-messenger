@@ -29,7 +29,7 @@ use crate::{
     auth, backgrounds, chat,
     config::Config,
     error::{AppError, RequestId},
-    files,
+    files, gifs,
     ratelimit::RateLimiter,
     users,
     ws::{self, Hub},
@@ -63,6 +63,10 @@ pub struct AppState {
     pub metrics: Arc<crate::metrics::MetricsHistory>,
     /// Каталоги блобов, превью и незавершённых загрузок.
     pub storage: files::Storage,
+    /// Кэш выдачи Giphy на 5 минут.
+    pub gif_cache: Arc<gifs::GifCache>,
+    /// Клиент исходящих запросов к Giphy.
+    pub http: reqwest::Client,
     /// Каталог собранного SPA; `None` — статика выключена.
     pub static_dir: Option<std::path::PathBuf>,
     /// Момент старта процесса для `admin.stats`.
@@ -81,6 +85,12 @@ impl AppState {
             .create_dirs()
             .map_err(|err| format!("cannot create storage directories: {err}"))?;
 
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .user_agent("mm-server/gif")
+            .build()
+            .map_err(|err| format!("cannot create http client: {err}"))?;
+
         Ok(Self {
             pool,
             config: Arc::new(config),
@@ -93,6 +103,8 @@ impl AppState {
             hub: Arc::new(Hub::new()),
             metrics: Arc::new(crate::metrics::MetricsHistory::new()),
             storage,
+            gif_cache: Arc::new(gifs::GifCache::new()),
+            http,
             static_dir: static_dir_from_env(),
             started_at: Instant::now(),
         })
@@ -215,6 +227,7 @@ fn router_with_state(state: AppState) -> Router {
         .merge(chat::routes())
         .merge(users::routes())
         .merge(backgrounds::routes())
+        .merge(gifs::routes())
         .merge(admin::routes())
         .merge(ws::routes())
         .layer(middleware::from_fn_with_state(

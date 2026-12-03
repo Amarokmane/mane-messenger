@@ -120,6 +120,18 @@ impl Storage {
         let _ = tokio::fs::remove_file(self.thumb_path(sha)).await;
     }
 
+    /// Пишет блоб из памяти; существующий файл не перезаписывается.
+    pub(crate) async fn write_blob(&self, sha: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let path = self.blob_path(sha);
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            return Ok(());
+        }
+        tokio::fs::write(&path, bytes).await
+    }
+
     /// Удаляет `.part` незавершённой загрузки; отсутствие файла не ошибка.
     pub(crate) async fn remove_upload_part(&self, upload_id: &str) {
         let _ = tokio::fs::remove_file(self.part_path(upload_id)).await;

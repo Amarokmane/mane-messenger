@@ -8,7 +8,7 @@ use std::time::Duration;
 use mm_api::{AuthConfig, AvatarResponse, Client, User};
 use tauri::{AppHandle, Emitter, State};
 
-use crate::api::Http;
+use crate::api::{GifDto, Http};
 use crate::auth::{self, AppError};
 use crate::model::{
     ContactCode, Conversation, Items, Message, MessagePage, MessageStatus, Session, StreamState,
@@ -358,6 +358,37 @@ pub async fn background_url(
 ) -> Result<String, AppError> {
     let client = state.client();
     state.http.background_url(&client, &id).await
+}
+
+/// `GET /api/v1/gifs/search` — поиск GIF (контракт §5 «GIF»).
+#[tauri::command]
+pub async fn gifs_search(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<u32>,
+) -> Result<Vec<GifDto>, AppError> {
+    let client = state.client();
+    state.http.gifs_search(&client, &query, limit).await
+}
+
+/// `POST /api/v1/gifs` — скачать GIF и получить непривязанное вложение.
+#[tauri::command]
+pub async fn gif_attachment(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<crate::model::Attachment, AppError> {
+    let client = state.client();
+    state.http.gif_attachment(&client, &id).await
+}
+
+/// Превью GIF как `data:` URL: webview не ходит на сервер сам.
+#[tauri::command]
+pub async fn gif_preview(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<String, AppError> {
+    let client = state.client();
+    state.http.gif_preview(&client, &id).await
 }
 
 // ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@ mod config;
 mod db;
 mod error;
 mod files;
+mod gifs;
 mod http;
 mod metrics;
 mod ratelimit;

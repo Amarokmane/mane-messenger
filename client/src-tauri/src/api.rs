@@ -14,18 +14,21 @@ use base64::Engine as _;
 use mm_api::{Client, SESSION_COOKIE};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::AppError;
 use crate::model::{
-    ContactCode, Conversation, Items, Message, MessagePage, PublicUserEnvelope, Session, UserPublic,
+    Attachment, ContactCode, Conversation, Items, Message, MessagePage, PublicUserEnvelope,
+    Session, UserPublic,
 };
 
 /// Таймаут одного запроса: UI не должен ждать дольше.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 /// Таймаут установки соединения.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Контракт §5: превью GIF сервер отдаёт не больше 2 МиБ.
+const GIF_PREVIEW_LIMIT: usize = 2 * 1024 * 1024;
 
 /// Ответ отправки: `{message, messages}`. Наружу отдаём всю пачку.
 #[derive(Deserialize)]
@@ -49,6 +52,25 @@ impl MessageEnvelope {
             )),
         }
     }
+}
+
+/// GIF из поиска Giphy (контракт §5 «GIF»).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GifDto {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    pub preview_url: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+}
+
+/// `POST /api/v1/gifs` → `{attachment}`.
+#[derive(Deserialize)]
+struct AttachmentEnvelope {
+    attachment: Attachment,
 }
 
 /// Один сэмпл истории нагрузки (`GET /api/v1/admin/metrics`).
@@ -427,6 +449,48 @@ impl Http {
         Ok(format!("data:{content_type};base64,{encoded}"))
     }
 
+    // --- GIF (контракт §5 «GIF») --------------------------------------------
+
+    /// `GET /api/v1/gifs/search?q=&limit=` → `{items:[gif]}`.
+    pub async fn gifs_search(
+        &self,
+        client: &Client,
+        query: &str,
+        limit: Option<u32>,
+    ) -> Result<Vec<GifDto>, AppError> {
+        let limit = limit.unwrap_or(24).clamp(1, 50).to_string();
+        let page: Items<GifDto> = self
+            .get_json(
+                client,
+                "/api/v1/gifs/search",
+                &[("q", query.to_string()), ("limit", limit)],
+            )
+            .await?;
+        Ok(page.items)
+    }
+
+    /// `POST /api/v1/gifs` `{id}` → непривязанное вложение.
+    pub async fn gif_attachment(
+        &self,
+        client: &Client,
+        id: &str,
+    ) -> Result<Attachment, AppError> {
+        let envelope: AttachmentEnvelope = self
+            .post_json(client, "/api/v1/gifs", Some(json!({ "id": id })))
+            .await?;
+        Ok(envelope.attachment)
+    }
+
+    /// Превью GIF → `data:` URL; не больше 2 МиБ.
+    pub async fn gif_preview(&self, client: &Client, id: &str) -> Result<String, AppError> {
+        let path = format!("/api/v1/gifs/{}/preview", encode_segment(id));
+        let (content_type, bytes) = self
+            .get_raw_capped(client, &path, GIF_PREVIEW_LIMIT)
+            .await?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok(format!("data:{content_type};base64,{encoded}"))
+    }
+
     /// `GET /api/v1/admin/metrics?minutes=` → `{step_sec,items}`.
     pub async fn admin_metrics(
         &self,
@@ -447,6 +511,16 @@ impl Http {
         client: &Client,
         path: &str,
     ) -> Result<(String, Vec<u8>), AppError> {
+        self.get_raw_capped(client, path, usize::MAX).await
+    }
+
+    /// Сырой GET с потолком размера: лишние байты не попадут в память.
+    async fn get_raw_capped(
+        &self,
+        client: &Client,
+        path: &str,
+        limit: usize,
+    ) -> Result<(String, Vec<u8>), AppError> {
         let url = format!("{}{}", client.base_url(), path);
         let mut request = self.http.get(url);
 
@@ -454,7 +528,7 @@ impl Http {
             request = request.header(reqwest::header::COOKIE, format!("{SESSION_COOKIE}={token}"));
         }
 
-        let response = request.send().await.map_err(|err| {
+        let mut response = request.send().await.map_err(|err| {
             if err.is_timeout() {
                 AppError::network("Сервер не ответил вовремя")
             } else {
@@ -469,16 +543,40 @@ impl Http {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_string();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|err| AppError::network(format!("Не удалось прочитать ответ: {err}")))?;
 
         if !status.is_success() {
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|err| AppError::network(format!("Не удалось прочитать ответ: {err}")))?;
             return Err(decode_error(status, &bytes));
         }
 
-        Ok((content_type, bytes.to_vec()))
+        if let Some(length) = response.content_length()
+            && length > limit as u64
+        {
+            return Err(AppError::new(
+                "payload_too_large",
+                "Ответ больше допустимого размера",
+            ));
+        }
+
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| AppError::network(format!("Не удалось прочитать ответ: {err}")))?
+        {
+            if bytes.len() + chunk.len() > limit {
+                return Err(AppError::new(
+                    "payload_too_large",
+                    "Ответ больше допустимого размера",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        Ok((content_type, bytes))
     }
 }
 

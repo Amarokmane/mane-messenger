@@ -5,6 +5,7 @@ import type {
   ConnectionState,
   ContactCode,
   ConversationDto,
+  GifDto,
   MessageDto,
   MessagePage,
   StreamEvent,
@@ -200,6 +201,9 @@ async function safeText(response: Response): Promise<string> {
 }
 
 const FALLBACK_CHUNK = 4 * 1024 * 1024;
+
+/** Превью GIF в памяти: один id — один object URL за сессию. */
+const gifPreviewCache = new Map<string, Promise<string>>();
 
 /** Сервер отдаёт `blob_sha`; UI адресует файл по `sha`. */
 function withSha(raw: AttachmentDto): AttachmentDto {
@@ -671,6 +675,56 @@ export class WebTransport implements Transport {
 
   thumbUrl(sha: string): string {
     return `/api/v1/thumbs/${encodeURIComponent(sha)}`;
+  }
+
+  async gifsSearch(query: string, limit = 24): Promise<GifDto[]> {
+    const raw = await this.request<{ items?: GifDto[] } | GifDto[]>(
+      'GET',
+      '/api/v1/gifs/search',
+      { query: { q: query, limit } },
+    );
+    return itemsOf(raw);
+  }
+
+  async gifToAttachment(id: string): Promise<AttachmentDto> {
+    const raw = await this.request<AttachmentDto | { attachment?: AttachmentDto }>(
+      'POST',
+      '/api/v1/gifs',
+      { body: { id } },
+    );
+    const attachment = withSha(unwrap<AttachmentDto>(raw, 'attachment'));
+    this.attachmentMimes.set(attachment.id, attachment.mime);
+    return attachment;
+  }
+
+  gifPreview(id: string): Promise<string> {
+    const cached = gifPreviewCache.get(id);
+    if (cached) return cached;
+
+    const pending = (async () => {
+      let response: Response;
+
+      try {
+        response = await fetch(`/api/v1/gifs/${encodeURIComponent(id)}/preview`, {
+          credentials: 'include',
+        });
+      } catch {
+        throw new IpcError('local.network', 'Нет связи с сервером');
+      }
+
+      if (!response.ok) {
+        throw toIpcError(response.status, await safeText(response));
+      }
+
+      const blob = await response.blob();
+      return URL.createObjectURL(blob);
+    })();
+
+    gifPreviewCache.set(id, pending);
+    pending.catch(() => {
+      if (gifPreviewCache.get(id) === pending) gifPreviewCache.delete(id);
+    });
+    return pending;
   }
 
   async searchUsers(query: string): Promise<UserDto[]> {

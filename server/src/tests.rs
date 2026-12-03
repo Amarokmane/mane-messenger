@@ -37,6 +37,9 @@ use crate::{
 const INVITE: &str = "7K3M9QX2AB4C";
 const PASSWORD: &str = "0123456789";
 
+/// Минимальный GIF89a 1×1.
+const MINIMAL_GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+
 struct TestServer {
     app: Router,
     pool: SqlitePool,
@@ -45,12 +48,12 @@ struct TestServer {
 }
 
 async fn setup(registration: RegistrationMode, signup_code: Option<&str>) -> TestServer {
-    setup_inner(registration, signup_code, None, 4096).await
+    setup_inner(registration, signup_code, None, 4096, None).await
 }
 
 /// Сервер с заданным размером бакета паддинга (`0` — выключен).
 async fn setup_pad(bucket: usize) -> TestServer {
-    setup_inner(RegistrationMode::Open, None, None, bucket).await
+    setup_inner(RegistrationMode::Open, None, None, bucket, None).await
 }
 
 async fn setup_static() -> TestServer {
@@ -60,7 +63,19 @@ async fn setup_static() -> TestServer {
         "<!doctype html><html><body>mm-spa</body></html>",
     )
     .expect("index.html");
-    setup_inner(RegistrationMode::Open, None, Some(static_dir), 4096).await
+    setup_inner(RegistrationMode::Open, None, Some(static_dir), 4096, None).await
+}
+
+/// Сервер с заданным ключом Giphy (`None` — ключ не задан).
+async fn setup_gifs(giphy_api_key: Option<&str>) -> TestServer {
+    setup_inner(
+        RegistrationMode::Open,
+        None,
+        None,
+        4096,
+        giphy_api_key.map(str::to_string),
+    )
+    .await
 }
 
 async fn setup_inner(
@@ -68,6 +83,7 @@ async fn setup_inner(
     signup_code: Option<&str>,
     static_dir: Option<TempDir>,
     pad_bucket: usize,
+    giphy_api_key: Option<String>,
 ) -> TestServer {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("mm.db");
@@ -83,6 +99,7 @@ async fn setup_inner(
         trust_proxy: false,
         registration,
         signup_code: signup_code.map(str::to_string),
+        giphy_api_key,
         pad_bucket,
     };
     let app = http::router_with_static(
@@ -4648,4 +4665,187 @@ fn metrics_ring_caps_at_capacity() {
     assert_eq!(items.len(), 180);
     assert_eq!(items.first().expect("first").ts, 20);
     assert_eq!(items.last().expect("last").ts, 199);
+}
+
+// --- GIF ---
+
+#[tokio::test]
+async fn gif_endpoints_are_unavailable_without_key() {
+    let server = setup_gifs(None).await;
+    let (_, cookie) = new_user(&server, "gif@b.c", Some(INVITE)).await;
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/gifs/search?q=cat&limit=5",
+            None,
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code(&body), "gif_unavailable");
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/gifs/abcde/preview",
+            None,
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code(&body), "gif_unavailable");
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/gifs",
+            Some(json!({ "id": "abcde" })),
+            Some(&cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code(&body), "gif_unavailable");
+}
+
+#[tokio::test]
+async fn gif_requests_validate_limit_and_id() {
+    let server = setup_gifs(None).await;
+    let (_, cookie) = new_user(&server, "gif@b.c", Some(INVITE)).await;
+
+    for uri in [
+        "/api/v1/gifs/search?limit=0",
+        "/api/v1/gifs/search?limit=51",
+        "/api/v1/gifs/search?limit=abc",
+    ] {
+        let (status, _, body) = send(
+            &server.app,
+            request(Method::GET, uri, None, Some(&cookie), false),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(error_code(&body), "validation_failed", "{uri}");
+    }
+
+    for uri in ["/api/v1/gifs/abc/preview", "/api/v1/gifs/abc$de/preview"] {
+        let (status, _, body) = send(
+            &server.app,
+            request(Method::GET, uri, None, Some(&cookie), false),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(error_code(&body), "validation_failed", "{uri}");
+    }
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/gifs",
+            Some(json!({ "id": "abc" })),
+            Some(&cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "validation_failed");
+}
+
+#[tokio::test]
+async fn gif_preview_reports_upstream_failure() {
+    let server = setup_gifs(Some("test-key")).await;
+    let (_, cookie) = new_user(&server, "gif@b.c", Some(INVITE)).await;
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/gifs/zzzzzzzzzz/preview",
+            None,
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(error_code(&body), "gif_upstream");
+}
+
+#[derive(sqlx::FromRow)]
+struct AttachmentProbe {
+    message_id: Option<String>,
+    owner_id: String,
+    name: String,
+    mime: String,
+    kind: String,
+    size: i64,
+    width: Option<i64>,
+    height: Option<i64>,
+}
+
+#[tokio::test]
+async fn gif_attachment_is_saved_as_unbound_image() {
+    let server = setup_gifs(None).await;
+    let (owner, _) = new_user(&server, "gif@b.c", Some(INVITE)).await;
+    let storage = crate::files::Storage::from_db_path(&server._dir.path().join("mm.db"));
+
+    let attachment = crate::gifs::save_gif_attachment(
+        &server.pool,
+        &storage,
+        &owner,
+        "abcde",
+        MINIMAL_GIF,
+        &crate::error::RequestId::new(),
+    )
+    .await
+    .expect("saved gif attachment");
+
+    let value = serde_json::to_value(&attachment).expect("serialize");
+    assert_eq!(value["name"], "abcde.gif");
+    assert_eq!(value["mime"], "image/gif");
+    assert_eq!(value["kind"], "image");
+    assert_eq!(value["width"], 1);
+    assert_eq!(value["height"], 1);
+    assert_eq!(value["size"], MINIMAL_GIF.len());
+    assert_eq!(value["expired"], false);
+    assert!(value["thumb"].is_null());
+
+    let row: AttachmentProbe = sqlx::query_as(
+        "SELECT message_id, owner_id, name, mime, kind, size, width, height \
+         FROM attachments WHERE id = ?",
+    )
+    .bind(value["id"].as_str().expect("id"))
+    .fetch_one(&server.pool)
+    .await
+    .expect("attachment row");
+    assert_eq!(row.message_id, None, "gif attachment is unbound");
+    assert_eq!(row.owner_id, owner);
+    assert_eq!(row.name, "abcde.gif");
+    assert_eq!(row.mime, "image/gif");
+    assert_eq!(row.kind, "image");
+    assert_eq!(row.size, MINIMAL_GIF.len() as i64);
+    assert_eq!(row.width, Some(1));
+    assert_eq!(row.height, Some(1));
+
+    let sha = value["blob_sha"].as_str().expect("blob sha").to_string();
+    let blob: (i64, String) = sqlx::query_as("SELECT size, mime FROM blobs WHERE sha256 = ?")
+        .bind(&sha)
+        .fetch_one(&server.pool)
+        .await
+        .expect("blob row");
+    assert_eq!(blob.0, MINIMAL_GIF.len() as i64);
+    assert_eq!(blob.1, "image/gif");
+
+    let path = server._dir.path().join("blobs").join(&sha[..2]).join(&sha);
+    assert!(path.exists(), "blob file written to disk");
 }

@@ -964,6 +964,7 @@ mod tests {
             trust_proxy: false,
             registration: RegistrationMode::Open,
             signup_code: None,
+            giphy_api_key: None,
             pad_bucket: 4096,
         };
         let app = http::router(pool.clone(), config).await.expect("router");
