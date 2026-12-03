@@ -62,7 +62,7 @@
   let pickerTab = $state<'emoji' | 'gif'>('emoji');
   let emojiButton = $state<HTMLButtonElement | null>(null);
   let pickerPop = $state<HTMLDivElement | null>(null);
-  let pickerPos = $state({ left: 8, bottom: 80, width: 360, maxHeight: 440 });
+  let pickerPos = $state({ left: 8, bottom: 80, width: 360, height: 440 });
 
   let keySeq = 0;
   let queueBusy = false;
@@ -204,7 +204,9 @@
     const bottom = Math.min(window.innerHeight - margin, window.innerHeight - rect.top + 8);
     const maxHeight = Math.max(160, Math.min(440, rect.top - margin * 2));
 
-    pickerPos = { left, bottom, width, maxHeight };
+    // Явная высота, а не max-height: иначе внутренние height:100% не сжимаются
+    // и списки эмодзи/GIF не получают собственную прокрутку.
+    pickerPos = { left, bottom, width, height: maxHeight };
   }
 
   function closePicker(): void {
@@ -579,7 +581,7 @@
       style:left={`${pickerPos.left}px`}
       style:bottom={`${pickerPos.bottom}px`}
       style:width={`${pickerPos.width}px`}
-      style:max-height={`${pickerPos.maxHeight}px`}
+      style:height={`${pickerPos.height}px`}
     >
       <div class="picker-tabs" role="tablist" aria-label="Вкладка пикера">
         <button
@@ -935,6 +937,7 @@
     display: flex;
     flex: 1;
     min-height: 0;
+    overflow: hidden;
   }
 
   .picker-body > :global(*) {
