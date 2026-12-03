@@ -382,16 +382,20 @@
     flex-direction: column;
     gap: 6px;
     padding: 6px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
+    border: 1px solid color-mix(in srgb, var(--border) 80%, var(--surface));
+    border-radius: var(--radius-card);
     background: var(--surface);
     color: var(--text);
     text-align: left;
-    transition: border-color var(--t) var(--ease), background var(--t) var(--ease);
+    transition:
+      border-color var(--t) var(--ease),
+      background-color var(--t) var(--ease);
   }
 
-  .preset:hover {
-    background: var(--surface-2);
+  @media (hover: hover) {
+    .preset:hover {
+      background: color-mix(in srgb, var(--text) 5%, var(--surface));
+    }
   }
 
   .preset.active {
@@ -486,15 +490,20 @@
     flex-direction: column;
     gap: 5px;
     padding: 5px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
+    border: 1px solid color-mix(in srgb, var(--border) 80%, var(--surface));
+    border-radius: var(--radius-card);
     background: var(--surface);
     color: var(--text);
     text-align: left;
+    transition:
+      border-color var(--t) var(--ease),
+      background-color var(--t) var(--ease);
   }
 
-  .bg-card:hover {
-    background: var(--surface-2);
+  @media (hover: hover) {
+    .bg-card:hover {
+      background: color-mix(in srgb, var(--text) 5%, var(--surface));
+    }
   }
 
   .bg-card.active {
@@ -530,23 +539,29 @@
 
   .action,
   .ghost {
-    min-height: 32px;
+    min-height: 34px;
     padding: 0 12px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
+    border: 1px solid color-mix(in srgb, var(--border) 82%, var(--surface));
+    border-radius: 9px;
     background: var(--surface-2);
     color: var(--text);
     font-size: 12px;
+    transition:
+      border-color var(--t) var(--ease),
+      background-color var(--t) var(--ease);
   }
 
-  .action:hover,
-  .ghost:hover {
-    border-color: var(--muted);
+  @media (hover: hover) {
+    .action:hover,
+    .ghost:hover {
+      border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+    }
   }
 
   .action.active {
-    border-color: var(--accent);
-    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+    background: color-mix(in srgb, var(--accent) 13%, var(--surface));
+    color: var(--text);
   }
 
   .action:disabled {

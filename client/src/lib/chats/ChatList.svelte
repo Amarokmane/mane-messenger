@@ -578,7 +578,7 @@
   }
 
   .folder-count {
-    color: var(--accent);
+    color: color-mix(in srgb, var(--accent) 76%, var(--text));
     font-size: 11px;
     font-weight: 600;
   }
@@ -680,16 +680,40 @@
     position: relative;
     display: flex;
     height: var(--row);
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 42%, transparent);
     color: var(--text);
     transition: background-color var(--t) var(--ease);
   }
 
-  .row:hover {
-    background: var(--surface-2);
+  .row::before {
+    position: absolute;
+    top: 10px;
+    bottom: 10px;
+    left: 0;
+    width: 3px;
+    border-radius: 0 3px 3px 0;
+    background: var(--accent);
+    content: '';
+    opacity: 0;
+    transform: scaleY(0.35);
+    transition:
+      opacity var(--t) var(--ease),
+      transform var(--t) var(--ease);
   }
 
   .row.active {
-    background: var(--surface-2);
+    background: color-mix(in srgb, var(--accent) 9%, var(--surface));
+  }
+
+  .row.active::before {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+
+  @media (hover: hover) {
+    .row:hover:not(.active) {
+      background: color-mix(in srgb, var(--text) 4%, var(--surface));
+    }
   }
 
   .row-main {
@@ -729,6 +753,10 @@
     white-space: nowrap;
   }
 
+  .row:has(.badge) .name {
+    font-weight: 600;
+  }
+
   .time {
     flex: none;
     color: var(--muted);
@@ -737,9 +765,11 @@
     transition: opacity var(--t) var(--ease);
   }
 
-  .row:hover .time,
-  .row:focus-within .time {
-    opacity: 0;
+  @media (hover: hover) {
+    .row:hover .time,
+    .row:focus-within .time {
+      opacity: 0;
+    }
   }
 
   .preview {
@@ -754,7 +784,7 @@
   }
 
   .preview.typing {
-    color: var(--accent);
+    color: color-mix(in srgb, var(--accent) 76%, var(--text));
   }
 
   .badge {
@@ -762,15 +792,16 @@
     flex: none;
     align-items: center;
     justify-content: center;
-    min-width: 20px;
-    height: 20px;
+    min-width: 19px;
+    height: 19px;
     padding: 0 6px;
     border-radius: 10px;
     background: var(--accent);
-    color: var(--bg);
-    font-size: 12px;
+    color: var(--accent-text);
+    font-size: 11px;
     font-weight: 600;
     line-height: 1;
+    box-shadow: 0 0 0 2px var(--surface);
   }
 
   .more {
@@ -812,17 +843,18 @@
     z-index: 50;
     display: flex;
     flex-direction: column;
-    min-width: 160px;
-    padding: 4px;
+    min-width: 176px;
+    padding: 5px;
     border: 1px solid var(--border);
-    border-radius: var(--radius);
+    border-radius: var(--radius-card);
     background: var(--surface);
+    box-shadow: var(--shadow-menu);
   }
 
   .menu-item {
-    height: 32px;
+    height: 34px;
     padding: 0 10px;
-    border-radius: 6px;
+    border-radius: 8px;
     color: var(--text);
     font-size: 13px;
     font-weight: 500;
@@ -830,8 +862,10 @@
     transition: background-color var(--t) var(--ease);
   }
 
-  .menu-item:hover {
-    background: var(--surface-2);
+  @media (hover: hover) {
+    .menu-item:hover {
+      background: color-mix(in srgb, var(--text) 6%, var(--surface));
+    }
   }
 
   .menu-item.danger {

@@ -152,11 +152,11 @@
   .album {
     display: grid;
     grid-auto-rows: minmax(0, 1fr);
-    gap: 3px;
+    gap: 4px;
     width: 100%;
     max-height: 520px;
     overflow: hidden;
-    border-radius: 8px;
+    border-radius: var(--radius-album);
   }
 
   /* 2 — две колонки, один ряд. */
@@ -279,15 +279,29 @@
 
   .play {
     position: absolute;
+    top: 50%;
+    left: 50%;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 32px;
-    height: 32px;
+    width: 40px;
+    height: 40px;
+    border: 1px solid color-mix(in srgb, var(--text) 18%, transparent);
     border-radius: 999px;
-    background: color-mix(in srgb, var(--bg) 62%, transparent);
+    background: color-mix(in srgb, var(--bg) 55%, transparent);
+    -webkit-backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px);
     color: var(--text);
     pointer-events: none;
+    transform: translate(-50%, -50%);
+    transition: background-color var(--t) var(--ease);
+  }
+
+  @media (hover: hover) {
+    .tile:hover .play {
+      background: color-mix(in srgb, var(--accent) 62%, transparent);
+      color: var(--accent-text);
+    }
   }
 
   .more {

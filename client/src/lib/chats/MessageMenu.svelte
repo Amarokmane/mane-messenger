@@ -129,25 +129,28 @@
     display: flex;
     flex-direction: column;
     width: 190px;
-    padding: 4px;
+    padding: 5px;
     border: 1px solid var(--border);
-    border-radius: var(--radius);
+    border-radius: var(--radius-card);
     background: var(--surface);
-    box-shadow: 0 8px 24px color-mix(in srgb, var(--bg) 55%, transparent);
+    box-shadow: var(--shadow-menu);
   }
 
   .item {
-    height: 34px;
+    height: 36px;
     padding: 0 10px;
-    border-radius: 8px;
+    border-radius: 9px;
     color: var(--text);
     font-size: 13px;
+    font-weight: 500;
     text-align: left;
     transition: background-color var(--t) var(--ease);
   }
 
-  .item:hover:not(:disabled) {
-    background: var(--surface-2);
+  @media (hover: hover) {
+    .item:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--text) 6%, var(--surface));
+    }
   }
 
   .item:disabled {

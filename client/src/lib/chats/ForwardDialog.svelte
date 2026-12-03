@@ -62,7 +62,9 @@
     align-items: center;
     justify-content: center;
     padding: 16px;
-    background: color-mix(in srgb, var(--bg) 72%, transparent);
+    background: color-mix(in srgb, var(--bg) 66%, transparent);
+    -webkit-backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px);
   }
 
   .dialog {
@@ -73,8 +75,9 @@
     max-height: min(520px, calc(100vh - 48px));
     padding: 20px;
     border: 1px solid var(--border);
-    border-radius: var(--radius-card);
+    border-radius: var(--radius-panel);
     background: var(--surface);
+    box-shadow: var(--shadow-float);
   }
 
   h2 {
@@ -106,16 +109,18 @@
     align-items: center;
     gap: 10px;
     width: 100%;
-    height: 44px;
-    padding: 0 8px;
-    border-radius: 8px;
+    height: 46px;
+    padding: 0 10px;
+    border-radius: 10px;
     color: var(--text);
     text-align: left;
     transition: background-color var(--t) var(--ease);
   }
 
-  .peer:hover:not(:disabled) {
-    background: var(--surface-2);
+  @media (hover: hover) {
+    .peer:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--text) 6%, var(--surface));
+    }
   }
 
   .name {

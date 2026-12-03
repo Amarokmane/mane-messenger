@@ -328,13 +328,14 @@
   }
 
   .section {
-    padding: 16px 0 8px;
-    border-top: 1px solid var(--border);
+    padding: 16px 18px;
+    border: 1px solid color-mix(in srgb, var(--border) 80%, var(--surface));
+    border-radius: var(--radius-card);
+    background: var(--surface);
   }
 
-  .section:first-of-type {
-    border-top: 0;
-    padding-top: 0;
+  .section + .section {
+    margin-top: 10px;
   }
 
   .section-label {

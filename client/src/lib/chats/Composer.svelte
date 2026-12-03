@@ -386,9 +386,8 @@
 <style>
   .composer {
     flex: none;
-    padding: 8px 16px 10px;
-    border-top: 1px solid var(--border);
-    background: var(--surface);
+    padding: 8px 16px calc(12px + env(safe-area-inset-bottom));
+    background: transparent;
   }
 
   .reply {
@@ -396,10 +395,11 @@
     align-items: stretch;
     gap: 8px;
     margin-bottom: 8px;
-    padding: 6px 8px;
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    background: var(--surface-2);
+    padding: 7px 8px 7px 10px;
+    border: 1px solid color-mix(in srgb, var(--border) 82%, var(--surface));
+    border-radius: 12px;
+    background: var(--surface);
+    box-shadow: var(--shadow-float);
   }
 
   .reply-mark {
@@ -418,7 +418,7 @@
 
   .reply-name {
     overflow: hidden;
-    color: var(--accent);
+    color: color-mix(in srgb, var(--accent) 74%, var(--text));
     font-size: 12px;
     font-weight: 600;
     line-height: 1.3;
@@ -462,9 +462,10 @@
     gap: 6px;
     margin-bottom: 8px;
     padding: 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface-2);
+    border: 1px solid color-mix(in srgb, var(--border) 82%, var(--surface));
+    border-radius: 12px;
+    background: var(--surface);
+    box-shadow: var(--shadow-float);
   }
 
   .queue-head {
@@ -624,16 +625,22 @@
     display: flex;
     align-items: flex-end;
     gap: 4px;
-    min-height: 42px;
-    padding: 4px 4px 4px 4px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface-2);
-    transition: border-color var(--t) var(--ease);
+    min-height: 48px;
+    padding: 6px;
+    border: 1px solid color-mix(in srgb, var(--border) 82%, var(--surface));
+    border-radius: var(--radius-panel);
+    background: var(--surface);
+    box-shadow: var(--shadow-float);
+    transition:
+      border-color var(--t) var(--ease),
+      box-shadow var(--t) var(--ease);
   }
 
   .field:focus-within {
-    border-color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+    box-shadow:
+      var(--shadow-float),
+      0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
   }
 
   .picker {
@@ -645,10 +652,10 @@
     flex: none;
     align-items: center;
     justify-content: center;
-    width: 32px;
-    height: 32px;
+    width: 34px;
+    height: 34px;
     border: 1px solid transparent;
-    border-radius: 8px;
+    border-radius: 10px;
     background: transparent;
     color: var(--muted);
     transition:
@@ -656,9 +663,11 @@
       color var(--t) var(--ease);
   }
 
-  .icon-button:hover {
-    background: var(--surface);
-    color: var(--text);
+  @media (hover: hover) {
+    .icon-button:hover {
+      background: color-mix(in srgb, var(--text) 6%, transparent);
+      color: var(--text);
+    }
   }
 
   .icon-button:focus-visible {
@@ -694,15 +703,16 @@
     flex: none;
     align-items: center;
     justify-content: center;
-    width: 32px;
-    height: 32px;
+    width: 34px;
+    height: 34px;
     border: 1px solid transparent;
     border-radius: 999px;
     background: var(--accent);
-    color: var(--bg);
+    color: var(--accent-text);
     transition:
       background-color var(--t) var(--ease),
-      color var(--t) var(--ease);
+      color var(--t) var(--ease),
+      transform var(--t) var(--ease);
   }
 
   .send:disabled {
@@ -711,8 +721,22 @@
     color: var(--muted);
   }
 
-  .send:not(:disabled):hover {
-    filter: brightness(1.08);
+  @media (hover: hover) {
+    .send:not(:disabled):hover {
+      background: color-mix(in srgb, var(--accent) 88%, var(--text));
+    }
+  }
+
+  @media (pointer: coarse) {
+    .icon-button,
+    .send {
+      width: 44px;
+      height: 44px;
+    }
+
+    .field {
+      min-height: 56px;
+    }
   }
 
   .send:focus-visible {
@@ -725,5 +749,11 @@
     color: var(--muted);
     font-size: 11px;
     line-height: 16px;
+  }
+
+  @media (max-width: 640px) {
+    .composer {
+      padding: 6px 10px calc(10px + env(safe-area-inset-bottom));
+    }
   }
 </style>

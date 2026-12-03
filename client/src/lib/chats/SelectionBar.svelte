@@ -40,8 +40,10 @@
     gap: 12px;
     min-height: 44px;
     padding: 6px 16px;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface-2);
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+    background: color-mix(in srgb, var(--accent) 9%, var(--surface));
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
   }
 
   .count {
@@ -58,19 +60,23 @@
   }
 
   .action {
-    height: 30px;
-    padding: 0 10px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
+    height: 32px;
+    padding: 0 12px;
+    border: 1px solid color-mix(in srgb, var(--border) 82%, var(--surface));
+    border-radius: 9px;
     background: var(--surface);
     color: var(--text);
     font-size: 12px;
     font-weight: 500;
-    transition: border-color var(--t) var(--ease);
+    transition:
+      border-color var(--t) var(--ease),
+      background-color var(--t) var(--ease);
   }
 
-  .action:hover:not(:disabled) {
-    border-color: var(--muted);
+  @media (hover: hover) {
+    .action:hover:not(:disabled) {
+      border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+    }
   }
 
   .action:disabled {
@@ -82,5 +88,11 @@
     border-color: transparent;
     background: transparent;
     color: var(--muted);
+  }
+
+  @media (pointer: coarse) {
+    .action {
+      height: 40px;
+    }
   }
 </style>

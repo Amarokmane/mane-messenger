@@ -328,7 +328,7 @@
     border: 1px solid var(--border);
     border-radius: 6px;
     background: var(--surface);
-    color: var(--bg);
+    color: var(--accent-text);
   }
 
   .checkbox.on {
@@ -340,19 +340,26 @@
     display: flex;
     flex-direction: column;
     max-width: max(240px, 68%);
-    padding: 10px 14px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    border-bottom-left-radius: 4px;
-    background: var(--surface);
+    padding: 9px 13px;
+    border: 1px solid color-mix(in srgb, var(--border) 85%, var(--surface));
+    border-radius: var(--bubble-radius);
+    background: var(--surface-2);
     color: var(--text);
+    transition:
+      background-color var(--t) var(--ease),
+      border-color var(--t) var(--ease),
+      box-shadow var(--t) var(--ease);
   }
 
+  /* Свой пузырь: тон акцента поверх непрозрачной панели. */
   .bubble.own {
-    border-color: color-mix(in srgb, var(--accent) 20%, transparent);
-    border-bottom-right-radius: 4px;
-    border-bottom-left-radius: var(--radius);
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 24%, var(--surface));
+    background:
+      linear-gradient(
+        160deg,
+        color-mix(in srgb, var(--accent) 17%, var(--surface)),
+        color-mix(in srgb, var(--accent) 9%, var(--surface))
+      );
   }
 
   .bubble.album-2 {
@@ -370,6 +377,34 @@
 
   .bubble.deleted {
     background: var(--surface-2);
+  }
+
+  /* Мягкая подсветка только там, где есть курсор. */
+  @media (hover: hover) {
+    .row:hover .bubble {
+      border-color: color-mix(in srgb, var(--accent) 22%, var(--border));
+    }
+
+    .row.own:hover .bubble {
+      border-color: color-mix(in srgb, var(--accent) 38%, var(--surface));
+    }
+  }
+
+  /* Подряд идущие сообщения одного автора: внутренние углы меньше. */
+  :global(.row.own) + :global(.row.own) .bubble {
+    border-top-right-radius: var(--bubble-radius-inner);
+  }
+
+  :global(.row.own:has(+ .row.own)) .bubble {
+    border-bottom-right-radius: var(--bubble-radius-inner);
+  }
+
+  :global(.row:not(.own)) + :global(.row:not(.own)) .bubble {
+    border-top-left-radius: var(--bubble-radius-inner);
+  }
+
+  :global(.row:not(.own):has(+ .row:not(.own))) .bubble {
+    border-bottom-left-radius: var(--bubble-radius-inner);
   }
 
   .row.selected .bubble {
@@ -406,35 +441,58 @@
   }
 
   .forward-head {
+    position: relative;
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
     margin-bottom: 6px;
-    color: var(--muted);
-    font-size: 12px;
+    padding-left: 8px;
+    color: color-mix(in srgb, var(--text) 74%, var(--surface));
+    font-size: 11.5px;
     font-weight: 500;
-    line-height: 1.2;
+    line-height: 1.25;
+  }
+
+  .forward-head::before {
+    position: absolute;
+    top: 1px;
+    bottom: 1px;
+    left: 0;
+    width: 2px;
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--accent) 62%, transparent);
+    content: '';
   }
 
   .forward-head svg {
     flex: none;
+    opacity: 0.9;
   }
 
   .quote {
     display: flex;
-    gap: 8px;
+    gap: 7px;
     align-items: stretch;
     width: 100%;
-    margin-bottom: 6px;
-    padding: 0;
+    margin: 0 0 6px;
+    padding: 5px 8px 5px 0;
     border: 0;
-    background: transparent;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--text) 5%, transparent);
     text-align: left;
+    transition: background-color var(--t) var(--ease);
+  }
+
+  @media (hover: hover) {
+    .quote:hover {
+      background: color-mix(in srgb, var(--text) 8%, transparent);
+    }
   }
 
   .quote-mark {
     flex: none;
-    width: 3px;
+    width: 2px;
+    margin: 1px 0;
     border-radius: 2px;
     background: var(--accent);
   }
@@ -448,8 +506,8 @@
 
   .quote-name {
     overflow: hidden;
-    color: var(--accent);
-    font-size: 12px;
+    color: color-mix(in srgb, var(--accent) 74%, var(--text));
+    font-size: 11.5px;
     font-weight: 600;
     line-height: 1.3;
     text-overflow: ellipsis;
@@ -459,8 +517,8 @@
   .quote-text {
     display: -webkit-box;
     overflow: hidden;
-    color: var(--muted);
-    font-size: 12px;
+    color: color-mix(in srgb, var(--text) 74%, var(--surface));
+    font-size: 11.5px;
     line-height: 1.35;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 2;
@@ -494,7 +552,7 @@
   }
 
   .batch-author {
-    color: var(--accent);
+    color: color-mix(in srgb, var(--accent) 74%, var(--text));
     font-size: 12px;
     font-weight: 600;
     line-height: 1.3;
@@ -504,14 +562,26 @@
     display: flex;
     align-items: center;
     justify-content: flex-end;
-    gap: 4px;
-    margin-top: 2px;
+    gap: 5px;
+    margin-top: 3px;
   }
 
   .time {
-    color: var(--muted);
-    font-size: 11px;
+    color: color-mix(in srgb, var(--text) 74%, var(--surface));
+    font-size: 10.5px;
+    font-weight: 500;
     line-height: 1;
+    letter-spacing: 0.01em;
+  }
+
+  .row.own .time {
+    color: color-mix(in srgb, var(--text) 76%, var(--surface));
+  }
+
+  @media (max-width: 640px) {
+    .bubble {
+      max-width: 86%;
+    }
   }
 
   .more {

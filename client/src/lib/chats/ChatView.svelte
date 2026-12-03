@@ -648,8 +648,10 @@
     gap: 8px;
     height: var(--header);
     padding: 0 16px;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface);
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+    background: color-mix(in srgb, var(--surface) 84%, transparent);
+    -webkit-backdrop-filter: blur(14px) saturate(1.2);
+    backdrop-filter: blur(14px) saturate(1.2);
   }
 
   .back {
@@ -739,7 +741,7 @@
     display: flex;
     flex: 1;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
     min-height: 0;
     padding: 16px;
     overflow-x: hidden;
@@ -791,8 +793,31 @@
   .day::after {
     flex: 1;
     height: 1px;
-    background: var(--border);
+    background: color-mix(in srgb, var(--border) 78%, transparent);
     content: '';
+  }
+
+  .day span {
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--bg) 55%, transparent);
+  }
+
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .chat-head,
+    .profile-panel {
+      background: var(--surface);
+    }
+  }
+
+  @media (max-width: 640px) {
+    .messages {
+      padding: 12px 10px;
+    }
+
+    .chat-head {
+      padding: 0 10px;
+    }
   }
 
   .profile-panel {
@@ -807,7 +832,10 @@
     max-width: 100%;
     padding: 16px 20px 20px;
     border-left: 1px solid var(--border);
-    background: var(--surface);
+    background: color-mix(in srgb, var(--surface) 92%, transparent);
+    -webkit-backdrop-filter: blur(16px) saturate(1.15);
+    backdrop-filter: blur(16px) saturate(1.15);
+    box-shadow: var(--shadow-float);
     overflow-y: auto;
     pointer-events: none;
     transform: translateX(100%);
@@ -933,7 +961,7 @@
   .action.primary {
     border-color: var(--accent);
     background: var(--accent);
-    color: var(--bg);
+    color: var(--accent-text);
   }
 
   .action.primary:hover {
@@ -994,7 +1022,9 @@
     align-items: center;
     justify-content: center;
     padding: 16px;
-    background: color-mix(in srgb, var(--bg) 72%, transparent);
+    background: color-mix(in srgb, var(--bg) 66%, transparent);
+    -webkit-backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px);
   }
 
   .dialog {
@@ -1002,8 +1032,9 @@
     max-width: 100%;
     padding: 20px;
     border: 1px solid var(--border);
-    border-radius: var(--radius-card);
+    border-radius: var(--radius-panel);
     background: var(--surface);
+    box-shadow: var(--shadow-float);
   }
 
   .dialog h2 {
