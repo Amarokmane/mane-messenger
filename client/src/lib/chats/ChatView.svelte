@@ -550,6 +550,8 @@
         <h2>{chats.active.name}</h2>
         {#if chats.active.username}
           <p class="profile-handle">@{chats.active.username}</p>
+        {:else}
+          <p class="profile-handle unset">@ник не задан</p>
         {/if}
         <p class="profile-status">
           <span class="dot" class:online={chats.active.online} aria-hidden="true"></span>
@@ -924,6 +926,11 @@
     font-family: var(--mono);
     font-size: 13px;
     line-height: 1.3;
+  }
+
+  .profile-handle.unset {
+    font-family: inherit;
+    font-size: 12px;
   }
 
   .profile-status {

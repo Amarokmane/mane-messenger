@@ -29,6 +29,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Контракт §5: превью GIF сервер отдаёт не больше 2 МиБ.
 const GIF_PREVIEW_LIMIT: usize = 4 * 1024 * 1024;
+/// Ограничение на скачивание `og:image` для карточки ссылки в webview.
+const LINK_IMAGE_LIMIT: usize = 2 * 1024 * 1024;
 
 /// Ответ отправки: `{message, messages}`. Наружу отдаём всю пачку.
 #[derive(Deserialize)]
@@ -71,6 +73,21 @@ pub struct GifDto {
 #[derive(Deserialize)]
 struct AttachmentEnvelope {
     attachment: Attachment,
+}
+
+/// Превью внешней ссылки (контракт §5 «Превью ссылок»).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkPreviewDto {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub site_name: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<String>,
 }
 
 /// `GET /api/v1/push/config` (контракт §5 «Web Push»).
@@ -536,6 +553,82 @@ impl Http {
             .await?;
         let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
         Ok(format!("data:{content_type};base64,{encoded}"))
+    }
+
+    // --- превью ссылок (контракт §5 «Превью ссылок») ------------------------
+
+    /// `GET /api/v1/links/preview?url=`: 200 `{preview}` либо 204.
+    ///
+    /// `og:image` скачивается здесь и отдаётся `data:` URL: CSP webview не
+    /// разрешает произвольные внешние картинки.
+    pub async fn link_preview(
+        &self,
+        client: &Client,
+        url: &str,
+    ) -> Result<Option<LinkPreviewDto>, AppError> {
+        let value = self
+            .send(
+                client,
+                Method::GET,
+                "/api/v1/links/preview",
+                &[("url", url.to_string())],
+                None,
+            )
+            .await?;
+
+        if value.is_null() {
+            return Ok(None);
+        }
+
+        let payload = value.get("preview").cloned().unwrap_or(value);
+        if payload.is_null() {
+            return Ok(None);
+        }
+
+        let mut preview: LinkPreviewDto = serde_json::from_value(payload)
+            .map_err(|err| AppError::internal(format!("Некорректный ответ сервера: {err}")))?;
+
+        if let Some(image) = preview.image_url.take() {
+            preview.image_url = self.inline_image(&image).await;
+        }
+
+        Ok(Some(preview))
+    }
+
+    async fn inline_image(&self, url: &str) -> Option<String> {
+        let parsed = reqwest::Url::parse(url).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+
+        let response = self
+            .http
+            .get(parsed)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if !content_type.starts_with("image/") {
+            return None;
+        }
+
+        let bytes = response.bytes().await.ok()?;
+        if bytes.len() > LINK_IMAGE_LIMIT {
+            return None;
+        }
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Some(format!("data:{content_type};base64,{encoded}"))
     }
 
     /// `GET /api/v1/admin/metrics?minutes=` → `{step_sec,items}`.

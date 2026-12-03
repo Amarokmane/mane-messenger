@@ -55,6 +55,8 @@ pub fn run() {
             commands::gifs_search,
             commands::gif_attachment,
             commands::gif_preview,
+            commands::link_preview,
+            commands::open_url,
             commands::conversations_list,
             commands::conversation_open,
             commands::messages_page,

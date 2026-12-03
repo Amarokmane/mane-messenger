@@ -6,6 +6,7 @@ import type {
   ContactCode,
   ConversationDto,
   GifDto,
+  LinkPreviewDto,
   MessageDto,
   MessagePage,
   Appearance,
@@ -49,6 +50,9 @@ export interface PageOptions {
 
 /** Контракт §6: «у себя» скрывает только у текущего пользователя, «у всех» — у обоих. */
 export type DeleteScope = 'me' | 'all';
+
+/** Превью внешней ссылки (контракт §5 «Превью ссылок»). */
+export type LinkPreview = LinkPreviewDto;
 
 export interface AuthRegisterInput {
   email: string;
@@ -151,6 +155,12 @@ export interface Transport {
   gifToAttachment(id: string): Promise<AttachmentDto>;
   /** Превью: в браузере object URL, в Tauri — `data:` URL из Rust. */
   gifPreview(id: string): Promise<string>;
+
+  // links (контракт §5 «Превью ссылок»)
+  /** Браузер — новая вкладка, Tauri — системный браузер. */
+  openUrl(url: string): Promise<void>;
+  /** `null` — сервер не нашёл превью (204) или запрос не удался. */
+  linkPreview(url: string): Promise<LinkPreview | null>;
 
   searchUsers(query: string): Promise<UserDto[]>;
   createContactCode(): Promise<ContactCode>;
@@ -585,6 +595,19 @@ class TauriTransport implements Transport {
 
   gifPreview(id: string): Promise<string> {
     return cachedGifPreview(id, () => invoke<string>('gif_preview', { id }));
+  }
+
+  async openUrl(url: string): Promise<void> {
+    await invoke<void>('open_url', { url });
+  }
+
+  async linkPreview(url: string): Promise<LinkPreview | null> {
+    const raw = await invoke<LinkPreview | { preview: LinkPreview | null } | null>(
+      'link_preview',
+      { url },
+    );
+    if (!raw) return null;
+    return unwrap<LinkPreview | null>(raw, 'preview') ?? null;
   }
 
   async searchUsers(query: string): Promise<UserDto[]> {

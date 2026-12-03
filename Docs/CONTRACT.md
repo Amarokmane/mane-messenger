@@ -107,6 +107,7 @@ CORS не включается нигде: браузер ходит тольк�
 | GET | `/api/v1/gifs/search` | `?q=&limit=24` → 200 `{items:[gif]}` |
 | GET | `/api/v1/gifs/{id}/preview` | прокси превью Giphy, `image/gif` |
 | POST | `/api/v1/gifs` | `{id}` → 201 `{attachment}` |
+| GET | `/api/v1/links/preview` | `?url=` → 200 `{preview}` или 204 |
 | GET | `/api/v1/push/config` | → 200 `{enabled,public_key}` |
 | POST | `/api/v1/push/subscribe` | `{endpoint,p256dh,auth,ua?}` → 204 |
 | POST | `/api/v1/push/unsubscribe` | `{endpoint}` → 204 |
@@ -224,6 +225,19 @@ push payload      { "title":"Аня", "body":"привет", "conversation_id":"
 - Шифрование — RFC 8291 (`aes128gcm`), авторизация — RFC 8292 (VAPID, ES256, `sub` из `MM_VAPID_SUBJECT`). Ключи VAPID генерируются командой `mm-server vapid` и хранятся только в `.env`.
 - Service worker `sw.js` показывает уведомление, только если нет видимого окна клиента; клик открывает/фокусирует приложение на беседе.
 - Web Push только в веб-клиенте и PWA; в desktop уведомления нативные.
+
+### Превью ссылок
+
+```
+link_preview { "url":"https://youtube.com/watch?v=…", "site_name":"YouTube",
+               "title":"…", "description":"…", "image_url":"https://…"|null }
+```
+
+- `GET /api/v1/links/preview?url=<https-ссылка>` → 200 `{"preview":link_preview}`; если страница недоступна, не HTML или без метаданных → 204. Невалидная/непубличная ссылка → 400 `validation_failed`.
+- Только `http`/`https`. Хост резолвится, приватные/loopback/link-local/multicast адреса запрещены (SSRF). Редиректы — максимум 2, каждый с повторной проверкой адреса.
+- Ограничения: таймаут 5 с, тело до 512 КиБ, `Content-Type: text/html`. Извлекаются `og:title`, `og:description`, `og:site_name`, `og:image`, `twitter:*`, `<title>`; относительные `og:image` приводятся к абсолютному.
+- Кэш в памяти 1 час (до 256 записей), ключ — нормализованный URL.
+- Клиент показывает первую ссылку в сообщении карточкой (сайт, заголовок, описание, картинка), а сами ссылки — акцентным цветом темы и кликабельными. В desktop ссылка открывается системным браузером.
 
 ## 6. Форматы объектов
 

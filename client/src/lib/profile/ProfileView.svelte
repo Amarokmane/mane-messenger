@@ -55,6 +55,7 @@
   let username = $state('');
   let usernameBusy = $state(false);
   let usernameError = $state<string | null>(null);
+  let nickEditing = $state(false);
 
   let displayName = $state('');
   let displayNameError = $state<string | null>(null);
@@ -66,7 +67,6 @@
   );
 
   const usernameNormalized = $derived(username.trim().replace(/^@/, '').toLowerCase());
-  const usernameChanged = $derived(usernameNormalized !== (user?.username ?? ''));
   const usernameValid = $derived(/^[a-z0-9_]{3,24}$/.test(usernameNormalized));
 
   $effect(() => {
@@ -74,42 +74,94 @@
     displayName = user?.display_name ?? '';
   });
 
-  async function saveProfile(): Promise<void> {
+  async function saveDisplayName(): Promise<void> {
     if (usernameBusy) return;
-    usernameError = null;
     displayNameError = null;
 
-    if (displayNameChanged && !displayNameValid) {
+    if (!displayNameValid) {
       displayNameError = '1–64 символа';
       return;
     }
-    if (usernameChanged && !usernameValid) {
-      usernameError = '3–24 символа: латиница, цифры, подчёркивание';
-      return;
-    }
-    if (!displayNameChanged && !usernameChanged) return;
+    if (!displayNameChanged) return;
 
+    const previous = auth.user;
     usernameBusy = true;
 
     try {
-      const updated = await transport.updateMe({
-        displayName: displayNameChanged ? displayNameTrimmed : undefined,
-        username: usernameChanged ? usernameNormalized : undefined,
-      });
+      const updated = await transport.updateMe({ displayName: displayNameTrimmed });
+      // Сервер мог не вернуть ник — прежнее значение не теряем.
+      auth.user = { ...updated, username: updated.username ?? previous?.username ?? null };
+      displayName = updated.display_name;
+      showToast('Имя сохранено');
+    } catch (error) {
+      const body = toAppError(error);
+
+      if (body.code === 'validation_failed') {
+        displayNameError = '1–64 символа';
+      } else {
+        displayNameError = errorText(body);
+      }
+    } finally {
+      usernameBusy = false;
+    }
+  }
+
+  function openNickEditor(): void {
+    username = nick;
+    usernameError = null;
+    nickEditing = true;
+  }
+
+  function cancelNickEditor(): void {
+    username = nick;
+    usernameError = null;
+    nickEditing = false;
+  }
+
+  async function saveNick(): Promise<void> {
+    if (usernameBusy) return;
+    usernameError = null;
+
+    if (!usernameValid) {
+      usernameError = '3–24 символа: латиница, цифры, подчёркивание';
+      return;
+    }
+    if (usernameNormalized === nick) {
+      nickEditing = false;
+      return;
+    }
+
+    const previous = auth.user;
+    usernameBusy = true;
+
+    try {
+      const updated = await transport.updateMe({ username: usernameNormalized });
+
+      if (!updated.username) {
+        // Контракт: пустой ник — не подтверждение смены. Не очищаем поле.
+        auth.user = { ...updated, username: previous?.username ?? null };
+        username = nick;
+        usernameError = 'Сервер не сохранил ник — попробуйте ещё раз';
+        showToast('Сервер не сохранил ник — попробуйте ещё раз');
+        return;
+      }
+
       auth.user = updated;
       displayName = updated.display_name;
-      username = updated.username ?? '';
-      showToast('Профиль сохранён');
+      username = updated.username;
+      nickEditing = false;
+      showToast('Ник сохранён');
     } catch (error) {
       const body = toAppError(error);
 
       if (body.code === 'username_taken') {
         usernameError = 'Этот ник уже занят';
+        showToast('Этот ник уже занят');
       } else if (body.code === 'validation_failed') {
-        if (displayNameChanged) displayNameError = '1–64 символа';
-        if (usernameChanged) usernameError = '3–24 символа: латиница, цифры, подчёркивание';
+        usernameError = '3–24 символа: латиница, цифры, подчёркивание';
       } else {
-        displayNameError = errorText(body);
+        usernameError = errorText(body);
+        showToast(usernameError);
       }
     } finally {
       usernameBusy = false;
@@ -394,11 +446,11 @@
           <div class="who">
             <div class="name-row">
               <h2 title={user.display_name}>{user.display_name}</h2>
-              {#if nick}
-                <span class="handle" title="Публичный ник">@{nick}</span>
-              {/if}
             </div>
             <p class="email" title={user.email}>{user.email}</p>
+            {#if nick}
+              <p class="handle" title="Публичный ник">@{nick}</p>
+            {/if}
             <span class="role">{roleLabel}</span>
           </div>
         </div>
@@ -439,7 +491,7 @@
           class="nick"
           onsubmit={(event) => {
             event.preventDefault();
-            void saveProfile();
+            void saveDisplayName();
           }}
         >
           <label class="field">
@@ -459,36 +511,71 @@
               <span class="field-error">{displayNameError}</span>
             {/if}
           </label>
-          <label class="field">
-            <span class="field-label">Публичный ник</span>
-            <span class="nick-input" class:invalid={usernameError !== null}>
-              <span class="nick-at" aria-hidden="true">@</span>
-              <input
-                class="field-input nick-field"
-                type="text"
-                autocomplete="off"
-                autocapitalize="none"
-                spellcheck="false"
-                maxlength="24"
-                placeholder="nickname"
-                bind:value={username}
-              />
-            </span>
-            <span class="password-hint">3–24 символа, латиница, цифры, подчёркивание</span>
-            {#if usernameError}
-              <span class="field-error">{usernameError}</span>
-            {/if}
-          </label>
           <div class="nick-actions">
-            <button
-              type="submit"
-              class="btn"
-              disabled={(!usernameChanged && !displayNameChanged) || usernameBusy}
-            >
+            <button type="submit" class="btn" disabled={!displayNameChanged || usernameBusy}>
               {usernameBusy ? 'Сохраняем…' : 'Сохранить'}
             </button>
           </div>
         </form>
+
+        <div class="nick-block">
+          <div class="nick-head">
+            <div class="nick-info">
+              <span class="field-label">Публичный ник</span>
+              <span class="nick-value" class:unset={!nick}>{nick ? `@${nick}` : 'не задан'}</span>
+            </div>
+            {#if !nickEditing}
+              <button type="button" class="btn" onclick={openNickEditor}>
+                {nick ? 'Сменить' : 'Добавить'}
+              </button>
+            {/if}
+          </div>
+
+          {#if nickEditing}
+            <form
+              class="nick-edit"
+              onsubmit={(event) => {
+                event.preventDefault();
+                void saveNick();
+              }}
+            >
+              <label class="field">
+                <span class="field-label">Новый ник</span>
+                <span class="nick-input" class:invalid={usernameError !== null}>
+                  <span class="nick-at" aria-hidden="true">@</span>
+                  <input
+                    class="field-input nick-field"
+                    type="text"
+                    autocomplete="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    maxlength="24"
+                    placeholder="nickname"
+                    aria-label="Публичный ник"
+                    bind:value={username}
+                  />
+                </span>
+                <span class="password-hint">3–24 символа, латиница, цифры, подчёркивание</span>
+                {#if usernameError}
+                  <span class="field-error" role="alert">{usernameError}</span>
+                {/if}
+              </label>
+              <div class="nick-actions">
+                <button type="submit" class="btn" disabled={usernameBusy}>
+                  {usernameBusy ? 'Сохраняем…' : 'Сохранить'}
+                </button>
+                <button
+                  type="button"
+                  class="btn"
+                  disabled={usernameBusy}
+                  onclick={cancelNickEditor}
+                >
+                  Отмена
+                </button>
+              </div>
+            </form>
+          {/if}
+        </div>
 
         {#if passwordOpen}
           <form
@@ -784,8 +871,9 @@
   }
 
   .handle {
+    margin: 0;
     overflow: hidden;
-    color: var(--muted);
+    color: color-mix(in srgb, var(--accent) 55%, var(--muted));
     font-family: var(--mono);
     font-size: 13px;
     text-overflow: ellipsis;
@@ -879,6 +967,62 @@
   .nick-actions {
     display: flex;
     justify-content: flex-end;
+    gap: 8px;
+  }
+
+  .nick-block {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-top: 12px;
+    padding: 14px 16px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-2);
+  }
+
+  .nick-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .nick-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .nick-value {
+    overflow: hidden;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.35;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .nick-value.unset {
+    color: var(--muted);
+    font-family: inherit;
+    font-weight: 400;
+  }
+
+  .nick-edit {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 12px;
+    border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  }
+
+  .nick-edit .nick-actions {
+    justify-content: flex-start;
   }
 
   .avatar-preview {

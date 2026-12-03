@@ -4913,6 +4913,61 @@ async fn gif_attachment_is_saved_as_unbound_image() {
     assert!(thumb.exists(), "thumb file written to disk");
 }
 
+// ---- Превью ссылок ----
+
+/// Кодирует значение query, чтобы `:` и `/` не ломали URI.
+fn encode_url_param(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+async fn link_preview(server: &TestServer, cookie: Option<&str>, url: &str) -> (StatusCode, Value) {
+    let uri = format!("/api/v1/links/preview?url={}", encode_url_param(url));
+    let (status, _, body) =
+        send(&server.app, request(Method::GET, &uri, None, cookie, false)).await;
+    (status, body)
+}
+
+#[tokio::test]
+async fn link_preview_requires_auth() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (status, body) = link_preview(&server, None, "http://127.0.0.1/").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(error_code(&body), "unauthenticated");
+}
+
+#[tokio::test]
+async fn link_preview_rejects_non_http_and_private_targets() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_, cookie) = new_user(&server, "link@b.c", Some(INVITE)).await;
+
+    for url in [
+        "",
+        "ftp://example.com/",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "http://127.0.0.1/",
+        "http://10.0.0.1/",
+        "http://172.16.0.1/",
+        "http://192.168.1.1/",
+        "http://169.254.1.1/",
+        "http://localhost/",
+        "http://[::1]/",
+    ] {
+        let (status, body) = link_preview(&server, Some(&cookie), url).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "url: {url}");
+        assert_eq!(error_code(&body), "validation_failed", "url: {url}");
+    }
+}
+
 // ---- Web Push (этап 7) ----
 
 fn push_body(endpoint: &str, ua: &str) -> Value {

@@ -30,6 +30,15 @@ export interface GifDto {
   height: number;
 }
 
+/** Контракт §5 «Превью ссылок»: `GET /api/v1/links/preview`. */
+export interface LinkPreviewDto {
+  url: string;
+  site_name: string | null;
+  title: string | null;
+  description: string | null;
+  image_url: string | null;
+}
+
 export interface AttachmentDto {
   id: string;
   name: string;

@@ -4,8 +4,12 @@
   import MessageStatus from './MessageStatus.svelte';
   import AttachmentView from './AttachmentView.svelte';
   import AttachmentAlbum from './AttachmentAlbum.svelte';
+  import LinkPreview from './LinkPreview.svelte';
   import { albumOf } from './attachments';
+  import { firstLink, linkify } from './linkify';
   import { authorNameOf, forwardedFromOf, replyOf, replyText } from './message-meta';
+  import { hasTauriBridge } from '../ipc';
+  import { transport } from '../transport';
   import { formatTime } from '../time';
   import type { Message } from '../types';
 
@@ -46,6 +50,10 @@
   const multi = $derived(items.length > 1);
   const quote = $derived(multi ? null : replyOf(primary));
   const forwarded = $derived(forwardedFromOf(primary));
+  /** Превью только для первой ссылки основного текста: не в цитате и не в пересылке. */
+  const previewUrl = $derived(
+    !multi && !primary.deleted && primary.text ? firstLink(primary.text) : null,
+  );
   const albumCount = $derived(
     items.reduce((total, item) => total + albumOf(item).length, 0),
   );
@@ -148,6 +156,39 @@
     onjump?.(quote.id);
   }
 
+  function openExternal(url: string): void {
+    if (hasTauriBridge()) {
+      void transport.openUrl(url);
+      return;
+    }
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+
+  /** Клик по `<a>`: в вебе работает штатный target, в Tauri — системный браузер. */
+  function onLinkClick(event: MouseEvent, url: string): void {
+    event.stopPropagation();
+
+    if (selectionMode) {
+      event.preventDefault();
+      onselect?.(items);
+      return;
+    }
+
+    if (hasTauriBridge()) {
+      event.preventDefault();
+      void transport.openUrl(url);
+    }
+  }
+
+  /** Клик по карточке: она — кнопка, поэтому браузер открываем сами. */
+  function onPreviewOpen(url: string): void {
+    if (selectionMode) {
+      onselect?.(items);
+      return;
+    }
+    openExternal(url);
+  }
+
   onDestroy(() => {
     cancelPress();
     if (suppressTimer !== null) window.clearTimeout(suppressTimer);
@@ -241,7 +282,9 @@
                 </div>
               {/if}
               {#if item.text}
-                <p class="text">{item.text}</p>
+                <p class="text">
+                  {#each linkify(item.text) as segment, index (index)}{#if segment.kind === 'link'}<a class="link" href={segment.url} target="_blank" rel="noopener noreferrer" onclick={(event) => onLinkClick(event, segment.url)}>{segment.text}</a>{:else}{segment.text}{/if}{/each}
+                </p>
               {/if}
             {/if}
           </div>
@@ -291,7 +334,12 @@
           </div>
         {/if}
         {#if primary.text}
-          <p class="text">{primary.text}</p>
+          <p class="text">
+            {#each linkify(primary.text) as segment, index (index)}{#if segment.kind === 'link'}<a class="link" href={segment.url} target="_blank" rel="noopener noreferrer" onclick={(event) => onLinkClick(event, segment.url)}>{segment.text}</a>{:else}{segment.text}{/if}{/each}
+          </p>
+        {/if}
+        {#if previewUrl}
+          <LinkPreview url={previewUrl} onopen={onPreviewOpen} />
         {/if}
       {/if}
     {/if}
@@ -496,6 +544,23 @@
     font-size: 14px;
     line-height: 1.45;
     white-space: pre-wrap;
+  }
+
+  .link {
+    color: color-mix(in srgb, var(--accent) 78%, var(--text));
+    text-decoration: none;
+    text-underline-offset: 2px;
+    transition: color var(--t) var(--ease);
+  }
+
+  .link:hover {
+    text-decoration: underline;
+  }
+
+  .link:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
+    outline-offset: 1px;
+    border-radius: 3px;
   }
 
   .attachment {

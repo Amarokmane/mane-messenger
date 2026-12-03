@@ -10,6 +10,7 @@ mod error;
 mod files;
 mod gifs;
 mod http;
+mod links;
 mod metrics;
 mod push;
 mod ratelimit;

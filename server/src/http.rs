@@ -29,7 +29,7 @@ use crate::{
     auth, backgrounds, chat,
     config::Config,
     error::{AppError, RequestId},
-    files, gifs, push,
+    files, gifs, links, push,
     ratelimit::RateLimiter,
     users,
     ws::{self, Hub},
@@ -65,6 +65,8 @@ pub struct AppState {
     pub storage: files::Storage,
     /// Кэш выдачи Giphy на 5 минут.
     pub gif_cache: Arc<gifs::GifCache>,
+    /// Кэш превью ссылок на 1 час.
+    pub link_cache: Arc<links::PreviewCache>,
     /// Клиент исходящих запросов к Giphy.
     pub http: reqwest::Client,
     /// Web Push; `None` — VAPID-ключи не заданы.
@@ -112,6 +114,7 @@ impl AppState {
             metrics: Arc::new(crate::metrics::MetricsHistory::new()),
             storage,
             gif_cache: Arc::new(gifs::GifCache::new()),
+            link_cache: Arc::new(links::PreviewCache::new()),
             http,
             push,
             static_dir: static_dir_from_env(),
@@ -237,6 +240,7 @@ fn router_with_state(state: AppState) -> Router {
         .merge(users::routes())
         .merge(backgrounds::routes())
         .merge(gifs::routes())
+        .merge(links::routes())
         .merge(push::routes())
         .merge(admin::routes())
         .merge(ws::routes())

@@ -6,6 +6,7 @@ import type {
   ContactCode,
   ConversationDto,
   GifDto,
+  LinkPreviewDto,
   MessageDto,
   MessagePage,
   PushConfig,
@@ -745,6 +746,19 @@ export class WebTransport implements Transport {
       if (gifPreviewCache.get(id) === pending) gifPreviewCache.delete(id);
     });
     return pending;
+  }
+
+  async openUrl(url: string): Promise<void> {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+
+  async linkPreview(url: string): Promise<LinkPreviewDto | null> {
+    const raw = await this.request<
+      LinkPreviewDto | { preview?: LinkPreviewDto | null } | null
+    >('GET', '/api/v1/links/preview', { query: { url } });
+
+    if (!raw) return null;
+    return unwrap<LinkPreviewDto | null>(raw, 'preview') ?? null;
   }
 
   async searchUsers(query: string): Promise<UserDto[]> {

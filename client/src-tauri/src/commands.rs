@@ -8,7 +8,7 @@ use std::time::Duration;
 use mm_api::{AuthConfig, AvatarResponse, Client, User};
 use tauri::{AppHandle, Emitter, State};
 
-use crate::api::{GifDto, Http, PushConfig};
+use crate::api::{GifDto, Http, LinkPreviewDto, PushConfig};
 use crate::auth::{self, AppError};
 use crate::model::{
     ContactCode, Conversation, Items, Message, MessagePage, MessageStatus, Session, StreamState,
@@ -419,6 +419,37 @@ pub async fn gif_attachment(
 pub async fn gif_preview(state: State<'_, AppState>, id: String) -> Result<String, AppError> {
     let client = state.client();
     state.http.gif_preview(&client, &id).await
+}
+
+/// Только http/https: javascript:, file: и прочие схемы не открываются.
+fn http_url(value: &str) -> Result<reqwest::Url, AppError> {
+    let parsed = reqwest::Url::parse(value.trim())
+        .map_err(|_| AppError::validation("Некорректная ссылка"))?;
+
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::validation("Поддерживаются только http и https"));
+    }
+
+    Ok(parsed)
+}
+
+/// Превью первой ссылки сообщения: 200 `{preview}` или `null` (204).
+#[tauri::command]
+pub async fn link_preview(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<Option<LinkPreviewDto>, AppError> {
+    let parsed = http_url(&url)?;
+    let client = state.client();
+    state.http.link_preview(&client, parsed.as_str()).await
+}
+
+/// Открывает ссылку системным браузером (в вебе это делает `<a target="_blank">`).
+#[tauri::command]
+pub fn open_url(url: String) -> Result<(), AppError> {
+    let parsed = http_url(&url)?;
+    open::that(parsed.as_str())
+        .map_err(|err| AppError::internal(format!("Не удалось открыть ссылку: {err}")))
 }
 
 // ---------------------------------------------------------------------------
