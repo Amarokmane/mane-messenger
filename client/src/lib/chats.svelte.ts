@@ -4,6 +4,7 @@ import { attachmentLabel, attachmentOf, sendWithAttachment } from './chats/attac
 import { connection } from './connection.svelte';
 import { toAppError } from './ipc';
 import { layout } from './layout.svelte';
+import { focusState } from './focus.svelte';
 import { notifications } from './notifications.svelte';
 import { route } from './route.svelte';
 import { transport, type DeleteScope } from './transport';
@@ -61,8 +62,7 @@ function isPending(message: Message): boolean {
 
 /** Окно и вкладка видимы и в фокусе: уведомлять не нужно. */
 function isWindowFocused(): boolean {
-  if (typeof document === 'undefined') return true;
-  return !document.hidden && document.hasFocus();
+  return focusState.active;
 }
 
 function statusOf(message: MessageDto): MessageStatus {

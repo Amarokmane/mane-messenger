@@ -15,6 +15,7 @@
   import { initFocusRefresh } from './lib/lifecycle';
   import { initViewport, layout } from './lib/layout.svelte';
   import { notifications } from './lib/notifications.svelte';
+  import { focusState } from './lib/focus.svelte';
   import ProfileView from './lib/profile/ProfileView.svelte';
   import { route } from './lib/route.svelte';
   import SettingsView from './lib/settings/SettingsView.svelte';
@@ -52,6 +53,7 @@
     const stopViewport = initViewport();
     const stopRoute = route.init();
     const stopFocusRefresh = initFocusRefresh();
+    focusState.init();
     notifications.init();
     void auth.restore();
 

@@ -96,6 +96,7 @@ pub fn run() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
+                let _ = window.emit("window:hidden", ());
             }
         })
         .setup(|app| {
