@@ -218,6 +218,22 @@ impl Serialize for Attachment {
     }
 }
 
+/// Снимок сообщения, на которое отвечают (контракт §5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyRef {
+    pub id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    #[serde(default)]
+    pub kind: MessageKind,
+    #[serde(default)]
+    pub excerpt: String,
+    #[serde(default)]
+    pub has_attachment: bool,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
 /// Сообщение из [[CONTRACT|Контракт]] §6.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
@@ -246,6 +262,15 @@ pub struct Message {
     /// Все вложения сообщения. Пусто у обычного текста.
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    /// Ответ на сообщение: снимок при выдаче.
+    #[serde(default)]
+    pub reply_to: Option<ReplyRef>,
+    /// Автор пересланного сообщения; повторная пересылка сохраняет первого.
+    #[serde(default)]
+    pub forwarded_from: Option<UserPublic>,
+    /// Общий ULID пачки пересылки; у обычных сообщений `None`.
+    #[serde(default)]
+    pub forward_batch_id: Option<String>,
 }
 
 /// Беседа из [[CONTRACT|Контракт]] §6.

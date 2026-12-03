@@ -83,6 +83,42 @@ impl AppError {
         )
     }
 
+    pub fn reply_not_found(request_id: RequestId) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "reply_not_found",
+            "reply target not found",
+            request_id,
+        )
+    }
+
+    pub fn reply_not_allowed(request_id: RequestId) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "reply_not_allowed",
+            "reply and forward are mutually exclusive",
+            request_id,
+        )
+    }
+
+    pub fn forward_not_found(request_id: RequestId) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "forward_not_found",
+            "forward source not found",
+            request_id,
+        )
+    }
+
+    pub fn forward_limit(request_id: RequestId) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "forward_limit",
+            "too many messages to forward",
+            request_id,
+        )
+    }
+
     pub fn limit_out_of_range(request_id: RequestId) -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,

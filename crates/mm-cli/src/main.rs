@@ -500,18 +500,22 @@ async fn run_send(client: &Client, args: SendArgs, json: bool) -> i32 {
             .clone()
             .unwrap_or_else(|| ulid::Ulid::new().to_string());
         match client
-            .message_send(&conversation.id, &cid, &body, "text", &[], None)
+            .message_send(&conversation.id, &cid, &body, "text", &[], None, &[])
             .await
         {
-            Ok(message) => {
-                if !json {
-                    println!(
-                        "отправлено {} ({})",
-                        message.id,
-                        status_label(message.status)
-                    );
+            Ok(batch) => {
+                for message in &batch {
+                    if !json {
+                        println!(
+                            "отправлено {} ({})",
+                            message.id,
+                            status_label(message.status)
+                        );
+                    }
                 }
-                last = Some(message);
+                if let Some(message) = batch.into_iter().last() {
+                    last = Some(message);
+                }
             }
             Err(err) => return fail(json, &err),
         }

@@ -37,6 +37,19 @@ export interface AttachmentDto {
   expired: boolean;
 }
 
+/** Контракт §5: снимок сообщения, на которое отвечают. */
+export interface ReplyDto {
+  id: string;
+  sender_id: string;
+  sender_name: string;
+  kind: string;
+  /** Тело, схлопнутые пробелы, не длиннее 120 символов. */
+  excerpt: string;
+  has_attachment: boolean;
+  /** Оригинал удалён для всех уже после отправки ответа. */
+  deleted: boolean;
+}
+
 export interface MessageDto {
   id: string;
   conversation_id: string;
@@ -59,6 +72,12 @@ export interface MessageDto {
   attachment?: AttachmentDto | null;
   /** Все вложения сообщения; пусто у обычного текста. */
   attachments?: AttachmentDto[];
+  /** Контракт §5: ответ на сообщение; null — обычное сообщение. */
+  reply_to?: ReplyDto | null;
+  /** Контракт §5: автор пересланного; повторная пересылка сохраняет первого. */
+  forwarded_from?: UserDto | null;
+  /** Контракт §5: общий ULID пачки пересылки; null — не пересылка. */
+  forward_batch_id?: string | null;
 }
 
 export interface ConversationDto {

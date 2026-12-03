@@ -89,7 +89,8 @@ export interface Transport {
     body: string,
     attachmentIds?: string[],
     replyToId?: string | null,
-  ): Promise<MessageDto>;
+    forwardIds?: string[],
+  ): Promise<MessageDto[]>;
   markRead(conversationId: string, upTo: string): Promise<void>;
   deleteConversation(conversationId: string): Promise<void>;
   deleteMessage(messageId: string, scope: DeleteScope): Promise<void>;
@@ -153,19 +154,20 @@ function unwrap<T>(raw: T | { [key: string]: unknown }, key: string): T {
   return raw as T;
 }
 
-/** `{message, messages}`: первое сообщение, как в контракте ответа на отправку. */
-function unwrapFirstMessage(
+/** `{message, messages}`: вся пачка отправки; `message`, если `messages` пуст. */
+function unwrapMessages(
   raw: MessageDto | { message?: MessageDto | null; messages?: MessageDto[] },
-): MessageDto {
-  if (raw && typeof raw === 'object' && 'message' in raw) {
-    const message = (raw as { message?: MessageDto | null }).message;
-    if (message) return message;
-
-    const first = (raw as { messages?: MessageDto[] }).messages?.[0];
-    if (first) return first;
+): MessageDto[] {
+  if (raw && typeof raw === 'object' && ('message' in raw || 'messages' in raw)) {
+    const envelope = raw as { message?: MessageDto | null; messages?: MessageDto[] };
+    if (Array.isArray(envelope.messages) && envelope.messages.length > 0) {
+      return envelope.messages;
+    }
+    if (envelope.message) return [envelope.message];
+    return [];
   }
 
-  return raw as MessageDto;
+  return [raw as MessageDto];
 }
 
 function parsePayload<T>(payload: unknown): T | null {
@@ -340,7 +342,8 @@ class TauriTransport implements Transport {
     body: string,
     attachmentIds: string[] = [],
     replyToId?: string | null,
-  ): Promise<MessageDto> {
+    forwardIds: string[] = [],
+  ): Promise<MessageDto[]> {
     const raw = await invoke<MessageDto | { message: MessageDto; messages?: MessageDto[] }>(
       'message_send',
       {
@@ -348,9 +351,10 @@ class TauriTransport implements Transport {
         text: body,
         attachmentIds,
         replyToId: replyToId ?? null,
+        forwardIds,
       },
     );
-    return unwrapFirstMessage(raw);
+    return unwrapMessages(raw);
   }
 
   async markRead(conversationId: string, upTo: string): Promise<void> {

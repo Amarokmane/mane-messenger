@@ -32,9 +32,9 @@
 
   const requested = new Set<string>();
 
-  const visible = $derived(attachments.slice(0, 4));
-  const overflow = $derived(Math.max(0, attachments.length - 4));
-  const columns = $derived(attachments.length === 2 ? 2 : 3);
+  const visible = $derived(attachments.length > 9 ? attachments.slice(0, 9) : attachments);
+  const overflow = $derived(Math.max(0, attachments.length - 9));
+  const layout = $derived(`album-${Math.min(attachments.length, 10)}`);
 
   $effect(() => {
     initTransfers();
@@ -90,7 +90,7 @@
   }
 </script>
 
-<div class="album" style:--columns={columns}>
+<div class="album {layout}">
   {#each visible as attachment, index (attachment.id)}
     {@const progress = attachment.expired ? null : downloadProgress(attachment.sha)}
     {@const bar = ratio(progress)}
@@ -151,20 +151,103 @@
 <style>
   .album {
     display: grid;
-    grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+    grid-auto-rows: minmax(0, 1fr);
     gap: 3px;
     width: 100%;
+    max-height: 520px;
     overflow: hidden;
     border-radius: 8px;
+  }
+
+  /* 2 — две колонки, один ряд. */
+  .album-2 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    aspect-ratio: 2 / 1;
+  }
+
+  /* 3 — первая плитка на два ряда слева. */
+  .album-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: repeat(2, minmax(0, 1fr));
+    aspect-ratio: 1 / 1;
+  }
+
+  .album-3 .tile:first-child {
+    grid-row: span 2;
+  }
+
+  /* 4 — 2 × 2. */
+  .album-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    aspect-ratio: 1 / 1;
+  }
+
+  /* 5 — 2 больших сверху, 3 снизу. */
+  .album-5 {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-rows: 3fr 2fr;
+    aspect-ratio: 6 / 5;
+  }
+
+  .album-5 .tile:nth-child(-n + 2) {
+    grid-column: span 3;
+  }
+
+  .album-5 .tile:nth-child(n + 3) {
+    grid-column: span 2;
+  }
+
+  /* 6 — 3 × 2. */
+  .album-6 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    aspect-ratio: 3 / 2;
+  }
+
+  /* 7 — 3 сверху, 4 снизу; без пустых ячеек. */
+  .album-7 {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    grid-template-rows: 4fr 3fr;
+    aspect-ratio: 12 / 7;
+  }
+
+  .album-7 .tile:nth-child(-n + 3) {
+    grid-column: span 4;
+  }
+
+  .album-7 .tile:nth-child(n + 4) {
+    grid-column: span 3;
+  }
+
+  /* 8 — 3 сверху, 5 снизу. */
+  .album-8 {
+    grid-template-columns: repeat(15, minmax(0, 1fr));
+    grid-template-rows: 5fr 3fr;
+    aspect-ratio: 15 / 8;
+  }
+
+  .album-8 .tile:nth-child(-n + 3) {
+    grid-column: span 5;
+  }
+
+  .album-8 .tile:nth-child(n + 4) {
+    grid-column: span 3;
+  }
+
+  /* 9 и 10+ — 3 × 3. */
+  .album-9,
+  .album-10 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    aspect-ratio: 1 / 1;
   }
 
   .tile {
     position: relative;
     display: flex;
-    aspect-ratio: 1;
     align-items: center;
     justify-content: center;
     overflow: hidden;
+    min-height: 0;
+    height: 100%;
     padding: 0;
     border: 0;
     background: var(--surface-2);

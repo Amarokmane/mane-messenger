@@ -26,7 +26,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 /// Таймаут установки соединения.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Ответ отправки: `{message, messages}`. Наружу отдаём первое сообщение.
+/// Ответ отправки: `{message, messages}`. Наружу отдаём всю пачку.
 #[derive(Deserialize)]
 struct MessageEnvelope {
     #[serde(default)]
@@ -36,14 +36,17 @@ struct MessageEnvelope {
 }
 
 impl MessageEnvelope {
-    fn into_first(self) -> Result<Message, AppError> {
-        if let Some(message) = self.message {
-            return Ok(message);
+    fn into_messages(self) -> Result<Vec<Message>, AppError> {
+        if !self.messages.is_empty() {
+            return Ok(self.messages);
         }
 
-        self.messages.into_iter().next().ok_or_else(|| {
-            AppError::internal("Некорректный ответ сервера: нет отправленного сообщения")
-        })
+        match self.message {
+            Some(message) => Ok(vec![message]),
+            None => Err(AppError::internal(
+                "Некорректный ответ сервера: нет отправленного сообщения",
+            )),
+        }
     }
 }
 
@@ -247,6 +250,7 @@ impl Http {
         self.get_json(client, &path, &query).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn message_send(
         &self,
         client: &Client,
@@ -255,7 +259,8 @@ impl Http {
         text: &str,
         attachment_ids: &[String],
         reply_to_id: Option<&str>,
-    ) -> Result<Message, AppError> {
+        forward_ids: &[String],
+    ) -> Result<Vec<Message>, AppError> {
         let path = format!(
             "/api/v1/conversations/{}/messages",
             encode_segment(conversation_id)
@@ -266,9 +271,10 @@ impl Http {
             "kind": "text",
             "attachment_ids": attachment_ids,
             "reply_to_id": reply_to_id,
+            "forward_ids": forward_ids,
         });
         let envelope: MessageEnvelope = self.post_json(client, &path, Some(body)).await?;
-        envelope.into_first()
+        envelope.into_messages()
     }
 
     pub async fn conversation_read(

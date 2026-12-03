@@ -146,19 +146,32 @@ function unwrap<T>(raw: T | { [key: string]: unknown }, key: string): T {
   return raw as T;
 }
 
-/** `{message, messages}`: первое сообщение, как в контракте ответа на отправку. */
-function unwrapFirstMessage(
+/** `{message, messages}`: вся пачка отправки; `message`, если `messages` пуст. */
+function unwrapMessages(
   raw: MessageDto | { message?: MessageDto | null; messages?: MessageDto[] },
-): MessageDto {
-  if (raw && typeof raw === 'object' && 'message' in raw) {
-    const message = (raw as { message?: MessageDto | null }).message;
-    if (message) return message;
-
-    const first = (raw as { messages?: MessageDto[] }).messages?.[0];
-    if (first) return first;
+): MessageDto[] {
+  if (raw && typeof raw === 'object' && ('message' in raw || 'messages' in raw)) {
+    const envelope = raw as { message?: MessageDto | null; messages?: MessageDto[] };
+    if (Array.isArray(envelope.messages) && envelope.messages.length > 0) {
+      return envelope.messages;
+    }
+    if (envelope.message) return [envelope.message];
+    return [];
   }
 
-  return raw as MessageDto;
+  return [raw as MessageDto];
+}
+
+/**
+ * `kind` для отправки: `image`, если все mime `image/*`; `video`, если все `video/*`;
+ * `file` — остальное. Mime неизвестен — `text`: сервер вычислит сам по вложениям.
+ */
+function attachmentKind(mimes: Array<string | undefined>): string {
+  if (mimes.length === 0) return 'text';
+  if (mimes.some((mime) => !mime)) return 'text';
+  if (mimes.every((mime) => mime!.startsWith('image/'))) return 'image';
+  if (mimes.every((mime) => mime!.startsWith('video/'))) return 'video';
+  return 'file';
 }
 
 function withQuery(path: string, query: Query | undefined): string {
@@ -226,6 +239,8 @@ export class WebTransport implements Transport {
   private state: ConnectionState = 'disconnected';
   private eventHandlers = new Set<(event: StreamEvent) => void>();
   private stateHandlers = new Set<(state: ConnectionState) => void>();
+  /** mime загруженных в этой сессии вложений: id → mime, для выбора `kind`. */
+  private attachmentMimes = new Map<string, string>();
 
   // ── HTTP ────────────────────────────────────────────────────────────────
 
@@ -435,7 +450,11 @@ export class WebTransport implements Transport {
     body: string,
     attachmentIds: string[] = [],
     replyToId?: string | null,
-  ): Promise<MessageDto> {
+    forwardIds: string[] = [],
+  ): Promise<MessageDto[]> {
+    const kind = attachmentKind(
+      attachmentIds.map((id) => this.attachmentMimes.get(id)),
+    );
     const raw = await this.request<MessageDto | { message?: MessageDto; messages?: MessageDto[] }>(
       'POST',
       `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
@@ -443,13 +462,14 @@ export class WebTransport implements Transport {
         body: {
           client_id: newClientId(),
           body,
-          kind: 'text',
+          kind,
           attachment_ids: attachmentIds,
           reply_to_id: replyToId ?? null,
+          forward_ids: forwardIds,
         },
       },
     );
-    return unwrapFirstMessage(raw);
+    return unwrapMessages(raw);
   }
 
   async markRead(conversationId: string, upTo: string): Promise<void> {
@@ -566,7 +586,9 @@ export class WebTransport implements Transport {
         'POST',
         `${uploadUrl}/complete`,
       );
-      return withSha(unwrap<AttachmentDto>(raw, 'attachment'));
+      const attachment = withSha(unwrap<AttachmentDto>(raw, 'attachment'));
+      this.attachmentMimes.set(attachment.id, attachment.mime);
+      return attachment;
     } catch (cause) {
       void fetch(uploadUrl, {
         method: 'DELETE',

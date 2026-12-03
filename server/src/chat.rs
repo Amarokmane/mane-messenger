@@ -65,6 +65,29 @@ pub struct Peer {
     pub last_seen: Option<i64>,
 }
 
+/// Снимок сообщения, на которое отвечают (Docs/CONTRACT.md §5).
+#[derive(Debug, Clone, Serialize)]
+pub struct ReplyRef {
+    pub id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub kind: String,
+    pub excerpt: String,
+    pub has_attachment: bool,
+    pub deleted: bool,
+}
+
+/// Автор пересланного сообщения в форме `user_public` (Docs/CONTRACT.md §6).
+#[derive(Debug, Clone, Serialize)]
+pub struct UserPublic {
+    pub id: String,
+    pub display_name: String,
+    pub username: Option<String>,
+    pub avatar_url: Option<String>,
+    pub online: bool,
+    pub last_seen: Option<i64>,
+}
+
 /// Сообщение в форме контракта §6.
 ///
 /// `body` — `None` для удалённого «у всех» сообщения: текст остаётся в БД,
@@ -87,6 +110,9 @@ pub struct Message {
     pub deleted: bool,
     pub attachment: Option<Attachment>,
     pub attachments: Vec<Attachment>,
+    pub reply_to: Option<ReplyRef>,
+    pub forwarded_from: Option<UserPublic>,
+    pub forward_batch_id: Option<String>,
 }
 
 #[derive(Debug, FromRow)]
@@ -104,10 +130,18 @@ struct MessageRow {
     failed_at: Option<i64>,
     fail_reason: Option<String>,
     deleted_at: Option<i64>,
+    reply_to_id: Option<String>,
+    forwarded_from: Option<String>,
+    forward_batch_id: Option<String>,
 }
 
 impl Message {
-    fn from_row(row: MessageRow, attachments: Vec<Attachment>) -> Self {
+    fn from_row(
+        row: MessageRow,
+        attachments: Vec<Attachment>,
+        reply_to: Option<ReplyRef>,
+        forwarded_from: Option<UserPublic>,
+    ) -> Self {
         let status = if row.failed_at.is_some() {
             "failed"
         } else if row.read_at.is_some() {
@@ -142,6 +176,9 @@ impl Message {
             deleted,
             attachment,
             attachments,
+            reply_to,
+            forwarded_from,
+            forward_batch_id: row.forward_batch_id,
         }
     }
 }
@@ -224,7 +261,9 @@ const MESSAGE_SELECT: &str = "SELECT messages.id AS id, \
      messages.client_id AS client_id, \
      messages.sent_at AS sent_at, messages.delivered_at AS delivered_at, \
      messages.read_at AS read_at, messages.failed_at AS failed_at, \
-     messages.fail_reason AS fail_reason, messages.deleted_at AS deleted_at \
+     messages.fail_reason AS fail_reason, messages.deleted_at AS deleted_at, \
+     messages.reply_to_id AS reply_to_id, messages.forwarded_from AS forwarded_from, \
+     messages.forward_batch_id AS forward_batch_id \
      FROM messages";
 
 /// `GET /api/v1/conversations`
@@ -256,7 +295,7 @@ pub(crate) async fn conversations_for_user(
     storage: &Storage,
     user_id: &str,
     request_id: &RequestId,
-    online: impl Fn(&str) -> bool,
+    online: impl Fn(&str) -> bool + Send + Sync,
     respect_hidden: bool,
 ) -> Result<Vec<Conversation>, AppError> {
     let hidden_filter = if respect_hidden {
@@ -284,7 +323,8 @@ pub(crate) async fn conversations_for_user(
 
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
-        let last_message = fetch_last_message(pool, storage, &row.id, user_id, request_id).await?;
+        let last_message =
+            fetch_last_message(pool, storage, &row.id, user_id, request_id, &online).await?;
         let unread = unread_count(pool, &row.id, user_id, request_id).await?;
         let online = online(&row.peer_id);
         items.push(row.into_conversation(last_message, unread, online));
@@ -422,6 +462,7 @@ async fn create_conversation(
         &row.id,
         &auth.user.id,
         request_id,
+        &|id: &str| state.hub.is_online(id),
     )
     .await?;
     let unread = unread_count(&state.pool, &row.id, &auth.user.id, request_id).await?;
@@ -533,21 +574,15 @@ async fn list_messages(
         rows.reverse();
     }
 
-    let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
-    let mut by_message = attachments_for(&state.pool, &state.storage, &ids, request_id).await?;
-    let items: Vec<Message> = rows
-        .into_iter()
-        .map(|row| {
-            let attachments = by_message.remove(&row.id).unwrap_or_default();
-            Message::from_row(row, attachments)
-        })
-        .collect();
+    let online = |id: &str| state.hub.is_online(id);
+    let items = hydrate_messages(&state.pool, &state.storage, rows, request_id, &online).await?;
     Ok(Json(json!({ "items": items, "has_more": has_more })))
 }
 
 #[derive(Debug, Deserialize)]
 struct SendMessageRequest {
     client_id: String,
+    #[serde(default)]
     body: String,
     #[serde(default)]
     kind: Option<String>,
@@ -555,7 +590,13 @@ struct SendMessageRequest {
     attachment_id: Option<String>,
     #[serde(default)]
     attachment_ids: Vec<String>,
+    #[serde(default)]
+    reply_to_id: Option<String>,
+    #[serde(default)]
+    forward_ids: Vec<String>,
 }
+
+const MAX_FORWARD: usize = 20;
 
 const ATTACHMENT_LOOKUP_SELECT: &str = "SELECT a.id AS id, a.name AS name, a.mime AS mime, \
      a.size AS size, a.kind AS kind, a.width AS width, a.height AS height, \
@@ -640,17 +681,223 @@ async fn attachments_for(
     Ok(by_message)
 }
 
+#[derive(Debug, FromRow)]
+struct ReplyLookup {
+    id: String,
+    sender_id: String,
+    sender_name: String,
+    kind: String,
+    body: Vec<u8>,
+    deleted_at: Option<i64>,
+    has_attachment: bool,
+}
+
+#[derive(Debug, FromRow)]
+struct UserPublicRow {
+    id: String,
+    display_name: String,
+    username: Option<String>,
+    avatar_updated_at: Option<i64>,
+    last_seen: Option<i64>,
+}
+
+/// Строка-источник пересылки: тело, `kind` и первый автор.
+#[derive(Debug, Clone, FromRow)]
+struct ForwardSourceRow {
+    id: String,
+    sender_id: String,
+    kind: String,
+    body: Vec<u8>,
+    forwarded_from: Option<String>,
+}
+
+/// Вложение источника, которое копируется на новое сообщение.
+#[derive(Debug, FromRow)]
+struct AttachmentCopyRow {
+    message_id: String,
+    owner_id: String,
+    blob_sha: String,
+    name: String,
+    mime: String,
+    size: i64,
+    kind: String,
+    width: Option<i64>,
+    height: Option<i64>,
+    duration_ms: Option<i64>,
+}
+
+/// Схлопывает пробелы и обрезает цитату ответа до 120 символов.
+fn reply_excerpt(body: &[u8], deleted: bool) -> String {
+    if deleted {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(body);
+    let mut collapsed = String::new();
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !collapsed.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                collapsed.push(' ');
+                pending_space = false;
+            }
+            collapsed.push(ch);
+        }
+    }
+    collapsed
+        .chars()
+        .take(120)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+fn unique_ids(ids: impl Iterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    ids.filter(|id| seen.insert(id.clone())).collect()
+}
+
+/// Снимки `reply_to` для набора сообщений одним запросом.
+async fn reply_refs_for(
+    pool: &SqlitePool,
+    ids: &[String],
+    request_id: &RequestId,
+) -> Result<HashMap<String, ReplyRef>, AppError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let sql = format!(
+        "SELECT m.id AS id, m.sender_id AS sender_id, u.display_name AS sender_name, \
+         m.kind AS kind, m.body AS body, m.deleted_at AS deleted_at, \
+         EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id) AS has_attachment \
+         FROM messages m JOIN users u ON u.id = m.sender_id WHERE m.id IN ({placeholders})"
+    );
+    let mut query = sqlx::query_as::<_, ReplyLookup>(&sql);
+    for id in ids {
+        query = query.bind(id);
+    }
+    let rows: Vec<ReplyLookup> = query
+        .fetch_all(pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "reply refs"))?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let deleted = row.deleted_at.is_some();
+            let excerpt = reply_excerpt(&row.body, deleted);
+            (
+                row.id.clone(),
+                ReplyRef {
+                    id: row.id,
+                    sender_id: row.sender_id,
+                    sender_name: row.sender_name,
+                    kind: row.kind,
+                    excerpt,
+                    has_attachment: row.has_attachment,
+                    deleted,
+                },
+            )
+        })
+        .collect())
+}
+
+/// Авторы пересланных сообщений (`user_public`) одним запросом.
+async fn users_public_for(
+    pool: &SqlitePool,
+    ids: &[String],
+    request_id: &RequestId,
+    online: &(dyn Fn(&str) -> bool + Send + Sync),
+) -> Result<HashMap<String, UserPublic>, AppError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let sql = format!(
+        "SELECT id AS id, display_name AS display_name, username AS username, \
+         avatar_updated_at AS avatar_updated_at, last_seen AS last_seen \
+         FROM users WHERE id IN ({placeholders})"
+    );
+    let mut query = sqlx::query_as::<_, UserPublicRow>(&sql);
+    for id in ids {
+        query = query.bind(id);
+    }
+    let rows: Vec<UserPublicRow> = query
+        .fetch_all(pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "forwarded users"))?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let avatar_url = row
+                .avatar_updated_at
+                .map(|_| format!("/api/v1/users/{}/avatar", row.id));
+            let is_online = online(&row.id);
+            (
+                row.id.clone(),
+                UserPublic {
+                    id: row.id,
+                    display_name: row.display_name,
+                    username: row.username,
+                    avatar_url,
+                    online: is_online,
+                    last_seen: row.last_seen,
+                },
+            )
+        })
+        .collect())
+}
+
+/// Собирает сообщения со вложениями, `reply_to` и `forwarded_from` без N+1.
+async fn hydrate_messages(
+    pool: &SqlitePool,
+    storage: &Storage,
+    rows: Vec<MessageRow>,
+    request_id: &RequestId,
+    online: &(dyn Fn(&str) -> bool + Send + Sync),
+) -> Result<Vec<Message>, AppError> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    let mut attachments = attachments_for(pool, storage, &ids, request_id).await?;
+    let reply_ids = unique_ids(rows.iter().filter_map(|row| row.reply_to_id.clone()));
+    let forward_ids = unique_ids(rows.iter().filter_map(|row| row.forwarded_from.clone()));
+    let reply_refs = reply_refs_for(pool, &reply_ids, request_id).await?;
+    let users = users_public_for(pool, &forward_ids, request_id, online).await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let row_attachments = attachments.remove(&row.id).unwrap_or_default();
+            let reply_to = row
+                .reply_to_id
+                .as_deref()
+                .and_then(|id| reply_refs.get(id))
+                .cloned();
+            let forwarded_from = row
+                .forwarded_from
+                .as_deref()
+                .and_then(|id| users.get(id))
+                .cloned();
+            Message::from_row(row, row_attachments, reply_to, forwarded_from)
+        })
+        .collect())
+}
+
 /// Собирает сообщение с полным набором вложений (для одной строки).
 async fn message_from_row(
     pool: &SqlitePool,
     storage: &Storage,
     row: MessageRow,
     request_id: &RequestId,
+    online: &(dyn Fn(&str) -> bool + Send + Sync),
 ) -> Result<Message, AppError> {
-    let ids = [row.id.clone()];
-    let mut by_message = attachments_for(pool, storage, &ids, request_id).await?;
-    let attachments = by_message.remove(&row.id).unwrap_or_default();
-    Ok(Message::from_row(row, attachments))
+    let mut messages = hydrate_messages(pool, storage, vec![row], request_id, online).await?;
+    Ok(messages.pop().expect("one message"))
 }
 
 /// `POST /api/v1/conversations/{id}/messages`
@@ -662,11 +909,18 @@ async fn send_message(
 ) -> Result<Response, AppError> {
     let request_id = &auth.request_id;
 
-    if request.body.len() > MAX_REQUEST_BODY {
-        return Err(AppError::payload_too_large(request_id.clone()));
-    }
     if !is_ulid(&request.client_id) {
         return Err(AppError::validation_failed(request_id.clone()));
+    }
+
+    ensure_member(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
+
+    if !request.forward_ids.is_empty() {
+        return forward_messages(&state, &auth, &conversation_id, &request).await;
+    }
+
+    if request.body.len() > MAX_REQUEST_BODY {
+        return Err(AppError::payload_too_large(request_id.clone()));
     }
     let explicit_kind = match request.kind.as_deref() {
         None => None,
@@ -679,19 +933,30 @@ async fn send_message(
         }
     };
 
-    ensure_member(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
-
     if let Some(existing) = find_by_client_id(&state.pool, &request.client_id, request_id).await? {
         if existing.conversation_id != conversation_id {
             return Err(AppError::validation_failed(request_id.clone()));
         }
-        let message = message_from_row(&state.pool, &state.storage, existing, request_id).await?;
+        let online = |id: &str| state.hub.is_online(id);
+        let message =
+            message_from_row(&state.pool, &state.storage, existing, request_id, &online).await?;
         let messages = [message.clone()];
         return Ok((
             StatusCode::OK,
             Json(json!({ "message": message, "messages": messages })),
         )
             .into_response());
+    }
+
+    if let Some(reply_to_id) = request.reply_to_id.as_deref() {
+        ensure_reply_target(
+            &state.pool,
+            &conversation_id,
+            reply_to_id,
+            &auth.user.id,
+            request_id,
+        )
+        .await?;
     }
 
     let mut selected_ids: Vec<String> = request.attachment_ids.clone();
@@ -806,7 +1071,8 @@ async fn send_message(
 
     let inserted = sqlx::query(
         "INSERT INTO messages (id, conversation_id, sender_id, kind, body, client_id, sent_at, \
-         failed_at, fail_reason, padding) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         failed_at, fail_reason, padding, reply_to_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&message_id)
     .bind(&conversation_id)
@@ -818,9 +1084,11 @@ async fn send_message(
     .bind(fail_reason.map(|_| now))
     .bind(fail_reason)
     .bind(padding.as_deref())
+    .bind(request.reply_to_id.as_deref())
     .execute(&mut *tx)
     .await;
 
+    let online = |id: &str| state.hub.is_online(id);
     let message = match inserted {
         Ok(_) => {
             // Новое сообщение возвращает беседу в список и отправителю, и
@@ -864,28 +1132,14 @@ async fn send_message(
             tx.commit()
                 .await
                 .map_err(|err| db_error(err, request_id, "message commit"))?;
-            Message {
-                id: message_id,
-                conversation_id: conversation_id.clone(),
-                sender_id: auth.user.id.clone(),
-                kind: kind.clone(),
-                body: Some(request.body.clone()),
-                padding: padding.as_deref().map(|bytes| STANDARD.encode(bytes)),
-                client_id: request.client_id.clone(),
-                status: if fail_reason.is_some() {
-                    "failed"
-                } else {
-                    "sent"
-                },
-                sent_at: now,
-                delivered_at: None,
-                read_at: None,
-                failed_at: fail_reason.map(|_| now),
-                fail_reason: fail_reason.map(str::to_string),
-                deleted: false,
-                attachment: attachments.first().cloned(),
-                attachments,
-            }
+            message_by_id(
+                &state.pool,
+                &state.storage,
+                &message_id,
+                request_id,
+                &online,
+            )
+            .await?
         }
         Err(err) if is_unique_violation(&err) => {
             tx.rollback()
@@ -900,7 +1154,8 @@ async fn send_message(
                 return Err(AppError::validation_failed(request_id.clone()));
             }
             let message =
-                message_from_row(&state.pool, &state.storage, existing, request_id).await?;
+                message_from_row(&state.pool, &state.storage, existing, request_id, &online)
+                    .await?;
             let messages = [message.clone()];
             return Ok((
                 StatusCode::OK,
@@ -933,6 +1188,389 @@ async fn send_message(
         Json(json!({ "message": message, "messages": messages })),
     )
         .into_response())
+}
+
+/// Загружает одно сообщение по id (после вставки).
+async fn message_by_id(
+    pool: &SqlitePool,
+    storage: &Storage,
+    id: &str,
+    request_id: &RequestId,
+    online: &(dyn Fn(&str) -> bool + Send + Sync),
+) -> Result<Message, AppError> {
+    let row: MessageRow = sqlx::query_as(&format!("{MESSAGE_SELECT} WHERE messages.id = ?"))
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "message load"))?;
+    message_from_row(pool, storage, row, request_id, online).await
+}
+
+/// Цель ответа: сообщение этой же беседы, не удалённое для всех и не скрытое у автора.
+async fn ensure_reply_target(
+    pool: &SqlitePool,
+    conversation_id: &str,
+    reply_to_id: &str,
+    user_id: &str,
+    request_id: &RequestId,
+) -> Result<(), AppError> {
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM messages WHERE id = ? AND conversation_id = ? AND deleted_at IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM message_hidden h \
+                         WHERE h.message_id = messages.id AND h.user_id = ?)",
+    )
+    .bind(reply_to_id)
+    .bind(conversation_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "reply target"))?;
+    if found.is_none() {
+        return Err(AppError::reply_not_found(request_id.clone()));
+    }
+    Ok(())
+}
+
+/// Получатель и причина `failed` для беседы: первый участник кроме отправителя.
+async fn recipient_and_failure(
+    pool: &SqlitePool,
+    conversation_id: &str,
+    sender_id: &str,
+    request_id: &RequestId,
+) -> Result<(Option<String>, Option<&'static str>), AppError> {
+    let row: Option<(String, Option<i64>, bool)> = sqlx::query_as(
+        "SELECT cm.user_id, u.deleted_at, u.disabled FROM conversation_members cm \
+         JOIN users u ON u.id = cm.user_id \
+         WHERE cm.conversation_id = ? AND cm.user_id <> ? LIMIT 1",
+    )
+    .bind(conversation_id)
+    .bind(sender_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "message recipient"))?;
+    let Some((recipient_id, deleted_at, disabled)) = row else {
+        return Err(AppError::not_found(request_id.clone()));
+    };
+    let fail_reason = if deleted_at.is_some() {
+        Some("recipient_deleted")
+    } else if disabled {
+        Some("recipient_disabled")
+    } else {
+        None
+    };
+    Ok((Some(recipient_id), fail_reason))
+}
+
+fn forward_client_ids(base: &str, len: usize) -> Vec<String> {
+    (0..len).map(|index| format!("{base}#{index}")).collect()
+}
+
+/// Уже созданные сообщения пачки по её `client_id#index` (повтор запроса).
+async fn messages_for_forward(
+    pool: &SqlitePool,
+    storage: &Storage,
+    client_ids: &[String],
+    conversation_id: &str,
+    request_id: &RequestId,
+    online: &(dyn Fn(&str) -> bool + Send + Sync),
+) -> Result<Option<Vec<Message>>, AppError> {
+    if client_ids.is_empty() {
+        return Ok(None);
+    }
+    let placeholders = vec!["?"; client_ids.len()].join(", ");
+    let sql = format!(
+        "{MESSAGE_SELECT} WHERE messages.conversation_id = ? \
+         AND messages.client_id IN ({placeholders})"
+    );
+    let mut query = sqlx::query_as::<_, MessageRow>(&sql).bind(conversation_id);
+    for id in client_ids {
+        query = query.bind(id);
+    }
+    let rows: Vec<MessageRow> = query
+        .fetch_all(pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "forward replay"))?;
+    if rows.len() != client_ids.len() {
+        return Ok(None);
+    }
+    let messages = hydrate_messages(pool, storage, rows, request_id, online).await?;
+    let mut by_client: HashMap<String, Message> = messages
+        .into_iter()
+        .map(|message| (message.client_id.clone(), message))
+        .collect();
+    let ordered: Vec<Message> = client_ids
+        .iter()
+        .filter_map(|id| by_client.remove(id))
+        .collect();
+    if ordered.len() != client_ids.len() {
+        return Ok(None);
+    }
+    Ok(Some(ordered))
+}
+
+/// `POST /api/v1/conversations/{id}/messages` с непустым `forward_ids`.
+async fn forward_messages(
+    state: &AppState,
+    auth: &AuthUser,
+    conversation_id: &str,
+    request: &SendMessageRequest,
+) -> Result<Response, AppError> {
+    let request_id = &auth.request_id;
+
+    if request.reply_to_id.is_some() {
+        return Err(AppError::reply_not_allowed(request_id.clone()));
+    }
+    if request.forward_ids.len() > MAX_FORWARD {
+        return Err(AppError::forward_limit(request_id.clone()));
+    }
+
+    let online = |id: &str| state.hub.is_online(id);
+    let client_ids = forward_client_ids(&request.client_id, request.forward_ids.len());
+    if let Some(messages) = messages_for_forward(
+        &state.pool,
+        &state.storage,
+        &client_ids,
+        conversation_id,
+        request_id,
+        &online,
+    )
+    .await?
+    {
+        let message = messages[0].clone();
+        return Ok((
+            StatusCode::OK,
+            Json(json!({ "message": message, "messages": messages })),
+        )
+            .into_response());
+    }
+
+    // Источники: доступны отправителю (участник беседы, не скрыто у него),
+    // не удалены для всех. Проверяем все id до вставки.
+    let placeholders = vec!["?"; request.forward_ids.len()].join(", ");
+    let sources_sql = format!(
+        "SELECT m.id AS id, m.sender_id AS sender_id, m.kind AS kind, m.body AS body, \
+         m.forwarded_from AS forwarded_from FROM messages m \
+         WHERE m.id IN ({placeholders}) AND m.deleted_at IS NULL \
+         AND EXISTS (SELECT 1 FROM conversation_members cm \
+                     WHERE cm.conversation_id = m.conversation_id AND cm.user_id = ?) \
+         AND NOT EXISTS (SELECT 1 FROM message_hidden h \
+                         WHERE h.message_id = m.id AND h.user_id = ?)"
+    );
+    let mut query = sqlx::query_as::<_, ForwardSourceRow>(&sources_sql);
+    for id in &request.forward_ids {
+        query = query.bind(id);
+    }
+    let found: Vec<ForwardSourceRow> = query
+        .bind(&auth.user.id)
+        .bind(&auth.user.id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "forward sources"))?;
+    let mut by_id: HashMap<String, ForwardSourceRow> =
+        found.into_iter().map(|row| (row.id.clone(), row)).collect();
+    let mut sources = Vec::with_capacity(request.forward_ids.len());
+    for id in &request.forward_ids {
+        let Some(source) = by_id.remove(id) else {
+            return Err(AppError::forward_not_found(request_id.clone()));
+        };
+        sources.push(source);
+    }
+
+    let mut attachments: HashMap<String, Vec<AttachmentCopyRow>> = HashMap::new();
+    if !sources.is_empty() {
+        let source_ids: Vec<String> = sources.iter().map(|source| source.id.clone()).collect();
+        let placeholders = vec!["?"; source_ids.len()].join(", ");
+        let sql = format!(
+            "SELECT message_id AS message_id, owner_id AS owner_id, blob_sha AS blob_sha, \
+             name AS name, mime AS mime, size AS size, kind AS kind, width AS width, \
+             height AS height, duration_ms AS duration_ms FROM attachments \
+             WHERE message_id IN ({placeholders}) ORDER BY message_id, id"
+        );
+        let mut query = sqlx::query_as::<_, AttachmentCopyRow>(&sql);
+        for id in &source_ids {
+            query = query.bind(id);
+        }
+        let rows: Vec<AttachmentCopyRow> = query
+            .fetch_all(&state.pool)
+            .await
+            .map_err(|err| db_error(err, request_id, "forward attachments"))?;
+        for row in rows {
+            attachments
+                .entry(row.message_id.clone())
+                .or_default()
+                .push(row);
+        }
+    }
+
+    let (recipient_id, fail_reason) =
+        recipient_and_failure(&state.pool, conversation_id, &auth.user.id, request_id).await?;
+    let now = now_ms();
+    let batch_id = new_ulid();
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|err| db_error(err, request_id, "forward begin"))?;
+
+    let insert = insert_forward_batch(
+        &mut tx,
+        conversation_id,
+        &auth.user.id,
+        &request.client_id,
+        &batch_id,
+        now,
+        fail_reason,
+        state.config.pad_bucket,
+        &sources,
+        &attachments,
+    )
+    .await;
+    if let Err(err) = insert {
+        tx.rollback()
+            .await
+            .map_err(|err| db_error(err, request_id, "forward rollback"))?;
+        if is_unique_violation(&err) {
+            if let Some(messages) = messages_for_forward(
+                &state.pool,
+                &state.storage,
+                &client_ids,
+                conversation_id,
+                request_id,
+                &online,
+            )
+            .await?
+            {
+                let message = messages[0].clone();
+                return Ok((
+                    StatusCode::OK,
+                    Json(json!({ "message": message, "messages": messages })),
+                )
+                    .into_response());
+            }
+        }
+        return Err(db_error(err, request_id, "forward insert"));
+    }
+
+    sqlx::query("DELETE FROM conversation_hidden WHERE conversation_id = ? AND user_id IN (?, ?)")
+        .bind(conversation_id)
+        .bind(&auth.user.id)
+        .bind(recipient_id.as_deref())
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| db_error(err, request_id, "forward unhide"))?;
+    sqlx::query("UPDATE conversations SET updated_at = ? WHERE id = ?")
+        .bind(now)
+        .bind(conversation_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| db_error(err, request_id, "forward conversation touch"))?;
+    tx.commit()
+        .await
+        .map_err(|err| db_error(err, request_id, "forward commit"))?;
+
+    let messages = messages_for_forward(
+        &state.pool,
+        &state.storage,
+        &client_ids,
+        conversation_id,
+        request_id,
+        &online,
+    )
+    .await?
+    .ok_or_else(|| AppError::internal(request_id.clone()))?;
+
+    for message in &messages {
+        let frame = json!({ "t": "message.new", "message": message }).to_string();
+        state.hub.send_to(&auth.user.id, &frame);
+        if let Some(recipient_id) = recipient_id.as_deref() {
+            state.hub.send_to(recipient_id, &frame);
+        }
+        if let Some(reason) = message.fail_reason.as_deref() {
+            let failed = json!({
+                "t": "message.failed",
+                "conversation_id": message.conversation_id,
+                "id": message.id,
+                "reason": reason,
+            })
+            .to_string();
+            state.hub.send_to(&auth.user.id, &failed);
+        }
+    }
+
+    let message = messages[0].clone();
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "message": message, "messages": messages })),
+    )
+        .into_response())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_forward_batch(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    conversation_id: &str,
+    sender_id: &str,
+    client_base: &str,
+    batch_id: &str,
+    now: i64,
+    fail_reason: Option<&'static str>,
+    pad_bucket: usize,
+    sources: &[ForwardSourceRow],
+    attachments: &HashMap<String, Vec<AttachmentCopyRow>>,
+) -> Result<(), sqlx::Error> {
+    for (index, source) in sources.iter().enumerate() {
+        let message_id = new_ulid();
+        let client_id = format!("{client_base}#{index}");
+        let padding = message_padding(pad_bucket, source.body.len());
+        let forwarded_from = source
+            .forwarded_from
+            .as_deref()
+            .unwrap_or(&source.sender_id);
+        sqlx::query(
+            "INSERT INTO messages (id, conversation_id, sender_id, kind, body, client_id, sent_at, \
+             failed_at, fail_reason, padding, reply_to_id, forwarded_from, forward_batch_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+        )
+        .bind(&message_id)
+        .bind(conversation_id)
+        .bind(sender_id)
+        .bind(&source.kind)
+        .bind(&source.body)
+        .bind(&client_id)
+        .bind(now)
+        .bind(fail_reason.map(|_| now))
+        .bind(fail_reason)
+        .bind(padding.as_deref())
+        .bind(forwarded_from)
+        .bind(batch_id)
+        .execute(&mut **tx)
+        .await?;
+
+        if let Some(rows) = attachments.get(&source.id) {
+            for row in rows {
+                sqlx::query(
+                    "INSERT INTO attachments (id, message_id, owner_id, blob_sha, name, mime, size, \
+                     kind, width, height, duration_ms, created_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(new_ulid())
+                .bind(&message_id)
+                .bind(&row.owner_id)
+                .bind(&row.blob_sha)
+                .bind(&row.name)
+                .bind(&row.mime)
+                .bind(row.size)
+                .bind(&row.kind)
+                .bind(row.width)
+                .bind(row.height)
+                .bind(row.duration_ms)
+                .bind(now)
+                .execute(&mut **tx)
+                .await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1193,6 +1831,7 @@ async fn fetch_last_message(
     conversation_id: &str,
     user_id: &str,
     request_id: &RequestId,
+    online: &(dyn Fn(&str) -> bool + Send + Sync),
 ) -> Result<Option<Message>, AppError> {
     let row: Option<MessageRow> = sqlx::query_as(&format!(
         "{MESSAGE_SELECT} WHERE messages.conversation_id = ? \
@@ -1207,7 +1846,7 @@ async fn fetch_last_message(
     .map_err(|err| db_error(err, request_id, "last message"))?;
     match row {
         Some(row) => Ok(Some(
-            message_from_row(pool, storage, row, request_id).await?,
+            message_from_row(pool, storage, row, request_id, online).await?,
         )),
         None => Ok(None),
     }

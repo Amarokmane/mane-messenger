@@ -145,6 +145,23 @@ pub struct UploadTicket {
     pub chunk_size: u64,
 }
 
+/// Снимок сообщения, на которое отвечают (контракт §5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyRef {
+    pub id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub kind: MessageKind,
+    /// Тело, схлопнутые пробелы, не длиннее 120 символов.
+    #[serde(default)]
+    pub excerpt: String,
+    #[serde(default)]
+    pub has_attachment: bool,
+    /// Оригинал удалён для всех уже после отправки ответа.
+    #[serde(default)]
+    pub deleted: bool,
+}
+
 /// Сообщение.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
@@ -176,6 +193,15 @@ pub struct Message {
     /// Все вложения сообщения. Пусто у обычного текста.
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    /// Ответ на сообщение: снимок при выдаче (контракт §5).
+    #[serde(default)]
+    pub reply_to: Option<ReplyRef>,
+    /// Автор пересланного сообщения; повторная пересылка сохраняет первого.
+    #[serde(default)]
+    pub forwarded_from: Option<UserPublic>,
+    /// Общий ULID пачки пересылки; у обычных сообщений `None`.
+    #[serde(default)]
+    pub forward_batch_id: Option<String>,
 }
 
 /// Сессия пользователя.
@@ -445,7 +471,7 @@ struct UserPublicEnvelope {
 /// Ответ `{"message":{...},"messages":[...]}`.
 ///
 /// `message` — первое отправленное сообщение, `messages` — все. Наружу отдаём
-/// первое, как раньше.
+/// всю пачку: `messages`, а если он пуст — `message`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct MessageEnvelope {
     #[serde(default)]
@@ -455,12 +481,15 @@ struct MessageEnvelope {
 }
 
 impl MessageEnvelope {
-    fn into_first(self) -> Result<Message, Error> {
-        if let Some(message) = self.message {
-            return Ok(message);
+    fn into_messages(self) -> Result<Vec<Message>, Error> {
+        if !self.messages.is_empty() {
+            return Ok(self.messages);
         }
 
-        self.messages.into_iter().next().ok_or(Error::EmptyMessage)
+        match self.message {
+            Some(message) => Ok(vec![message]),
+            None => Err(Error::EmptyMessage),
+        }
     }
 }
 
@@ -1034,6 +1063,8 @@ impl Client {
     /// `POST /api/v1/conversations/{id}/messages`.
     ///
     /// `client_id` — ULID идемпотентности, его придумывает вызывающий.
+    /// Возвращает всю пачку: одно сообщение или результат пересылки.
+    #[allow(clippy::too_many_arguments)]
     pub async fn message_send(
         &self,
         conversation_id: &str,
@@ -1042,7 +1073,8 @@ impl Client {
         kind: &str,
         attachment_ids: &[String],
         reply_to_id: Option<&str>,
-    ) -> Result<Message, Error> {
+        forward_ids: &[String],
+    ) -> Result<Vec<Message>, Error> {
         #[derive(Serialize)]
         struct Body<'a> {
             client_id: &'a str,
@@ -1050,6 +1082,7 @@ impl Client {
             kind: &'a str,
             attachment_ids: &'a [String],
             reply_to_id: Option<&'a str>,
+            forward_ids: &'a [String],
         }
 
         let reply = self
@@ -1064,11 +1097,12 @@ impl Client {
                     kind,
                     attachment_ids,
                     reply_to_id,
+                    forward_ids,
                 }),
             )
             .await?;
         let envelope: MessageEnvelope = decode(&reply)?;
-        envelope.into_first()
+        envelope.into_messages()
     }
 
     /// `POST /api/v1/conversations/{id}/read`.
@@ -1758,7 +1792,7 @@ mod tests {
     }
 
     #[test]
-    fn message_envelope_falls_back_to_first_message() {
+    fn message_envelope_returns_whole_batch() {
         let envelope: MessageEnvelope = serde_json::from_str(
             r#"{"messages":[{"id":"01J","conversation_id":"01C","sender_id":"01U",
                 "kind":"text","body":"hi","client_id":"01K","status":"sent","sent_at":1},
@@ -1766,8 +1800,45 @@ mod tests {
                 "kind":"text","body":"second","client_id":"01L","status":"sent","sent_at":2}]}"#,
         )
         .unwrap();
-        let message = envelope.into_first().unwrap();
-        assert_eq!(message.id, "01J");
+        let messages = envelope.into_messages().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].id, "01J");
+        assert_eq!(messages[1].id, "01K");
+    }
+
+    #[test]
+    fn message_envelope_accepts_single_message() {
+        let envelope: MessageEnvelope = serde_json::from_str(
+            r#"{"message":{"id":"01J","conversation_id":"01C","sender_id":"01U",
+                "kind":"text","body":"hi","client_id":"01K","status":"sent","sent_at":1}}"#,
+        )
+        .unwrap();
+        let messages = envelope.into_messages().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, "01J");
+    }
+
+    #[test]
+    fn message_carries_reply_and_forward_snapshot() {
+        let message: Message = serde_json::from_str(
+            r#"{"id":"01J","conversation_id":"01C","sender_id":"01U",
+                "kind":"text","body":"hi","client_id":"01K","status":"sent","sent_at":1,
+                "reply_to":{"id":"01A","sender_id":"01V","sender_name":"Аня",
+                    "kind":"text","excerpt":"hello","has_attachment":false,"deleted":false},
+                "forwarded_from":{"id":"01W","display_name":"Боря","online":false},
+                "forward_batch_id":"01BATCH"}"#,
+        )
+        .unwrap();
+        let reply = message.reply_to.expect("reply");
+        assert_eq!(reply.id, "01A");
+        assert_eq!(reply.sender_name, "Аня");
+        assert_eq!(reply.excerpt, "hello");
+        assert!(!reply.deleted);
+        assert_eq!(
+            message.forwarded_from.as_ref().map(|user| user.id.as_str()),
+            Some("01W")
+        );
+        assert_eq!(message.forward_batch_id.as_deref(), Some("01BATCH"));
     }
 
     #[test]

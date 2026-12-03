@@ -489,8 +489,9 @@ pub async fn message_send(
     text: String,
     attachment_ids: Vec<String>,
     reply_to_id: Option<String>,
-) -> Result<Message, AppError> {
-    if text.trim().is_empty() && attachment_ids.is_empty() {
+    forward_ids: Vec<String>,
+) -> Result<Vec<Message>, AppError> {
+    if text.trim().is_empty() && attachment_ids.is_empty() && forward_ids.is_empty() {
         return Err(AppError::validation("Введите сообщение"));
     }
 
@@ -504,7 +505,16 @@ pub async fn message_send(
     let now = now_ms();
     let me = cache.user_id()?.unwrap_or_default();
 
-    cache.enqueue_outgoing(&conversation_id, &client_id, &me, &text, &attachment_ids, now)?;
+    cache.enqueue_outgoing(
+        &conversation_id,
+        &client_id,
+        &me,
+        &text,
+        &attachment_ids,
+        reply_to_id.as_deref(),
+        &forward_ids,
+        now,
+    )?;
     emit_outbox(&app, &client_id, "sending", None, None);
 
     match state
@@ -516,15 +526,18 @@ pub async fn message_send(
             &text,
             &attachment_ids,
             reply_to_id.as_deref(),
+            &forward_ids,
         )
         .await
     {
-        Ok(message) => {
-            if let Err(err) = cache.complete_outgoing(&client_id, &message) {
+        Ok(messages) => {
+            if let Err(err) = cache.complete_outgoing(&client_id, &messages) {
                 log::warn!("outbox complete: {}", err.error.message);
             }
-            emit_outbox(&app, &client_id, "sent", Some(&message.id), None);
-            Ok(message)
+            if let Some(first) = messages.first() {
+                emit_outbox(&app, &client_id, "sent", Some(&first.id), None);
+            }
+            Ok(messages)
         }
         Err(err) if err.is_network() => {
             let attempts = cache
@@ -535,7 +548,7 @@ pub async fn message_send(
                 cache.outbox_give_up(&client_id)?;
                 emit_outbox(&app, &client_id, "failed", None, Some(&err.error.code));
 
-                return Ok(Message {
+                return Ok(vec![Message {
                     id: client_id.clone(),
                     conversation_id,
                     sender_id: me,
@@ -550,10 +563,13 @@ pub async fn message_send(
                     fail_reason: None,
                     attachment: None,
                     attachments: Vec::new(),
-                });
+                    reply_to: None,
+                    forwarded_from: None,
+                    forward_batch_id: None,
+                }]);
             }
 
-            Ok(Message {
+            Ok(vec![Message {
                 id: client_id.clone(),
                 conversation_id,
                 sender_id: me,
@@ -568,7 +584,10 @@ pub async fn message_send(
                 fail_reason: None,
                 attachment: None,
                 attachments: Vec::new(),
-            })
+                reply_to: None,
+                forwarded_from: None,
+                forward_batch_id: None,
+            }])
         }
         Err(err) => {
             if let Err(drop_err) = cache.outbox_drop(&client_id) {

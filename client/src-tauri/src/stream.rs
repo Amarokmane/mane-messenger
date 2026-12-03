@@ -534,12 +534,13 @@ async fn flush_outbox(ctx: &Ctx<'_>) {
                 &entry.client_id,
                 &entry.body,
                 &entry.attachment_ids,
-                None,
+                entry.reply_to_id.as_deref(),
+                &entry.forward_ids,
             )
             .await
         {
-            Ok(message) => {
-                if let Err(err) = ctx.cache.complete_outgoing(&entry.client_id, &message) {
+            Ok(messages) => {
+                if let Err(err) = ctx.cache.complete_outgoing(&entry.client_id, &messages) {
                     log::warn!("outbox complete: {err:?}");
                 }
                 emit(
@@ -548,7 +549,7 @@ async fn flush_outbox(ctx: &Ctx<'_>) {
                     json!({
                         "client_id": entry.client_id,
                         "status": "sent",
-                        "message_id": message.id,
+                        "message_id": messages.first().map(|message| message.id.as_str()),
                     }),
                 );
             }
@@ -813,6 +814,8 @@ mod tests {
             conversation_id: "01J8ZQ8Q8Q8Q8Q8Q8Q8Q8Q8Q8R".to_string(),
             body: "привет".to_string(),
             attachment_ids: vec!["01A".to_string(), "01B".to_string()],
+            reply_to_id: Some("01R".to_string()),
+            forward_ids: vec!["01F".to_string()],
             created_at: 1,
             attempts: 2,
             last_error: Some("local.network".to_string()),
@@ -827,9 +830,11 @@ mod tests {
             "body": back.body,
             "kind": "text",
             "attachment_ids": back.attachment_ids,
-            "reply_to_id": null,
+            "reply_to_id": back.reply_to_id,
+            "forward_ids": back.forward_ids,
         });
         assert_eq!(payload["client_id"], entry.client_id);
         assert_eq!(payload["kind"], "text");
+        assert_eq!(payload["reply_to_id"], "01R");
     }
 }

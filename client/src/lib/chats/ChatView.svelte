@@ -9,43 +9,89 @@
   import { dayKey, formatDay, formatLastSeen, formatMonthYear } from '../time';
   import type { Message } from '../types';
   import Composer from './Composer.svelte';
+  import ForwardDialog from './ForwardDialog.svelte';
   import MessageBubble from './MessageBubble.svelte';
+  import MessageMenu from './MessageMenu.svelte';
+  import SelectionBar from './SelectionBar.svelte';
+  import { copyTextOf, copyToClipboard, forwardBatchOf } from './message-meta';
+
+  type ThreadItem =
+    | { kind: 'single'; message: Message }
+    | { kind: 'batch'; key: string; messages: Message[] };
 
   interface DayGroup {
     key: number;
     label: string;
-    messages: Message[];
+    items: ThreadItem[];
   }
 
   let scroller = $state<HTMLDivElement | null>(null);
   let focusSignal = $state(0);
   let newCount = $state(0);
 
-  let msgMenu = $state<{ message: Message; top: number; left: number } | null>(null);
-  let deleteTarget = $state<{ message: Message; scope: DeleteScope } | null>(null);
+  let msgMenu = $state<{ messages: Message[]; x: number; y: number } | null>(null);
+  let deleteTarget = $state<{ messages: Message[]; scope: DeleteScope } | null>(null);
   let deleteBusy = $state(false);
   let deleteError = $state('');
+
+  let forward = $state<{ ids: string[] } | null>(null);
+  let forwardBusy = $state(false);
+  let forwardError = $state('');
+
+  let selectionMode = $state(false);
+  let selectedIds = $state<string[]>([]);
+  let highlightId = $state<string | null>(null);
+  let highlightTimer: number | null = null;
 
   let lastConversation = '';
   let lastMessageId = '';
 
   const groups = $derived.by<DayGroup[]>(() => {
     const result: DayGroup[] = [];
+    let batch: ThreadItem | null = null;
 
     for (const message of chats.activeMessages) {
       const key = dayKey(message.sentAt);
       let group = result[result.length - 1];
 
       if (!group || group.key !== key) {
-        group = { key, label: formatDay(message.sentAt), messages: [] };
+        group = { key, label: formatDay(message.sentAt), items: [] };
         result.push(group);
+        batch = null;
       }
 
-      group.messages.push(message);
+      const batchId = forwardBatchOf(message);
+      const batchKey = batchId ? `${batchId}:${message.own ? 'own' : 'peer'}` : null;
+
+      if (batchKey && batch && batch.kind === 'batch' && batch.key === batchKey) {
+        batch.messages.push(message);
+        continue;
+      }
+
+      const item: ThreadItem = batchKey
+        ? { kind: 'batch', key: batchKey, messages: [message] }
+        : { kind: 'single', message };
+
+      group.items.push(item);
+      batch = item;
+    }
+
+    // Пачка из одного сообщения — обычный пересланный пузырь с подписью.
+    for (const group of result) {
+      group.items = group.items.map((item) =>
+        item.kind === 'batch' && item.messages.length === 1
+          ? { kind: 'single', message: item.messages[0] }
+          : item,
+      );
     }
 
     return result;
   });
+
+  const selectedMessages = $derived(
+    chats.activeMessages.filter((message) => selectedIds.includes(message.id)),
+  );
+  const canCopySelection = $derived(copyTextOf(selectedMessages).length > 0);
 
   function toggleProfile(): void {
     if (chats.profileOpen) chats.closeProfile();
@@ -70,27 +116,94 @@
     chats.closeProfile();
   }
 
-  function openMessageMenu(event: MouseEvent, message: Message): void {
-    if (message.id.startsWith('pending-')) return;
-
-    event.preventDefault();
-    event.stopPropagation();
-
-    const width = 190;
-    const height = message.own && !message.deleted ? 84 : 44;
-    const top = Math.min(event.clientY, window.innerHeight - height - 8);
-    const left = Math.min(event.clientX, window.innerWidth - width - 8);
-
-    msgMenu = { message, top: Math.max(8, top), left: Math.max(8, left) };
+  function openMessageMenu(messages: Message[], point: { x: number; y: number }): void {
+    const targets = messages.filter((message) => !message.id.startsWith('pending-'));
+    if (targets.length === 0) return;
+    msgMenu = { messages: targets, x: point.x, y: point.y };
   }
 
   function closeMessageMenu(): void {
     msgMenu = null;
   }
 
-  function askDeleteMessage(scope: DeleteScope): void {
-    if (!msgMenu) return;
-    deleteTarget = { message: msgMenu.message, scope };
+  function replyToMessage(message: Message): void {
+    chats.setReply(message);
+    msgMenu = null;
+    writeMessage();
+  }
+
+  function copyMessages(messages: Message[]): void {
+    const text = copyTextOf(messages);
+    msgMenu = null;
+    if (!text) return;
+    void copyToClipboard(text);
+  }
+
+  function openForward(ids: string[]): void {
+    if (ids.length === 0) return;
+    forwardError = '';
+    forward = { ids };
+    msgMenu = null;
+  }
+
+  function startSelection(messages: Message[]): void {
+    selectionMode = true;
+    selectedIds = [...new Set(messages.map((message) => message.id))];
+    msgMenu = null;
+  }
+
+  function toggleSelected(messages: Message[]): void {
+    const ids = messages.map((message) => message.id);
+    const allSelected = ids.every((id) => selectedIds.includes(id));
+
+    if (allSelected) {
+      selectedIds = selectedIds.filter((id) => !ids.includes(id));
+    } else {
+      selectedIds = [...new Set([...selectedIds, ...ids])];
+    }
+  }
+
+  function exitSelection(): void {
+    selectionMode = false;
+    selectedIds = [];
+  }
+
+  function forwardSelection(): void {
+    openForward(
+      selectedMessages
+        .filter((message) => !message.id.startsWith('pending-'))
+        .map((message) => message.id),
+    );
+  }
+
+  function copySelection(): void {
+    if (!canCopySelection) return;
+    void copyToClipboard(copyTextOf(selectedMessages));
+  }
+
+  async function pickForwardTarget(conversationId: string): Promise<void> {
+    if (!forward || forwardBusy) return;
+
+    forwardBusy = true;
+    forwardError = '';
+
+    try {
+      await chats.forward(conversationId, forward.ids);
+      forward = null;
+      exitSelection();
+    } catch (error) {
+      forwardError =
+        error instanceof Error && error.message
+          ? error.message
+          : 'Не удалось переслать сообщения.';
+    } finally {
+      forwardBusy = false;
+    }
+  }
+
+  function askDeleteMessage(messages: Message[], scope: DeleteScope): void {
+    if (messages.length === 0) return;
+    deleteTarget = { messages, scope };
     msgMenu = null;
     deleteError = '';
   }
@@ -108,13 +221,45 @@
     deleteError = '';
 
     try {
-      await chats.deleteMessage(deleteTarget.message.id, deleteTarget.scope);
+      const ids = deleteTarget.messages.map((message) => message.id);
+      for (const id of ids) {
+        await chats.deleteMessage(id, deleteTarget.scope);
+      }
+      if (deleteTarget.scope === 'me') {
+        selectedIds = selectedIds.filter((id) => !ids.includes(id));
+      }
       deleteTarget = null;
     } catch {
       deleteError = 'Не удалось удалить сообщение.';
     } finally {
       deleteBusy = false;
     }
+  }
+
+  function cssEscape(value: string): string {
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+      return CSS.escape(value);
+    }
+    return value.replace(/["\\]/g, '\\$&');
+  }
+
+  function jumpTo(id: string): void {
+    const root = scroller;
+    if (!root || !id) return;
+
+    const target = root.querySelector<HTMLElement>(
+      `[data-message-id="${cssEscape(id)}"]`,
+    );
+    if (!target) return;
+
+    target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    highlightId = id;
+
+    if (highlightTimer !== null) window.clearTimeout(highlightTimer);
+    highlightTimer = window.setTimeout(() => {
+      highlightId = null;
+      highlightTimer = null;
+    }, 1200);
   }
 
   function nearBottom(): boolean {
@@ -133,6 +278,8 @@
   }
 
   async function onScroll(): Promise<void> {
+    if (msgMenu) msgMenu = null;
+
     const el = scroller;
     if (!el) return;
 
@@ -158,7 +305,7 @@
     const element = target instanceof Element ? target : null;
 
     if (msgMenu) {
-      if (!element?.closest('.msg-menu, .msg-more-anchor')) closeMessageMenu();
+      if (!element?.closest('[data-message-menu]')) closeMessageMenu();
     }
 
     if (!chats.profileOpen) return;
@@ -172,12 +319,36 @@
       cancelDeleteMessage();
       return;
     }
+    if (forward) {
+      if (!forwardBusy) forward = null;
+      return;
+    }
+    if (selectionMode) {
+      exitSelection();
+      return;
+    }
     if (msgMenu) {
       closeMessageMenu();
       return;
     }
     if (chats.profileOpen) chats.closeProfile();
   }
+
+  $effect(() => {
+    if (!msgMenu) return;
+
+    const close = () => {
+      msgMenu = null;
+    };
+
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', close);
+
+    return () => {
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+    };
+  });
 
   $effect(() => {
     const conversation = chats.active;
@@ -195,6 +366,10 @@
       lastConversation = conversation.id;
       lastMessageId = id;
       newCount = 0;
+      msgMenu = null;
+      forward = null;
+      highlightId = null;
+      exitSelection();
       scrollToBottom();
       void chats.open(conversation.id);
       return;
@@ -207,7 +382,10 @@
     }
   });
 
-  onDestroy(() => chats.closeProfile());
+  onDestroy(() => {
+    chats.closeProfile();
+    if (highlightTimer !== null) window.clearTimeout(highlightTimer);
+  });
 </script>
 
 <svelte:window onclick={onWindowClick} onkeydown={onWindowKeydown} />
@@ -252,6 +430,16 @@
       </button>
     </header>
 
+    {#if selectionMode}
+      <SelectionBar
+        count={selectedMessages.length}
+        canCopy={canCopySelection}
+        onforward={forwardSelection}
+        oncopy={copySelection}
+        oncancel={exitSelection}
+      />
+    {/if}
+
     <div class="thread">
       <div class="messages scroll-area" bind:this={scroller} onscroll={() => void onScroll()}>
         {#if chats.active.loadingOlder}
@@ -263,8 +451,31 @@
           <div class="day" role="separator">
             <span>{group.label}</span>
           </div>
-          {#each group.messages as message (message.id)}
-            <MessageBubble {message} onmenu={openMessageMenu} />
+          {#each group.items as item (item.kind === 'single' ? item.message.id : item.key)}
+            {#if item.kind === 'single'}
+              <MessageBubble
+                message={item.message}
+                peerName={chats.active.name}
+                selectionMode={selectionMode}
+                selected={selectedIds.includes(item.message.id)}
+                highlight={highlightId === item.message.id}
+                onmenu={openMessageMenu}
+                onselect={toggleSelected}
+                onjump={jumpTo}
+              />
+            {:else}
+              <MessageBubble
+                message={item.messages[0]}
+                batch={item.messages}
+                peerName={chats.active.name}
+                selectionMode={selectionMode}
+                selected={item.messages.every((message) => selectedIds.includes(message.id))}
+                highlight={item.messages.some((message) => message.id === highlightId)}
+                onmenu={openMessageMenu}
+                onselect={toggleSelected}
+                onjump={jumpTo}
+              />
+            {/if}
           {/each}
         {/each}
       </div>
@@ -280,6 +491,8 @@
     <Composer
       onSend={(text, attachments) => chats.send(text, attachments)}
       onTyping={() => chats.notifyTyping()}
+      reply={chats.reply}
+      onCancelReply={() => chats.clearReply()}
       {focusSignal}
     />
 
@@ -338,32 +551,28 @@
     </aside>
 
     {#if msgMenu}
-      <div
-        class="msg-menu"
-        role="menu"
-        aria-label="Действия с сообщением"
-        style:top="{msgMenu.top}px"
-        style:left="{msgMenu.left}px"
-      >
-        <button
-          type="button"
-          role="menuitem"
-          class="msg-menu-item"
-          onclick={() => askDeleteMessage('me')}
-        >
-          Удалить у себя
-        </button>
-        {#if msgMenu.message.own && !msgMenu.message.deleted}
-          <button
-            type="button"
-            role="menuitem"
-            class="msg-menu-item danger"
-            onclick={() => askDeleteMessage('all')}
-          >
-            Удалить у всех
-          </button>
-        {/if}
-      </div>
+      <MessageMenu
+        x={msgMenu.x}
+        y={msgMenu.y}
+        messages={msgMenu.messages}
+        onreply={replyToMessage}
+        oncopy={() => copyMessages(msgMenu?.messages ?? [])}
+        onforward={openForward}
+        ondelete={askDeleteMessage}
+        onselect={startSelection}
+      />
+    {/if}
+
+    {#if forward}
+      <ForwardDialog
+        conversations={chats.conversations}
+        busy={forwardBusy}
+        error={forwardError}
+        onpick={(conversationId) => void pickForwardTarget(conversationId)}
+        onclose={() => {
+          if (!forwardBusy) forward = null;
+        }}
+      />
     {/if}
 
     {#if deleteTarget}
@@ -374,10 +583,10 @@
           </h2>
           <p class="dialog-text">
             {#if deleteTarget.scope === 'all'}
-              Сообщение исчезнет у вас и у собеседника. Вместо текста останется пометка
+              {deleteTarget.messages.length > 1 ? 'Сообщения исчезнут' : 'Сообщение исчезнет'} у вас и у собеседника. Вместо текста останется пометка
               «Сообщение удалено».
             {:else}
-              Сообщение исчезнет только из вашего списка. У собеседника оно останется.
+              {deleteTarget.messages.length > 1 ? 'Сообщения исчезнут' : 'Сообщение исчезнет'} только из вашего списка. У собеседника {deleteTarget.messages.length > 1 ? 'они останутся' : 'оно останется'}.
             {/if}
           </p>
           {#if deleteError}
@@ -777,35 +986,6 @@
     background: color-mix(in srgb, var(--accent) 12%, transparent);
   }
 
-  .msg-menu {
-    position: fixed;
-    z-index: 150;
-    display: flex;
-    flex-direction: column;
-    width: 190px;
-    padding: 4px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface);
-  }
-
-  .msg-menu-item {
-    height: 34px;
-    padding: 0 10px;
-    border-radius: 8px;
-    color: var(--text);
-    font-size: 13px;
-    text-align: left;
-  }
-
-  .msg-menu-item:hover {
-    background: var(--surface-2);
-  }
-
-  .msg-menu-item.danger {
-    color: var(--danger);
-  }
-
   .overlay {
     position: fixed;
     inset: 0;
@@ -901,10 +1081,6 @@
     .profile-panel {
       width: 100%;
       border-left: 0;
-    }
-
-    .msg-menu-item {
-      min-height: 44px;
     }
 
     .overlay {

@@ -6,6 +6,7 @@ import {
   attachmentsOf,
   sendWithAttachments,
 } from './chats/attachments';
+import type { ReplyView } from './chats/message-meta';
 import { connection } from './connection.svelte';
 import { toAppError } from './ipc';
 import { layout } from './layout.svelte';
@@ -91,6 +92,26 @@ function toMessage(message: MessageDto, myId: string): Message {
     deleted,
     attachment: attachments[0] ?? null,
     attachments,
+    replyTo: message.reply_to
+      ? {
+          id: message.reply_to.id,
+          senderId: message.reply_to.sender_id,
+          senderName: message.reply_to.sender_name,
+          kind: message.reply_to.kind,
+          excerpt: message.reply_to.excerpt,
+          hasAttachment: message.reply_to.has_attachment,
+          deleted: message.reply_to.deleted,
+        }
+      : null,
+    forwardedFrom: message.forwarded_from
+      ? {
+          id: message.forwarded_from.id,
+          displayName: message.forwarded_from.display_name,
+          username: message.forwarded_from.username ?? null,
+          avatarUrl: message.forwarded_from.avatar_url ?? null,
+        }
+      : null,
+    forwardBatchId: message.forward_batch_id ?? null,
   } as Message;
 }
 
@@ -106,6 +127,12 @@ function previewOf(message: MessageDto): string {
 function messagePreview(message: Message): string {
   if (message.deleted) return DELETED_PREVIEW;
   return message.text || attachmentsLabel(albumOf(message));
+}
+
+/** Ответ транспорта может быть DTO (snake_case) или уже готовым `Message`. */
+function toSent(raw: MessageDto | Message, myId: string): Message {
+  if ('text' in raw && !('sent_at' in raw)) return raw as Message;
+  return toMessage(raw as MessageDto, myId);
 }
 
 function sortMessages(messages: Message[]): Message[] {  const real = messages.filter((message) => !isPending(message));
@@ -162,6 +189,8 @@ class ChatsStore {
   pendingDeleteId = $state<string | null>(null);
   deleteError = $state<string | null>(null);
   deleting = $state(false);
+  /** Ответ, который сейчас набирается: сообщение и его беседа. */
+  replyTo = $state<{ conversationId: string; message: Message } | null>(null);
   loading = $state(false);
   error = $state<AppErrorBody | null>(null);
 
@@ -212,6 +241,36 @@ class ChatsStore {
     );
   }
 
+  /** Плашка ответа над композером; null — обычная отправка. */
+  get reply(): ReplyView | null {
+    const state = this.replyTo;
+    if (!state) return null;
+
+    const message = state.message;
+    const conversation = this.find(state.conversationId);
+
+    return {
+      senderName:
+        message.own
+          ? (auth.user?.display_name ?? 'Вы')
+          : (conversation?.name ?? 'Собеседник'),
+      excerpt: message.text,
+      hasAttachment: albumOf(message).length > 0,
+      deleted: message.deleted === true,
+    };
+  }
+
+  /** Поставить ответ на сообщение текущей беседы. */
+  setReply(message: Message): void {
+    const conversation = this.active;
+    if (!conversation || isPending(message)) return;
+    this.replyTo = { conversationId: conversation.id, message };
+  }
+
+  clearReply(): void {
+    this.replyTo = null;
+  }
+
   /** Подключение к ядру: поток событий, начальная загрузка списка. */
   async start(): Promise<void> {
     if (this.started) return;
@@ -242,6 +301,7 @@ class ChatsStore {
     this.unsubState = null;
     this.conversations = [];
     this.activeId = null;
+    this.replyTo = null;
     this.mobileOpen = false;
     this.profileOpen = false;
     this.error = null;
@@ -524,16 +584,25 @@ class ChatsStore {
     conversation.updatedAt = pending.sentAt;
     this.sort();
 
+    const replyId =
+      this.replyTo &&
+      this.replyTo.conversationId === conversation.id &&
+      !this.replyTo.message.deleted
+        ? this.replyTo.message.id
+        : null;
+
     try {
       const sent = await sendWithAttachments(
         conversation.id,
         body,
         files.map((item) => item.id),
+        replyId,
       );
       conversation.messages = conversation.messages.filter(
         (message) => message.id !== pending.id,
       );
-      this.upsert(conversation, toMessage(sent, this.myId()));
+      for (const dto of sent) this.upsert(conversation, toSent(dto, this.myId()));
+      if (this.replyTo?.conversationId === conversation.id) this.replyTo = null;
     } catch (error) {
       const failed = conversation.messages.find((message) => message.id === pending.id);
       const failure = toAppError(error);
@@ -543,6 +612,27 @@ class ChatsStore {
       }
       connection.noteError(error);
     }
+  }
+
+  /**
+   * Пересылка сообщений в другую беседу. Транспорт создаёт копии и возвращает
+   * их; вставляем с дедупом по id — WS может доставить те же сообщения.
+   */
+  async forward(targetConversationId: string, messageIds: string[]): Promise<void> {
+    const ids = [...new Set(messageIds.filter(Boolean))].filter(
+      (id) => !id.startsWith('pending-'),
+    ).slice(0, 20);
+    if (ids.length === 0) return;
+
+    const target = this.find(targetConversationId);
+    const sent = await sendWithAttachments(targetConversationId, '', [], null, ids);
+
+    if (!target) {
+      await this.loadConversations({ silent: true });
+      return;
+    }
+
+    for (const dto of sent) this.upsert(target, toSent(dto, this.myId()));
   }
 
   /** Открыть (или создать) чат с найденным пользователем. */
@@ -914,6 +1004,7 @@ class ChatsStore {
     this.activeId = id;
     this.mobileOpen = true;
     this.profileOpen = false;
+    this.replyTo = null;
 
     const conversation = this.find(id);
     if (conversation) conversation.unread = 0;

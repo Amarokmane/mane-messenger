@@ -313,12 +313,35 @@ export function onAttachmentEvent(handler: (event: unknown) => void): () => void
 
 /**
  * Отправка сообщения с вложениями: загрузка завершена, уходят только `attachment_id`.
- * Транспорт принимает массив `attachmentIds` (контракт §6).
+ * Транспорт принимает `attachmentIds`, `replyToId` и `forwardIds` (контракт §5).
+ * Возвращает список созданных сообщений: обычная отправка — одно,
+ * пересылка пачки — по одному на каждый исходный id.
  */
+type SendMessageFn = (
+  conversationId: string,
+  body: string,
+  attachmentIds?: string[],
+  replyToId?: string | null,
+  forwardIds?: string[],
+) => Promise<unknown>;
+
+function sentList(raw: unknown): MessageDto[] {
+  if (Array.isArray(raw)) return raw as MessageDto[];
+  if (raw && typeof raw === 'object') {
+    const messages = (raw as { messages?: unknown }).messages;
+    if (Array.isArray(messages)) return messages as MessageDto[];
+  }
+  return raw ? [raw as MessageDto] : [];
+}
+
 export async function sendWithAttachments(
   conversationId: string,
   body: string,
   attachmentIds: string[] = [],
-): Promise<MessageDto> {
-  return transport.sendMessage(conversationId, body, attachmentIds);
+  replyToId: string | null = null,
+  forwardIds: string[] = [],
+): Promise<MessageDto[]> {
+  const send = transport.sendMessage as unknown as SendMessageFn;
+  const raw = await send(conversationId, body, attachmentIds, replyToId, forwardIds);
+  return sentList(raw);
 }

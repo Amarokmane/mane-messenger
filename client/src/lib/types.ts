@@ -64,6 +64,27 @@ export interface AuthSession {
   current: boolean;
 }
 
+/** Контракт §5: снимок сообщения, на которое отвечают. */
+export interface Reply {
+  id: string;
+  senderId: string;
+  senderName: string;
+  kind: AttachmentKind | 'text';
+  /** Тело, схлопнутые пробелы, не длиннее 120 символов. */
+  excerpt: string;
+  hasAttachment: boolean;
+  /** Оригинал удалён для всех уже после отправки ответа. */
+  deleted: boolean;
+}
+
+/** Контракт §5: автор пересланного сообщения. */
+export interface ForwardedAuthor {
+  id: string;
+  displayName: string;
+  username?: string | null;
+  avatarUrl?: string | null;
+}
+
 export interface Message {
   id: string;
   text: string;
@@ -79,6 +100,12 @@ export interface Message {
   attachment?: Attachment | null;
   /** Все вложения сообщения. */
   attachments?: Attachment[];
+  /** Ответ на сообщение; null — обычное сообщение. */
+  replyTo?: Reply | null;
+  /** Автор пересланного; повторная пересылка сохраняет первого. */
+  forwardedFrom?: ForwardedAuthor | null;
+  /** Общий ULID пачки пересылки; null — не пересылка. */
+  forwardBatchId?: string | null;
 }
 
 export interface UserFolder {

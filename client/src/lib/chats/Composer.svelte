@@ -5,15 +5,20 @@
   import AttachmentGlyph from './AttachmentGlyph.svelte';
   import AttachmentProgress from './AttachmentProgress.svelte';
   import { formatSize, uploadFile, validateFile } from './attachments';
+  import { replyText, type ReplyView } from './message-meta';
 
   let {
     onSend,
     onTyping,
     focusSignal = 0,
+    reply = null,
+    onCancelReply,
   }: {
     onSend: (text: string, attachments: Attachment[]) => void;
     onTyping?: () => void;
     focusSignal?: number;
+    reply?: ReplyView | null;
+    onCancelReply?: () => void;
   } = $props();
 
   /** Пять строк по 20.3px + вертикальные отступы 12px. */
@@ -211,6 +216,24 @@
 </script>
 
 <div class="composer">
+  {#if reply}
+    <div class="reply">
+      <span class="reply-mark" aria-hidden="true"></span>
+      <span class="reply-body">
+        <span class="reply-name">{reply.senderName}</span>
+        <span class="reply-text" class:deleted={reply.deleted}>{replyText(reply)}</span>
+      </span>
+      <button
+        type="button"
+        class="reply-close"
+        title="Отменить ответ"
+        aria-label="Отменить ответ"
+        onclick={() => onCancelReply?.()}
+      >
+        <Icon name="close" size={14} />
+      </button>
+    </div>
+  {/if}
   {#if drafts.length > 0}
     <div class="drafts">
       {#if drafts.length > 1}
@@ -366,6 +389,71 @@
     padding: 8px 16px 10px;
     border-top: 1px solid var(--border);
     background: var(--surface);
+  }
+
+  .reply {
+    display: flex;
+    align-items: stretch;
+    gap: 8px;
+    margin-bottom: 8px;
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface-2);
+  }
+
+  .reply-mark {
+    flex: none;
+    width: 3px;
+    border-radius: 2px;
+    background: var(--accent);
+  }
+
+  .reply-body {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .reply-name {
+    overflow: hidden;
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.3;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .reply-text {
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.35;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .reply-text.deleted {
+    font-style: italic;
+  }
+
+  .reply-close {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    margin-left: auto;
+    border-radius: 6px;
+    color: var(--muted);
+  }
+
+  .reply-close:hover {
+    background: var(--surface);
+    color: var(--text);
   }
 
   .drafts {

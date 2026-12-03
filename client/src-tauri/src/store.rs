@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::AppError;
 use crate::model::{
-    Conversation, ConversationKind, Message, MessageKind, MessageStatus, Role, User,
+    Conversation, ConversationKind, Message, MessageKind, MessageStatus, ReplyRef, Role, User,
+    UserPublic,
 };
 
 const SCHEMA: &str = r#"
@@ -45,6 +46,12 @@ CREATE TABLE IF NOT EXISTS messages (
     fail_reason     TEXT,
     attachment      TEXT,
     attachments     TEXT,
+    reply_to_id       TEXT,
+    reply_sender_name TEXT,
+    reply_excerpt     TEXT,
+    reply_deleted     INTEGER,
+    forwarded_from_name TEXT,
+    forward_batch_id  TEXT,
     state           TEXT NOT NULL DEFAULT 'synced'
 );
 
@@ -55,6 +62,8 @@ CREATE TABLE IF NOT EXISTS outbox (
     conversation_id TEXT NOT NULL,
     body            TEXT NOT NULL,
     attachment_ids  TEXT,
+    reply_to_id     TEXT,
+    forward_ids     TEXT,
     created_at      INTEGER NOT NULL,
     attempts        INTEGER NOT NULL DEFAULT 0,
     last_error      TEXT
@@ -89,6 +98,10 @@ pub struct OutboxEntry {
     pub body: String,
     #[serde(default)]
     pub attachment_ids: Vec<String>,
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
+    #[serde(default)]
+    pub forward_ids: Vec<String>,
     pub created_at: i64,
     #[serde(default)]
     pub attempts: i64,
@@ -373,7 +386,9 @@ impl Cache {
         let (sql, cursor) = if after.is_some() {
             (
                 "SELECT id, conversation_id, sender_id, kind, body, client_id, sent_at,
-                        delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments
+                        delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
+                        reply_to_id, reply_sender_name, reply_excerpt, reply_deleted,
+                        forwarded_from_name, forward_batch_id
                  FROM messages WHERE conversation_id = ?1 AND id > ?2
                  ORDER BY id ASC LIMIT ?3",
                 after.unwrap_or_default().to_string(),
@@ -381,7 +396,9 @@ impl Cache {
         } else {
             (
                 "SELECT id, conversation_id, sender_id, kind, body, client_id, sent_at,
-                        delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments
+                        delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
+                        reply_to_id, reply_sender_name, reply_excerpt, reply_deleted,
+                        forwarded_from_name, forward_batch_id
                  FROM messages WHERE conversation_id = ?1 AND (?2 IS NULL OR id < ?2)
                  ORDER BY id DESC LIMIT ?3",
                 before.unwrap_or_default().to_string(),
@@ -509,6 +526,7 @@ impl Cache {
     // --- outbox -------------------------------------------------------------
 
     /// Кладёт исходящее в кэш и очередь. `client_id` не меняется при повторах.
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_outgoing(
         &self,
         conversation_id: &str,
@@ -516,6 +534,8 @@ impl Cache {
         sender_id: &str,
         body: &str,
         attachment_ids: &[String],
+        reply_to_id: Option<&str>,
+        forward_ids: &[String],
         now: i64,
     ) -> Result<(), AppError> {
         let mut conn = self.lock()?;
@@ -530,30 +550,39 @@ impl Cache {
         .map_err(sql_error)?;
 
         let attachment_ids = serde_json::to_string(attachment_ids).unwrap_or_else(|_| "[]".into());
+        let forward_ids = serde_json::to_string(forward_ids).unwrap_or_else(|_| "[]".into());
         tx.execute(
-            "INSERT INTO outbox (client_id, conversation_id, body, attachment_ids, created_at, attempts, last_error)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL)
+            "INSERT INTO outbox (client_id, conversation_id, body, attachment_ids, reply_to_id,
+                                 forward_ids, created_at, attempts, last_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL)
              ON CONFLICT(client_id) DO NOTHING",
-            params![client_id, conversation_id, body, attachment_ids, now],
+            params![
+                client_id,
+                conversation_id,
+                body,
+                attachment_ids,
+                reply_to_id,
+                forward_ids,
+                now
+            ],
         )
         .map_err(sql_error)?;
 
         tx.commit().map_err(sql_error)
     }
 
-    /// Успешная отправка: убрать из очереди, заменить локальную строку серверной.
-    pub fn complete_outgoing(&self, client_id: &str, message: &Message) -> Result<(), AppError> {
+    /// Успешная отправка: убрать из очереди, заменить локальную строку серверными.
+    pub fn complete_outgoing(&self, client_id: &str, messages: &[Message]) -> Result<(), AppError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_error)?;
 
         tx.execute("DELETE FROM outbox WHERE client_id = ?1", [client_id])
             .map_err(sql_error)?;
-        tx.execute(
-            "DELETE FROM messages WHERE client_id = ?1 AND id <> ?2",
-            params![client_id, message.id],
-        )
-        .map_err(sql_error)?;
-        upsert_message(&tx, message)?;
+        tx.execute("DELETE FROM messages WHERE client_id = ?1", [client_id])
+            .map_err(sql_error)?;
+        for message in messages {
+            upsert_message(&tx, message)?;
+        }
 
         tx.commit().map_err(sql_error)
     }
@@ -562,7 +591,8 @@ impl Cache {
         let conn = self.lock()?;
         let mut statement = conn
             .prepare(
-                "SELECT client_id, conversation_id, body, created_at, attempts, last_error, attachment_ids
+                "SELECT client_id, conversation_id, body, created_at, attempts, last_error,
+                        attachment_ids, reply_to_id, forward_ids
                  FROM outbox ORDER BY created_at ASC",
             )
             .map_err(sql_error)?;
@@ -570,6 +600,7 @@ impl Cache {
         let rows = statement
             .query_map([], |row| {
                 let raw_attachment_ids: Option<String> = row.get(6)?;
+                let raw_forward_ids: Option<String> = row.get(8)?;
                 Ok(OutboxEntry {
                     client_id: row.get(0)?,
                     conversation_id: row.get(1)?,
@@ -578,6 +609,10 @@ impl Cache {
                     attempts: row.get(4)?,
                     last_error: row.get(5)?,
                     attachment_ids: raw_attachment_ids
+                        .and_then(|raw| serde_json::from_str(&raw).ok())
+                        .unwrap_or_default(),
+                    reply_to_id: row.get(7)?,
+                    forward_ids: raw_forward_ids
                         .and_then(|raw| serde_json::from_str(&raw).ok())
                         .unwrap_or_default(),
                 })
@@ -754,7 +789,15 @@ fn migrate(conn: &Connection) -> Result<(), AppError> {
     // Ошибку «duplicate column name» (колонка уже есть) игнорируем.
     let _ = conn.execute("ALTER TABLE messages ADD COLUMN attachment TEXT", []);
     let _ = conn.execute("ALTER TABLE messages ADD COLUMN attachments TEXT", []);
+    let _ = conn.execute("ALTER TABLE messages ADD COLUMN reply_to_id TEXT", []);
+    let _ = conn.execute("ALTER TABLE messages ADD COLUMN reply_sender_name TEXT", []);
+    let _ = conn.execute("ALTER TABLE messages ADD COLUMN reply_excerpt TEXT", []);
+    let _ = conn.execute("ALTER TABLE messages ADD COLUMN reply_deleted INTEGER", []);
+    let _ = conn.execute("ALTER TABLE messages ADD COLUMN forwarded_from_name TEXT", []);
+    let _ = conn.execute("ALTER TABLE messages ADD COLUMN forward_batch_id TEXT", []);
     let _ = conn.execute("ALTER TABLE outbox ADD COLUMN attachment_ids TEXT", []);
+    let _ = conn.execute("ALTER TABLE outbox ADD COLUMN reply_to_id TEXT", []);
+    let _ = conn.execute("ALTER TABLE outbox ADD COLUMN forward_ids TEXT", []);
     let _ = conn.execute("ALTER TABLE conversations ADD COLUMN peer_username TEXT", []);
     Ok(())
 }
@@ -787,7 +830,9 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
 }
 
 const MESSAGE_COLUMNS: &str = "id, conversation_id, sender_id, kind, body, client_id, sent_at,
-     delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments";
+     delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
+     reply_to_id, reply_sender_name, reply_excerpt, reply_deleted, forwarded_from_name,
+     forward_batch_id";
 
 fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
     let delivered_at: Option<i64> = row.get(7)?;
@@ -815,6 +860,32 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         attachments.push(item);
     }
 
+    let reply_to_id: Option<String> = row.get(14)?;
+    let reply_to = match reply_to_id {
+        Some(id) => Some(ReplyRef {
+            id,
+            // Автор ответа в кэше не хранится: UI показывает имя и выдержку.
+            sender_id: String::new(),
+            sender_name: row.get::<_, Option<String>>(15)?.unwrap_or_default(),
+            kind: MessageKind::Text,
+            excerpt: row.get::<_, Option<String>>(16)?.unwrap_or_default(),
+            has_attachment: false,
+            deleted: row.get::<_, Option<i64>>(17)?.unwrap_or(0) != 0,
+        }),
+        None => None,
+    };
+
+    let forwarded_from =
+        row.get::<_, Option<String>>(18)?
+            .map(|display_name| UserPublic {
+                id: String::new(),
+                username: None,
+                display_name,
+                avatar_url: None,
+                online: false,
+                last_seen: None,
+            });
+
     Ok(Message {
         id: row.get(0)?,
         conversation_id: row.get(1)?,
@@ -830,6 +901,9 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         fail_reason: row.get(10)?,
         attachment,
         attachments,
+        reply_to,
+        forwarded_from,
+        forward_batch_id: row.get(19)?,
     })
 }
 
@@ -844,8 +918,11 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
 
     conn.execute(
         "INSERT INTO messages (id, conversation_id, sender_id, kind, body, client_id, sent_at,
-                               delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'synced', ?12, ?13)
+                               delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
+                               reply_to_id, reply_sender_name, reply_excerpt, reply_deleted,
+                               forwarded_from_name, forward_batch_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'synced', ?12, ?13,
+                 ?14, ?15, ?16, ?17, ?18, ?19)
          ON CONFLICT(id) DO UPDATE SET
              conversation_id = excluded.conversation_id,
              sender_id = excluded.sender_id,
@@ -859,6 +936,12 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
              fail_reason = excluded.fail_reason,
              attachment = excluded.attachment,
              attachments = excluded.attachments,
+             reply_to_id = excluded.reply_to_id,
+             reply_sender_name = excluded.reply_sender_name,
+             reply_excerpt = excluded.reply_excerpt,
+             reply_deleted = excluded.reply_deleted,
+             forwarded_from_name = excluded.forwarded_from_name,
+             forward_batch_id = excluded.forward_batch_id,
              state = 'synced'",
         params![
             message.id,
@@ -885,6 +968,18 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
             } else {
                 serde_json::to_string(&message.attachments).ok()
             },
+            message.reply_to.as_ref().map(|reply| reply.id.clone()),
+            message.reply_to.as_ref().map(|reply| reply.sender_name.clone()),
+            message.reply_to.as_ref().map(|reply| reply.excerpt.clone()),
+            message
+                .reply_to
+                .as_ref()
+                .map(|reply| if reply.deleted { 1i64 } else { 0 }),
+            message
+                .forwarded_from
+                .as_ref()
+                .map(|user| user.display_name.clone()),
+            message.forward_batch_id.clone(),
         ],
     )
     .map_err(sql_error)?;
@@ -954,6 +1049,9 @@ mod tests {
             fail_reason: None,
             attachment: None,
             attachments: Vec::new(),
+            reply_to: None,
+            forwarded_from: None,
+            forward_batch_id: None,
         }
     }
 
@@ -961,13 +1059,24 @@ mod tests {
     fn outbox_roundtrip_and_attempts() {
         let cache = Cache::open_memory();
         cache
-            .enqueue_outgoing("c1", "k1", "me", "hello", &["01A".into()], 10)
+            .enqueue_outgoing(
+                "c1",
+                "k1",
+                "me",
+                "hello",
+                &["01A".into()],
+                Some("01R"),
+                &["01F".into()],
+                10,
+            )
             .expect("enqueue");
 
         let entries = cache.outbox_entries().expect("list");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].client_id, "k1");
         assert_eq!(entries[0].attempts, 0);
+        assert_eq!(entries[0].reply_to_id.as_deref(), Some("01R"));
+        assert_eq!(entries[0].forward_ids, vec!["01F".to_string()]);
 
         assert_eq!(
             cache
@@ -997,12 +1106,12 @@ mod tests {
     fn complete_outgoing_replaces_placeholder() {
         let cache = Cache::open_memory();
         cache
-            .enqueue_outgoing("c1", "k1", "me", "hi", &[], 10)
+            .enqueue_outgoing("c1", "k1", "me", "hi", &[], None, &[], 10)
             .expect("enqueue");
 
         let mut server = message("srv1", "c1", "me", "k1");
         server.status = MessageStatus::Sent;
-        cache.complete_outgoing("k1", &server).expect("complete");
+        cache.complete_outgoing("k1", &[server]).expect("complete");
 
         assert!(cache.outbox_entries().expect("list").is_empty());
         let (items, _) = cache.load_messages("c1", None, None, 50).expect("page");
@@ -1060,7 +1169,7 @@ mod tests {
             .upsert_message(&message("a1", "c1", "p1", ""))
             .expect("insert");
         cache
-            .enqueue_outgoing("c1", "k9", "me", "x", &[], 1)
+            .enqueue_outgoing("c1", "k9", "me", "x", &[], None, &[], 1)
             .expect("enqueue");
         assert_eq!(cache.max_message_id().expect("max"), Some("a1".to_string()));
     }
@@ -1141,6 +1250,92 @@ mod tests {
         // Повторное открытие не должно падать на уже добавленной колонке.
         drop(cache);
         let cache = Cache::open(&path).expect("reopen");
+        drop(cache);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn message_reply_and_forward_survive_cache() {
+        let cache = Cache::open_memory();
+        let mut item = message("a1", "c1", "p1", "");
+        item.reply_to = Some(ReplyRef {
+            id: "a0".to_string(),
+            sender_id: "p2".to_string(),
+            sender_name: "Аня".to_string(),
+            kind: MessageKind::Text,
+            excerpt: "hello".to_string(),
+            has_attachment: false,
+            deleted: true,
+        });
+        item.forwarded_from = Some(UserPublic {
+            id: "p3".to_string(),
+            username: None,
+            display_name: "Боря".to_string(),
+            avatar_url: None,
+            online: false,
+            last_seen: None,
+        });
+        item.forward_batch_id = Some("b1".to_string());
+        cache.upsert_message(&item).expect("insert");
+
+        let (items, _) = cache.load_messages("c1", None, None, 10).expect("page");
+        let stored = &items[0];
+        assert_eq!(
+            stored.reply_to.as_ref().map(|reply| reply.sender_name.as_str()),
+            Some("Аня")
+        );
+        assert_eq!(
+            stored.reply_to.as_ref().map(|reply| reply.excerpt.as_str()),
+            Some("hello")
+        );
+        assert_eq!(
+            stored.reply_to.as_ref().map(|reply| reply.deleted),
+            Some(true)
+        );
+        assert_eq!(
+            stored
+                .forwarded_from
+                .as_ref()
+                .map(|user| user.display_name.as_str()),
+            Some("Боря")
+        );
+        assert_eq!(stored.forward_batch_id.as_deref(), Some("b1"));
+    }
+
+    #[test]
+    fn old_messages_table_reads_null_reply_and_forward() {
+        let path = temp_db_path();
+        {
+            // Схема до появления ответов и пересылки.
+            let conn = Connection::open(&path).expect("raw open");
+            conn.execute_batch(
+                "CREATE TABLE messages (
+                     id              TEXT PRIMARY KEY NOT NULL,
+                     conversation_id TEXT NOT NULL,
+                     sender_id       TEXT NOT NULL,
+                     kind            TEXT NOT NULL,
+                     body            TEXT NOT NULL,
+                     client_id       TEXT UNIQUE,
+                     sent_at         INTEGER NOT NULL,
+                     delivered_at    INTEGER,
+                     read_at         INTEGER,
+                     failed_at       INTEGER,
+                     fail_reason     TEXT,
+                     state           TEXT NOT NULL DEFAULT 'synced'
+                 );
+                 INSERT INTO messages (id, conversation_id, sender_id, kind, body, client_id, sent_at)
+                 VALUES ('a1', 'c1', 'p1', 'text', 'hi', NULL, 1);",
+            )
+            .expect("old schema");
+        }
+
+        let cache = Cache::open(&path).expect("migrated open");
+        let (items, _) = cache.load_messages("c1", None, None, 10).expect("page");
+        assert_eq!(items.len(), 1);
+        assert!(items[0].reply_to.is_none());
+        assert!(items[0].forwarded_from.is_none());
+        assert!(items[0].forward_batch_id.is_none());
+
         drop(cache);
         cleanup_db(&path);
     }

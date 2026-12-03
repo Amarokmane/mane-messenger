@@ -3731,3 +3731,483 @@ async fn message_retry_with_same_client_id_keeps_attachments() {
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(page["items"].as_array().expect("items").len(), 1);
 }
+
+// --- M6: ответы и пересылка ---
+
+async fn post_message(
+    server: &TestServer,
+    cookie: &str,
+    conversation_id: &str,
+    payload: Value,
+) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            &format!("/api/v1/conversations/{conversation_id}/messages"),
+            Some(payload),
+            Some(cookie),
+            true,
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+#[tokio::test]
+async fn reply_to_message_has_snapshot_and_excerpt() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (a_id, a_cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let (_b_id, b_cookie) = new_user(&server, "b@b.c", None).await;
+    let conversation_id = open_conversation(&server, &a_cookie, "b@b.c").await;
+
+    let (status, original) = send_text(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &Ulid::new().to_string(),
+        "  hello   world\n\nnext ",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{original}");
+    let original_id = original["message"]["id"]
+        .as_str()
+        .expect("original id")
+        .to_string();
+
+    let (status, reply) = post_message(
+        &server,
+        &b_cookie,
+        &conversation_id,
+        json!({
+            "client_id": Ulid::new().to_string(),
+            "body": "ответ",
+            "reply_to_id": original_id,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let reference = &reply["message"]["reply_to"];
+    assert_eq!(reference["id"], original_id.as_str());
+    assert_eq!(reference["sender_id"], a_id.as_str());
+    assert_eq!(reference["sender_name"], "Test");
+    assert_eq!(reference["kind"], "text");
+    assert_eq!(reference["excerpt"], "hello world next");
+    assert_eq!(reference["has_attachment"], false);
+    assert_eq!(reference["deleted"], false);
+
+    // Снимок нужен и в истории, и в last_message списка бесед.
+    let (status, page) = messages_page(&server, &b_cookie, &conversation_id, "").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let items = page["items"].as_array().expect("items");
+    assert_eq!(
+        items.last().expect("reply")["reply_to"]["id"],
+        original_id.as_str()
+    );
+
+    let (status, list) = conversations(&server, &b_cookie).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let conversation = list["items"]
+        .as_array()
+        .expect("conversations")
+        .iter()
+        .find(|item| item["id"] == conversation_id.as_str())
+        .expect("conversation");
+    assert_eq!(
+        conversation["last_message"]["reply_to"]["excerpt"],
+        "hello world next"
+    );
+
+    // Длинное тело обрезается до 120 символов.
+    let long = "a".repeat(200);
+    let (status, long_message) = send_text(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &Ulid::new().to_string(),
+        &long,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{long_message}");
+    let long_id = long_message["message"]["id"]
+        .as_str()
+        .expect("long id")
+        .to_string();
+    let (status, reply) = post_message(
+        &server,
+        &b_cookie,
+        &conversation_id,
+        json!({
+            "client_id": Ulid::new().to_string(),
+            "body": "ещё ответ",
+            "reply_to_id": long_id,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(
+        reply["message"]["reply_to"]["excerpt"],
+        "a".repeat(120).as_str()
+    );
+}
+
+#[tokio::test]
+async fn reply_target_must_be_visible_in_same_conversation() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let (_b_id, b_cookie) = new_user(&server, "b@b.c", None).await;
+    let (_c_id, _c_cookie) = new_user(&server, "c@b.c", None).await;
+    let conversation_id = open_conversation(&server, &a_cookie, "b@b.c").await;
+    let other_conversation = open_conversation(&server, &a_cookie, "c@b.c").await;
+
+    let reply = |reply_to_id: String| {
+        json!({
+            "client_id": Ulid::new().to_string(),
+            "body": "ответ",
+            "reply_to_id": reply_to_id,
+        })
+    };
+
+    // Несуществующее сообщение.
+    let (status, body) = post_message(
+        &server,
+        &b_cookie,
+        &conversation_id,
+        reply(Ulid::new().to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "reply_not_found");
+
+    // Сообщение из чужой беседы.
+    let (status, foreign) = send_text(
+        &server,
+        &a_cookie,
+        &other_conversation,
+        &Ulid::new().to_string(),
+        "другая беседа",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{foreign}");
+    let foreign_id = foreign["message"]["id"]
+        .as_str()
+        .expect("foreign id")
+        .to_string();
+    let (status, body) =
+        post_message(&server, &b_cookie, &conversation_id, reply(foreign_id)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "reply_not_found");
+
+    // Скрытое у меня сообщение.
+    let (status, hidden) = send_text(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &Ulid::new().to_string(),
+        "скрою у себя",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{hidden}");
+    let hidden_id = hidden["message"]["id"]
+        .as_str()
+        .expect("hidden id")
+        .to_string();
+    let (status, body) = delete_message(&server, &b_cookie, &hidden_id, "me").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = post_message(
+        &server,
+        &b_cookie,
+        &conversation_id,
+        reply(hidden_id.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "reply_not_found");
+
+    // Удалённое для всех.
+    let (status, deleted) = send_text(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &Ulid::new().to_string(),
+        "удалю для всех",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{deleted}");
+    let deleted_id = deleted["message"]["id"]
+        .as_str()
+        .expect("deleted id")
+        .to_string();
+    let (status, body) = delete_message(&server, &a_cookie, &deleted_id, "all").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) =
+        post_message(&server, &b_cookie, &conversation_id, reply(deleted_id)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "reply_not_found");
+
+    // Ответ и пересылка одновременно запрещены.
+    let (status, body) = post_message(
+        &server,
+        &b_cookie,
+        &conversation_id,
+        json!({
+            "client_id": Ulid::new().to_string(),
+            "body": "нельзя",
+            "reply_to_id": hidden_id,
+            "forward_ids": [hidden_id],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "reply_not_allowed");
+}
+
+#[tokio::test]
+async fn forward_single_message_copies_body_and_attachments() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (a_id, a_cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let (_b_id, b_cookie) = new_user(&server, "b@b.c", None).await;
+    let (_c_id, c_cookie) = new_user(&server, "c@b.c", None).await;
+    let source_conversation = open_conversation(&server, &a_cookie, "b@b.c").await;
+    let target_conversation = open_conversation(&server, &b_cookie, "c@b.c").await;
+
+    let (status, uploaded) = upload_file(
+        &server,
+        &a_cookie,
+        "image/png",
+        "photo.png",
+        &png_bytes(160, 120),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{uploaded}");
+    let attachment_id = uploaded["attachment"]["id"]
+        .as_str()
+        .expect("attachment id")
+        .to_string();
+
+    let (status, sent) = send_attachment(
+        &server,
+        &a_cookie,
+        &source_conversation,
+        &Ulid::new().to_string(),
+        "подпись",
+        &attachment_id,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{sent}");
+    let source = &sent["message"];
+    let source_id = source["id"].as_str().expect("source id").to_string();
+    let source_sha = source["attachments"][0]["blob_sha"]
+        .as_str()
+        .expect("source sha")
+        .to_string();
+    let source_attachment_id = source["attachments"][0]["id"]
+        .as_str()
+        .expect("source attachment id")
+        .to_string();
+
+    let (status, forwarded) = post_message(
+        &server,
+        &b_cookie,
+        &target_conversation,
+        json!({
+            "client_id": Ulid::new().to_string(),
+            "forward_ids": [source_id],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{forwarded}");
+    let message = &forwarded["message"];
+    assert_eq!(message["body"], "подпись");
+    assert_eq!(message["kind"], "image");
+    assert_eq!(message["reply_to"], Value::Null);
+    assert!(message["forward_batch_id"].is_string());
+    assert_eq!(message["forwarded_from"]["id"], a_id.as_str());
+    assert_eq!(message["forwarded_from"]["display_name"], "Test");
+    assert_eq!(message["attachments"][0]["blob_sha"], source_sha.as_str());
+    assert_ne!(
+        message["attachments"][0]["id"].as_str(),
+        Some(source_attachment_id.as_str())
+    );
+    assert_eq!(forwarded["messages"].as_array().expect("messages").len(), 1);
+
+    let (status, page) = messages_page(&server, &c_cookie, &target_conversation, "").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let items = page["items"].as_array().expect("items");
+    assert_eq!(items.last().expect("message")["id"], message["id"]);
+    assert_eq!(
+        items.last().expect("message")["attachments"][0]["blob_sha"],
+        source_sha.as_str()
+    );
+}
+
+#[tokio::test]
+async fn group_forward_keeps_order_and_is_idempotent() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let (_b_id, b_cookie) = new_user(&server, "b@b.c", None).await;
+    let (_c_id, c_cookie) = new_user(&server, "c@b.c", None).await;
+    let source_conversation = open_conversation(&server, &a_cookie, "b@b.c").await;
+    let target_conversation = open_conversation(&server, &b_cookie, "c@b.c").await;
+
+    let mut source_ids = Vec::new();
+    for text in ["первое", "второе", "третье"] {
+        let (status, sent) = send_text(
+            &server,
+            &a_cookie,
+            &source_conversation,
+            &Ulid::new().to_string(),
+            text,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{sent}");
+        source_ids.push(
+            sent["message"]["id"]
+                .as_str()
+                .expect("source id")
+                .to_string(),
+        );
+    }
+    let forward_ids = vec![
+        source_ids[2].clone(),
+        source_ids[0].clone(),
+        source_ids[1].clone(),
+    ];
+    let payload = json!({
+        "client_id": Ulid::new().to_string(),
+        "body": "игнорируется",
+        "kind": "file",
+        "attachment_ids": [],
+        "forward_ids": forward_ids,
+    });
+
+    let (status, forwarded) =
+        post_message(&server, &b_cookie, &target_conversation, payload.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{forwarded}");
+    let messages = forwarded["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 3, "{forwarded}");
+    assert_eq!(messages[0]["body"], "третье");
+    assert_eq!(messages[1]["body"], "первое");
+    assert_eq!(messages[2]["body"], "второе");
+    let batch_id = messages[0]["forward_batch_id"]
+        .as_str()
+        .expect("batch id")
+        .to_string();
+    for message in messages {
+        assert_eq!(message["forward_batch_id"], batch_id.as_str());
+        assert_eq!(message["kind"], "text");
+        assert_eq!(
+            message["attachments"]
+                .as_array()
+                .expect("attachments")
+                .len(),
+            0
+        );
+    }
+
+    let (status, page) = messages_page(&server, &c_cookie, &target_conversation, "").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let items = page["items"].as_array().expect("items");
+    let tail: Vec<&Value> = items.iter().rev().take(3).rev().collect();
+    assert_eq!(tail[0]["id"], messages[0]["id"]);
+    assert_eq!(tail[1]["id"], messages[1]["id"]);
+    assert_eq!(tail[2]["id"], messages[2]["id"]);
+
+    // Повтор с тем же client_id возвращает те же сообщения.
+    let (status, repeated) = post_message(&server, &b_cookie, &target_conversation, payload).await;
+    assert_eq!(status, StatusCode::OK, "{repeated}");
+    let repeated_messages = repeated["messages"].as_array().expect("messages");
+    assert_eq!(repeated_messages.len(), 3);
+    let first_ids: Vec<&str> = messages
+        .iter()
+        .map(|message| message["id"].as_str().expect("id"))
+        .collect();
+    let repeated_ids: Vec<&str> = repeated_messages
+        .iter()
+        .map(|message| message["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(first_ids, repeated_ids);
+}
+
+#[tokio::test]
+async fn forward_rejects_deleted_foreign_and_too_many_sources() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let (_b_id, b_cookie) = new_user(&server, "b@b.c", None).await;
+    let (_c_id, c_cookie) = new_user(&server, "c@b.c", None).await;
+    let (_d_id, _d_cookie) = new_user(&server, "d@b.c", None).await;
+    let source_conversation = open_conversation(&server, &a_cookie, "b@b.c").await;
+    let target_conversation = open_conversation(&server, &b_cookie, "c@b.c").await;
+    let foreign_target = open_conversation(&server, &c_cookie, "d@b.c").await;
+
+    let (status, deleted) = send_text(
+        &server,
+        &a_cookie,
+        &source_conversation,
+        &Ulid::new().to_string(),
+        "удалённое",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{deleted}");
+    let deleted_id = deleted["message"]["id"]
+        .as_str()
+        .expect("deleted id")
+        .to_string();
+    let (status, body) = delete_message(&server, &a_cookie, &deleted_id, "all").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let (status, body) = post_message(
+        &server,
+        &b_cookie,
+        &target_conversation,
+        json!({
+            "client_id": Ulid::new().to_string(),
+            "forward_ids": [deleted_id],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "forward_not_found");
+
+    // Сообщение из беседы, где отправитель не участник.
+    let (status, foreign_message) = send_text(
+        &server,
+        &a_cookie,
+        &source_conversation,
+        &Ulid::new().to_string(),
+        "чужая беседа",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{foreign_message}");
+    let foreign_id = foreign_message["message"]["id"]
+        .as_str()
+        .expect("foreign id")
+        .to_string();
+    let (status, body) = post_message(
+        &server,
+        &c_cookie,
+        &foreign_target,
+        json!({
+            "client_id": Ulid::new().to_string(),
+            "forward_ids": [foreign_id],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "forward_not_found");
+
+    let too_many: Vec<String> = (0..21).map(|_| Ulid::new().to_string()).collect();
+    let (status, body) = post_message(
+        &server,
+        &b_cookie,
+        &target_conversation,
+        json!({
+            "client_id": Ulid::new().to_string(),
+            "forward_ids": too_many,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "forward_limit");
+}
