@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0b0b0c"/>
+      <stop offset="0.55" stop-color="#141416"/>
+      <stop offset="1" stop-color="#08080a"/>
+    </linearGradient>
+    <linearGradient id="panel" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2a2a2e" stop-opacity="0.65"/>
+      <stop offset="1" stop-color="#161618" stop-opacity="0.2"/>
+    </linearGradient>
+    <linearGradient id="line" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#5a5a60" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#6c6c72" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#5a5a60" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="45"/>
+    </filter>
+  </defs>
+  <rect width="1920" height="1080" fill="url(#bg)"/>
+  <g filter="url(#soft)" opacity="0.55">
+    <circle cx="1460" cy="300" r="300" fill="#26262a"/>
+    <circle cx="420" cy="820" r="340" fill="#1d1d20"/>
+  </g>
+  <g fill="url(#panel)" stroke="#3a3a3f" stroke-opacity="0.4">
+    <rect x="220" y="200" width="420" height="420" rx="96" transform="rotate(-12 430 410)"/>
+    <rect x="1280" y="560" width="440" height="440" rx="96" transform="rotate(10 1500 780)"/>
+  </g>
+  <path d="M0 760 C 360 700 700 800 1060 760 C 1380 724 1660 780 1920 740" fill="none" stroke="url(#line)" stroke-width="3"/>
+  <path d="M0 860 C 360 800 700 900 1060 860 C 1380 824 1660 880 1920 840" fill="none" stroke="url(#line)" stroke-width="2" opacity="0.6"/>
+</svg>

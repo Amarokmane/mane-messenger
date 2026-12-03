@@ -10,6 +10,7 @@
 
 use std::time::Duration;
 
+use base64::Engine as _;
 use mm_api::{Client, SESSION_COOKIE};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -78,7 +79,7 @@ impl Http {
         body: Option<Value>,
     ) -> Result<Value, AppError> {
         let url = format!("{}{}", client.base_url(), path);
-        let needs_csrf = method == Method::POST || method == Method::DELETE;
+        let needs_csrf = method == Method::POST || method == Method::PUT || method == Method::DELETE;
         let mut request = self.http.request(method, url).query(query);
 
         if needs_csrf {
@@ -366,6 +367,82 @@ impl Http {
         let mut user = envelope.user;
         user.avatar_url = absolute_avatar(client.base_url(), user.avatar_url.take());
         Ok(user)
+    }
+}
+
+/// Внешний вид (контракт §5): личные настройки и каталог фонов.
+///
+/// Форма `appearance` принадлежит клиенту, поэтому JSON передаётся как есть —
+/// Rust не дублирует поля и не ломается при добавлении новых.
+impl Http {
+    pub async fn appearance_get(&self, client: &Client) -> Result<Value, AppError> {
+        self.get_json(client, "/api/v1/me/appearance", &[]).await
+    }
+
+    pub async fn appearance_put(
+        &self,
+        client: &Client,
+        appearance: Value,
+    ) -> Result<Value, AppError> {
+        self.send(
+            client,
+            Method::PUT,
+            "/api/v1/me/appearance",
+            &[],
+            Some(json!({ "appearance": appearance })),
+        )
+        .await
+    }
+
+    pub async fn backgrounds_list(&self, client: &Client) -> Result<Value, AppError> {
+        self.get_json(client, "/api/v1/appearance/backgrounds", &[]).await
+    }
+
+    /// Байты SVG/картинки → `data:` URL, чтобы webview Tauri не ходил в сеть сам.
+    pub async fn background_url(&self, client: &Client, id: &str) -> Result<String, AppError> {
+        let path = format!("/api/v1/appearance/backgrounds/{}", encode_segment(id));
+        let (content_type, bytes) = self.get_raw(client, &path).await?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok(format!("data:{content_type};base64,{encoded}"))
+    }
+
+    async fn get_raw(
+        &self,
+        client: &Client,
+        path: &str,
+    ) -> Result<(String, Vec<u8>), AppError> {
+        let url = format!("{}{}", client.base_url(), path);
+        let mut request = self.http.get(url);
+
+        if let Some(token) = client.token() {
+            request = request.header(reqwest::header::COOKIE, format!("{SESSION_COOKIE}={token}"));
+        }
+
+        let response = request.send().await.map_err(|err| {
+            if err.is_timeout() {
+                AppError::network("Сервер не ответил вовремя")
+            } else {
+                AppError::network(format!("Нет соединения с сервером: {err}"))
+            }
+        })?;
+
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| AppError::network(format!("Не удалось прочитать ответ: {err}")))?;
+
+        if !status.is_success() {
+            return Err(decode_error(status, &bytes));
+        }
+
+        Ok((content_type, bytes.to_vec()))
     }
 }
 

@@ -21,6 +21,7 @@ use axum::{
 };
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::FromRow;
 
 use crate::{
@@ -48,6 +49,20 @@ const CONTACT_CODE_TTL_MS: i64 = 86_400_000;
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// Кэширование аватара.
 const AVATAR_CACHE_CONTROL: &str = "public, max-age=3600";
+/// Предел сериализованной настройки внешнего вида.
+const APPEARANCE_MAX_BYTES: usize = 4096;
+/// Ровно эти цвета обязана содержать палитра.
+const APPEARANCE_COLORS: [&str; 9] = [
+    "bg",
+    "surface",
+    "surface2",
+    "text",
+    "muted",
+    "accent",
+    "accentText",
+    "bubbleOwn",
+    "bubblePeer",
+];
 
 static SEARCH_LIMITER: OnceLock<RateLimiter> = OnceLock::new();
 static RESOLVE_LIMITER: OnceLock<RateLimiter> = OnceLock::new();
@@ -107,6 +122,17 @@ struct ContactCodeResponse {
 struct AvatarResponse {
     avatar_url: String,
     avatar_updated_at: i64,
+}
+
+#[derive(Deserialize)]
+struct SetAppearanceRequest {
+    appearance: Value,
+}
+
+#[derive(Serialize)]
+struct AppearanceResponse {
+    appearance: Value,
+    updated_at: i64,
 }
 
 #[derive(Deserialize)]
@@ -181,6 +207,10 @@ impl IntoResponse for UserError {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/me", patch(update_me))
+        .route(
+            "/api/v1/me/appearance",
+            get(get_appearance).put(put_appearance),
+        )
         .route("/api/v1/me/avatar", post(upload_avatar))
         .route("/api/v1/users/search", get(search_users))
         .route("/api/v1/users/{id}/avatar", get(user_avatar))
@@ -287,6 +317,197 @@ async fn update_me(
             last_seen: row.last_seen,
         },
     }))
+}
+
+/// `GET /api/v1/me/appearance` — настройка внешнего вида текущего пользователя.
+async fn get_appearance(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    auth: AuthUser,
+) -> Result<Json<AppearanceResponse>, AppError> {
+    let row: Option<(String, i64)> =
+        sqlx::query_as("SELECT appearance, updated_at FROM user_settings WHERE user_id = ?")
+            .bind(&auth.user.id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|err| db_error(err, &request_id, "appearance lookup"))?;
+
+    let Some((stored, updated_at)) = row else {
+        return Ok(Json(AppearanceResponse {
+            appearance: Value::Null,
+            updated_at: 0,
+        }));
+    };
+
+    let appearance: Value = serde_json::from_str(&stored).map_err(|err| {
+        tracing::error!(error = %err, "stored appearance is not valid JSON");
+        AppError::internal(request_id.clone())
+    })?;
+
+    Ok(Json(AppearanceResponse {
+        appearance,
+        updated_at,
+    }))
+}
+
+/// `PUT /api/v1/me/appearance` — проверка и upsert настройки внешнего вида.
+async fn put_appearance(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    auth: AuthUser,
+    body: Bytes,
+) -> Result<Json<AppearanceResponse>, AppError> {
+    let request: SetAppearanceRequest = serde_json::from_slice(&body)
+        .map_err(|_| AppError::validation_failed(request_id.clone()))?;
+
+    if !validate_appearance(&request.appearance) {
+        return Err(AppError::validation_failed(request_id));
+    }
+
+    let serialized = serde_json::to_string(&request.appearance).map_err(|err| {
+        tracing::error!(error = %err, "appearance serialization failed");
+        AppError::internal(request_id.clone())
+    })?;
+
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|err| db_error(err, &request_id, "appearance begin"))?;
+
+    let previous: Option<i64> =
+        sqlx::query_scalar("SELECT updated_at FROM user_settings WHERE user_id = ?")
+            .bind(&auth.user.id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| db_error(err, &request_id, "appearance previous"))?;
+
+    // Монотонность: два PUT подряд не должны дать одинаковый updated_at.
+    let updated_at = now_ms().max(previous.map_or(0, |value| value.saturating_add(1)));
+
+    sqlx::query(
+        "INSERT INTO user_settings (user_id, appearance, updated_at) VALUES (?, ?, ?) \
+         ON CONFLICT(user_id) DO UPDATE SET \
+         appearance = excluded.appearance, updated_at = excluded.updated_at",
+    )
+    .bind(&auth.user.id)
+    .bind(&serialized)
+    .bind(updated_at)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| db_error(err, &request_id, "appearance upsert"))?;
+
+    tx.commit()
+        .await
+        .map_err(|err| db_error(err, &request_id, "appearance commit"))?;
+
+    Ok(Json(AppearanceResponse {
+        appearance: request.appearance,
+        updated_at,
+    }))
+}
+
+/// Проверяет форму `appearance` из §5 контракта.
+fn validate_appearance(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+
+    let Ok(serialized) = serde_json::to_string(value) else {
+        return false;
+    };
+    if serialized.len() > APPEARANCE_MAX_BYTES {
+        return false;
+    }
+
+    if object.get("version").and_then(Value::as_i64) != Some(1) {
+        return false;
+    }
+    if !matches!(
+        object.get("theme").and_then(Value::as_str),
+        Some("dark" | "light" | "custom")
+    ) {
+        return false;
+    }
+    if !matches!(
+        object.get("density").and_then(Value::as_str),
+        Some("cozy" | "compact")
+    ) {
+        return false;
+    }
+    if !int_in_range(object, "radius", 0, 24) {
+        return false;
+    }
+
+    let Some(colors) = object.get("colors").and_then(Value::as_object) else {
+        return false;
+    };
+    if colors.len() != APPEARANCE_COLORS.len() {
+        return false;
+    }
+    for key in APPEARANCE_COLORS {
+        if !colors
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(is_hex_color)
+        {
+            return false;
+        }
+    }
+
+    let Some(background) = object.get("background").and_then(Value::as_object) else {
+        return false;
+    };
+    if !matches!(
+        background.get("kind").and_then(Value::as_str),
+        Some("preset" | "custom" | "none")
+    ) {
+        return false;
+    }
+    if let Some(preset_id) = background.get("presetId") {
+        if !preset_id.as_str().is_some_and(|value| value.len() <= 64) {
+            return false;
+        }
+    }
+    if !int_in_range(background, "blur", 0, 40)
+        || !int_in_range(background, "dim", 0, 100)
+        || !int_in_range(background, "opacity", 0, 100)
+    {
+        return false;
+    }
+    if !matches!(
+        background.get("fit").and_then(Value::as_str),
+        Some("cover" | "contain" | "tile")
+    ) {
+        return false;
+    }
+
+    let Some(font) = object.get("font").and_then(Value::as_object) else {
+        return false;
+    };
+    if !int_in_range(font, "size", 12, 20) {
+        return false;
+    }
+    match font.get("family") {
+        Some(Value::Null) => {}
+        Some(Value::String(family)) if family.len() <= 64 => {}
+        _ => return false,
+    }
+
+    true
+}
+
+fn int_in_range(object: &serde_json::Map<String, Value>, key: &str, min: i64, max: i64) -> bool {
+    object
+        .get(key)
+        .and_then(Value::as_i64)
+        .is_some_and(|value| (min..=max).contains(&value))
+}
+
+fn is_hex_color(value: &str) -> bool {
+    value.len() == 7
+        && value.starts_with('#')
+        && value[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// `GET /api/v1/users/search?q=@ник` — поиск по публичному нику.

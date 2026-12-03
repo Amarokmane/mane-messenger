@@ -6,6 +6,8 @@
   import ConnectionBanner from './lib/ConnectionBanner.svelte';
   import DevMenu from './lib/DevMenu.svelte';
   import RailNav from './lib/RailNav.svelte';
+  import { appearance } from './lib/appearance.svelte';
+  import BackgroundLayer from './lib/appearance/BackgroundLayer.svelte';
   import { auth } from './lib/auth.svelte';
   import Login from './lib/auth/Login.svelte';
   import Register from './lib/auth/Register.svelte';
@@ -34,6 +36,15 @@
   }
 
   let autoCheckStarted = false;
+
+  // Токены внешнего вида ставим до первого кадра интерфейса.
+  appearance.init();
+
+  $effect(() => {
+    const authed = auth.state === 'authenticated';
+    appearance.setSyncEnabled(authed);
+    if (authed) void appearance.pull();
+  });
 
   $effect(() => {
     const adminRoute = route.isAdmin;
@@ -72,6 +83,8 @@
 </svelte:head>
 
 <svelte:window onkeydown={onKeydown} />
+
+<BackgroundLayer />
 
 {#if route.isAdmin}
   <AdminApp />

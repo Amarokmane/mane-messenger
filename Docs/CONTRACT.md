@@ -100,6 +100,10 @@ CORS не включается нигде: браузер ходит тольк�
 | GET | `/api/v1/admin/users/{id}/conversations` | → 200 `{items:[conversation]}` |
 | GET | `/api/v1/admin/conversations/{id}/messages` | `?before=&limit=` → 200 `{items,has_more}`, включая удалённые |
 | WS | `/api/v1/stream` | cookie-auth, события |
+| GET | `/api/v1/appearance/backgrounds` | → 200 `{items:[background]}` |
+| GET | `/api/v1/appearance/backgrounds/{id}` | SVG, `ETag`, `Cache-Control: immutable` |
+| GET | `/api/v1/me/appearance` | → 200 `{appearance,updated_at}` |
+| PUT | `/api/v1/me/appearance` | `{appearance}` → 200 `{appearance,updated_at}` |
 | GET | `/api/v1/admin/users` | `?q=&before=<ulid>&limit=50` → `{items,total}` |
 | POST | `/api/v1/admin/users/{id}/disable` | `{disabled:bool}` → 204 |
 | POST | `/api/v1/admin/users/{id}/reset-password` | → 200 `{token,expires_at}` |
@@ -156,6 +160,29 @@ reply { "id":"01J...", "sender_id":"01J...", "sender_name":"Аня",
 - ответ `{message, messages}`: `message` — первое, `messages` — вся пачка в порядке `forward_ids`.
 
 Групповая пересылка показывается одним пузырём: клиент группирует подряд идущие сообщения с одинаковым `forward_batch_id` и `sender_id`, внутри — цитата с именем автора по каждому сообщению.
+
+### Внешний вид
+
+```
+appearance   { "version":1, "theme":"dark|light|custom",
+               "colors":{ "bg":"#0b0e14", "surface":"#151a23", "surface2":"#1d2430",
+                          "text":"#e6e9ef", "muted":"#8b93a7", "accent":"#4c8dff",
+                          "accentText":"#ffffff", "bubbleOwn":"#24406e",
+                          "bubblePeer":"#1b212c" },
+               "background":{ "kind":"preset|custom|none", "presetId":"aurora",
+                              "blur":0..40, "dim":0..100, "opacity":0..100,
+                              "fit":"cover|contain|tile" },
+               "font":{ "family":"Segoe UI"|null, "size":12..20 },
+               "radius":0..24, "density":"cozy|compact" }
+background   { "id":"aurora", "name":"Аврора", "url":"/api/v1/appearance/backgrounds/aurora",
+               "kind":"image", "width":1920, "height":1080 }
+```
+
+- `colors` — только `#rrggbb`, обязательны все ключи. `background`, `font` — объекты; `font.family=null` — системный шрифт.
+- `PUT /api/v1/me/appearance` принимает `{appearance}` (объект), сериализует и хранит на пользователя; тело больше 4 КиБ или неверный формат/цвет/диапазон → 400 `validation_failed`.
+- `GET` без сохранённой настройки → `{"appearance":null,"updated_at":0}`.
+- Синхронизация между устройствами: последняя запись побеждает. Свой фон (`kind:"custom"`) **не загружается** на сервер — байты лежат только на устройстве (IndexedDB); при отсутствии локального файла клиент показывает фон темы.
+- Предустановленные фоны поставляются вместе с сервером и отдаются с `Cache-Control: public, max-age=31536000, immutable` и `ETag`.
 
 ## 6. Форматы объектов
 
@@ -316,6 +343,8 @@ message_hidden(message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCAD
 conversation_hidden(conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
                     user_id TEXT NOT NULL REFERENCES users(id),
                     hidden_at INTEGER NOT NULL, PRIMARY KEY(conversation_id, user_id))
+user_settings(user_id TEXT PK REFERENCES users(id) ON DELETE CASCADE,
+              appearance TEXT NOT NULL, updated_at INTEGER NOT NULL)
 blobs(sha256 TEXT PK, size INTEGER NOT NULL, mime TEXT NOT NULL,
       created_at INTEGER NOT NULL, last_access_at INTEGER NOT NULL)
 thumbs(sha256 TEXT PK, size INTEGER NOT NULL, width INTEGER NOT NULL,

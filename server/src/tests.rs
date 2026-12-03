@@ -4211,3 +4211,273 @@ async fn forward_rejects_deleted_foreign_and_too_many_sources() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(error_code(&body), "forward_limit");
 }
+
+// --- M7: внешний вид ---
+
+fn appearance_value() -> Value {
+    json!({
+        "version": 1,
+        "theme": "dark",
+        "colors": {
+            "bg": "#0b0e14",
+            "surface": "#151a23",
+            "surface2": "#1d2430",
+            "text": "#e6e9ef",
+            "muted": "#8b93a7",
+            "accent": "#4c8dff",
+            "accentText": "#ffffff",
+            "bubbleOwn": "#24406e",
+            "bubblePeer": "#1b212c"
+        },
+        "background": {
+            "kind": "preset",
+            "presetId": "aurora",
+            "blur": 8,
+            "dim": 20,
+            "opacity": 80,
+            "fit": "cover"
+        },
+        "font": { "family": null, "size": 15 },
+        "radius": 12,
+        "density": "cozy"
+    })
+}
+
+async fn get_appearance(server: &TestServer, cookie: &str) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/me/appearance",
+            None,
+            Some(cookie),
+            false,
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+async fn put_appearance(
+    server: &TestServer,
+    cookie: &str,
+    appearance: Value,
+) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::PUT,
+            "/api/v1/me/appearance",
+            Some(json!({ "appearance": appearance })),
+            Some(cookie),
+            true,
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+#[tokio::test]
+async fn appearance_requires_auth() {
+    let server = setup(RegistrationMode::Open, None).await;
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/appearance/backgrounds",
+            None,
+            None,
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(error_code(&body), "unauthenticated");
+
+    let (status, _, body) = send(
+        &server.app,
+        request(Method::GET, "/api/v1/me/appearance", None, None, false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(error_code(&body), "unauthenticated");
+}
+
+#[tokio::test]
+async fn backgrounds_list_returns_six_sorted() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_, cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/appearance/backgrounds",
+            None,
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let items = body["items"].as_array().expect("items");
+    let ids: Vec<&str> = items
+        .iter()
+        .map(|item| item["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, ["aurora", "dusk", "forest", "mono", "ocean", "sand"]);
+
+    for item in items {
+        let id = item["id"].as_str().expect("id");
+        assert!(!item["name"].as_str().expect("name").is_empty());
+        assert_eq!(
+            item["url"],
+            format!("/api/v1/appearance/backgrounds/{id}").as_str()
+        );
+        assert_eq!(item["kind"], "image");
+        assert_eq!(item["width"], 1920);
+        assert_eq!(item["height"], 1080);
+    }
+}
+
+#[tokio::test]
+async fn background_svg_is_served_with_etag() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_, cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+
+    let (status, headers, body) = send_body(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/appearance/backgrounds/aurora",
+            None,
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get(CONTENT_TYPE).expect("content type"),
+        "image/svg+xml"
+    );
+    assert_eq!(
+        headers.get("cache-control").expect("cache control"),
+        "public, max-age=31536000, immutable"
+    );
+
+    let etag = headers
+        .get(ETAG)
+        .expect("etag")
+        .to_str()
+        .expect("etag string")
+        .to_string();
+    assert!(etag.starts_with('"') && etag.ends_with('"'));
+    assert!(etag.len() > 2);
+    assert!(body.contains("<svg"));
+}
+
+#[tokio::test]
+async fn background_unknown_id_is_404() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_, cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/appearance/backgrounds/nope",
+            None,
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&body), "not_found");
+}
+
+#[tokio::test]
+async fn appearance_put_get_roundtrip() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_, cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+
+    let (status, body) = get_appearance(&server, &cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["appearance"], Value::Null);
+    assert_eq!(body["updated_at"], 0);
+
+    let appearance = appearance_value();
+    let (status, body) = put_appearance(&server, &cookie, appearance.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["appearance"], appearance);
+    let updated_at = body["updated_at"].as_i64().expect("updated_at");
+    assert!(updated_at > 0);
+
+    let (status, body) = get_appearance(&server, &cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["appearance"], appearance);
+    assert_eq!(body["updated_at"], updated_at);
+}
+
+#[tokio::test]
+async fn appearance_second_put_bumps_updated_at() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_, cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+
+    let (status, first) = put_appearance(&server, &cookie, appearance_value()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let first_updated_at = first["updated_at"].as_i64().expect("first updated_at");
+
+    let mut second_appearance = appearance_value();
+    second_appearance["radius"] = json!(18);
+    let (status, second) = put_appearance(&server, &cookie, second_appearance).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let second_updated_at = second["updated_at"].as_i64().expect("second updated_at");
+
+    assert!(second_updated_at > first_updated_at);
+    assert_eq!(second["appearance"]["radius"], 18);
+}
+
+#[tokio::test]
+async fn appearance_rejects_oversized_payload() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_, cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+
+    let mut appearance = appearance_value();
+    appearance["pad"] = json!("x".repeat(5000));
+
+    let (status, body) = put_appearance(&server, &cookie, appearance).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "validation_failed");
+}
+
+#[tokio::test]
+async fn appearance_rejects_bad_color() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_, cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+
+    let mut appearance = appearance_value();
+    appearance["colors"]["bg"] = json!("red");
+
+    let (status, body) = put_appearance(&server, &cookie, appearance).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "validation_failed");
+}
+
+#[tokio::test]
+async fn appearance_is_per_user() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_, a_cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let (_, b_cookie) = new_user(&server, "b@b.c", None).await;
+
+    let (status, body) = put_appearance(&server, &a_cookie, appearance_value()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = get_appearance(&server, &b_cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["appearance"], Value::Null);
+    assert_eq!(body["updated_at"], 0);
+}

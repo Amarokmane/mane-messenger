@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#050c0a"/>
+      <stop offset="0.5" stop-color="#0a1a14"/>
+      <stop offset="1" stop-color="#040a08"/>
+    </linearGradient>
+    <linearGradient id="mist" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#2f7d5b" stop-opacity="0"/>
+      <stop offset="0.45" stop-color="#3f9d6f" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#2f7d5b" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="light" cx="0.3" cy="0.2" r="0.7">
+      <stop offset="0" stop-color="#7fd6a0" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#7fd6a0" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="60"/>
+    </filter>
+  </defs>
+  <rect width="1920" height="1080" fill="url(#bg)"/>
+  <rect width="1920" height="1080" fill="url(#light)"/>
+  <g filter="url(#soft)" opacity="0.7">
+    <path d="M0 700 C 280 620 520 700 780 650 C 1060 596 1300 680 1560 620 C 1740 580 1860 610 1920 640 L 1920 1080 L 0 1080 Z" fill="#0b1f18"/>
+    <ellipse cx="960" cy="560" rx="700" ry="200" fill="url(#mist)"/>
+  </g>
+  <g fill="#07120e" opacity="0.9">
+    <path d="M180 860 L 250 640 L 320 860 Z"/>
+    <path d="M360 900 L 430 700 L 500 900 Z"/>
+    <path d="M560 880 L 630 660 L 700 880 Z"/>
+    <path d="M1240 890 L 1310 670 L 1380 890 Z"/>
+    <path d="M1440 870 L 1510 640 L 1580 870 Z"/>
+    <path d="M1650 900 L 1720 690 L 1790 900 Z"/>
+  </g>
+  <rect x="0" y="840" width="1920" height="240" fill="url(#bg)" opacity="0.6"/>
+</svg>

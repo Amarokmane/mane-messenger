@@ -2,6 +2,7 @@
 
 mod audit;
 mod auth;
+mod backgrounds;
 mod chat;
 mod config;
 mod db;

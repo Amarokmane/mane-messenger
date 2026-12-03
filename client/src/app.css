@@ -34,9 +34,11 @@
   --text: #e8eaed;
   --muted: #8a919e;
   --accent: #5b8cff;
+  --accent-text: #ffffff;
   --danger: #e5484d;
   --warning: #d29922;
   --success: #3fb950;
+  --app-font-size: 14px;
 }
 
 :root[data-theme="dark"] {
@@ -48,6 +50,7 @@
   --text: #e8eaed;
   --muted: #8a919e;
   --accent: #5b8cff;
+  --accent-text: #ffffff;
   --danger: #e5484d;
   --warning: #d29922;
   --success: #3fb950;
@@ -62,6 +65,7 @@
   --text: #14181f;
   --muted: #5c6673;
   --accent: #2f6fed;
+  --accent-text: #ffffff;
   --danger: #d13438;
   --warning: #9a6700;
   --success: #1a7f37;
@@ -119,7 +123,7 @@
     background: var(--bg);
     color: var(--text);
     font-family: var(--font);
-    font-size: 14px;
+    font-size: var(--app-font-size, 14px);
     line-height: 1.45;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
@@ -376,3 +380,25 @@
     min-height: 44px;
   }
 }
+
+/*
+ * Внешний вид: активный фон — фиксированный слой позади интерфейса.
+ * Токен --bg становится полупрозрачным в appearance.apply(), а корневые
+ * подложки убираются, чтобы слой был виден. Внешний вид не должен ломать
+ * существующие поверхности.
+ */
+html[data-background="on"],
+html[data-background="on"] body,
+html[data-background="on"] .shell,
+html[data-background="on"] .app {
+  background: transparent !important;
+}
+
+/* Плотность: компактный режим уменьшает высоту строк и отступы. */
+html[data-density="compact"] {
+  --row: 52px;
+  --row-settings: 40px;
+  --row-session: 48px;
+  --folder-bar: 34px;
+}
+

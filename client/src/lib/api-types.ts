@@ -99,6 +99,75 @@ export interface ContactCode {
   expires_at: number;
 }
 
+/** Контракт §5 «Внешний вид»: оформление пользователя. */
+export type AppearanceTheme = 'dark' | 'light' | 'custom';
+
+export type BackgroundKind = 'preset' | 'custom' | 'none';
+
+export type BackgroundFit = 'cover' | 'contain' | 'tile';
+
+export type AppearanceDensity = 'cozy' | 'compact';
+
+/** Все цвета — `#rrggbb`, обязательны все ключи. */
+export interface AppearanceColors {
+  bg: string;
+  surface: string;
+  surface2: string;
+  text: string;
+  muted: string;
+  accent: string;
+  accentText: string;
+  bubbleOwn: string;
+  bubblePeer: string;
+}
+
+export interface AppearanceBackground {
+  kind: BackgroundKind;
+  /** id пресета с сервера; null для `custom` и `none`. */
+  presetId: string | null;
+  /** 0..40 */
+  blur: number;
+  /** 0..100 */
+  dim: number;
+  /** 0..100 */
+  opacity: number;
+  fit: BackgroundFit;
+}
+
+export interface AppearanceFont {
+  /** null — шрифт по умолчанию. */
+  family: string | null;
+  /** 12..20 */
+  size: number;
+}
+
+export interface Appearance {
+  version: 1;
+  theme: AppearanceTheme;
+  colors: AppearanceColors;
+  background: AppearanceBackground;
+  font: AppearanceFont;
+  /** 0..24 */
+  radius: number;
+  density: AppearanceDensity;
+}
+
+/** `GET/PUT /api/v1/me/appearance`. */
+export interface AppearanceEnvelope {
+  appearance: Appearance;
+  updated_at: number;
+}
+
+/** `GET /api/v1/appearance/backgrounds`. */
+export interface BackgroundPreset {
+  id: string;
+  name: string;
+  url: string;
+  kind: string;
+  width: number;
+  height: number;
+}
+
 export type StreamEvent =
   | { t: 'hello'; user_id: string; server_time: number }
   | { t: 'message.new'; message: MessageDto }

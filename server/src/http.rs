@@ -26,7 +26,7 @@ use tower_http::{
 use tracing::Level;
 
 use crate::{
-    auth, chat,
+    auth, backgrounds, chat,
     config::Config,
     error::{AppError, RequestId},
     files,
@@ -190,6 +190,7 @@ fn router_with_state(state: AppState) -> Router {
         .route("/api/v1/auth/sessions/{id}", delete(auth::delete_session))
         .merge(chat::routes())
         .merge(users::routes())
+        .merge(backgrounds::routes())
         .merge(admin::routes())
         .merge(ws::routes())
         .layer(middleware::from_fn_with_state(

@@ -15,17 +15,10 @@
         : state === 'unsupported'
           ? 'недоступно'
           : 'не запрошено';
-  import { theme } from '../theme.svelte';
-  import type { ThemeMode } from '../types';
+  import AppearanceSettings from '../appearance/AppearanceSettings.svelte';
 
   /** Автозапуск существует только в десктопном приложении. */
   const isDesktop = hasTauriBridge();
-
-  const themeModes: { id: ThemeMode; label: string }[] = [
-    { id: 'system', label: 'Системная' },
-    { id: 'dark', label: 'Тёмная' },
-    { id: 'light', label: 'Светлая' },
-  ];
 
   const updateStatus = $derived(
     updates.state === 'checking'
@@ -119,24 +112,7 @@
 
     <section class="section">
       <h2 class="section-label">Внешний вид</h2>
-      <div class="rows">
-        <div class="row">
-          <span class="label">Тема</span>
-          <div class="segmented" role="group" aria-label="Тема оформления">
-            {#each themeModes as mode (mode.id)}
-              <button
-                type="button"
-                class="segment"
-                class:active={theme.mode === mode.id}
-                aria-pressed={theme.mode === mode.id}
-                onclick={() => theme.setMode(mode.id)}
-              >
-                {mode.label}
-              </button>
-            {/each}
-          </div>
-        </div>
-      </div>
+      <AppearanceSettings />
     </section>
 
     {#if isDesktop}
@@ -507,37 +483,6 @@
     text-align: right;
   }
 
-  .segmented {
-    display: inline-flex;
-    flex: none;
-    height: 32px;
-    overflow: hidden;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface-2);
-  }
-
-  .segment {
-    height: 30px;
-    padding: 0 10px;
-    color: var(--muted);
-    font-size: 13px;
-    font-weight: 500;
-    line-height: 1;
-    transition:
-      background-color var(--t) var(--ease),
-      color var(--t) var(--ease);
-  }
-
-  .segment:hover {
-    color: var(--text);
-  }
-
-  .segment.active {
-    background: var(--accent);
-    color: var(--bg);
-  }
-
   .status {
     display: inline-flex;
     align-items: center;
@@ -577,19 +522,6 @@
       flex: 1 1 auto;
       min-width: 0;
       overflow-wrap: anywhere;
-    }
-
-    .row > .segmented {
-      flex: 1 1 100%;
-      width: 100%;
-      height: auto;
-    }
-
-    .segment {
-      flex: 1;
-      height: auto;
-      min-height: 44px;
-      padding: 0 6px;
     }
 
     .text {

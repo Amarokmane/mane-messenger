@@ -7,6 +7,9 @@ import type {
   ConversationDto,
   MessageDto,
   MessagePage,
+  Appearance,
+  AppearanceEnvelope,
+  BackgroundPreset,
   StreamEvent,
   UserDto,
 } from './api-types';
@@ -79,6 +82,13 @@ export interface Transport {
   // settings
   settingsGet(): Promise<SettingsView>;
   settingsSetServerUrl(url: string): Promise<SettingsView>;
+
+  // appearance (контракт §5 «Внешний вид»)
+  appearanceGet(): Promise<AppearanceEnvelope>;
+  appearancePut(appearance: Appearance): Promise<AppearanceEnvelope>;
+  backgroundsList(): Promise<BackgroundPreset[]>;
+  /** URL пресета: в браузере прямой, в Tauri — data URL из Rust. */
+  backgroundUrl(id: string): Promise<string>;
 
   // chat
   listConversations(): Promise<ConversationDto[]>;
@@ -303,6 +313,25 @@ class TauriTransport implements Transport {
 
   settingsSetServerUrl(url: string): Promise<SettingsView> {
     return invoke<SettingsView>('settings_set_server_url', { url });
+  }
+
+  appearanceGet(): Promise<AppearanceEnvelope> {
+    return invoke<AppearanceEnvelope>('appearance_get');
+  }
+
+  appearancePut(appearance: Appearance): Promise<AppearanceEnvelope> {
+    return invoke<AppearanceEnvelope>('appearance_put', { appearance });
+  }
+
+  async backgroundsList(): Promise<BackgroundPreset[]> {
+    const raw = await invoke<ItemsResponse<BackgroundPreset> | BackgroundPreset[]>(
+      'backgrounds_list',
+    );
+    return itemsOf(raw);
+  }
+
+  backgroundUrl(id: string): Promise<string> {
+    return invoke<string>('background_url', { id });
   }
 
   async listConversations(): Promise<ConversationDto[]> {

@@ -1,4 +1,7 @@
 import type {
+  Appearance,
+  AppearanceEnvelope,
+  BackgroundPreset,
   ConnectionState,
   ContactCode,
   ConversationDto,
@@ -245,13 +248,13 @@ export class WebTransport implements Transport {
   // ── HTTP ────────────────────────────────────────────────────────────────
 
   private async request<T>(
-    method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+    method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
     path: string,
     options: RequestOptions = {},
   ): Promise<T> {
     const headers: Record<string, string> = {};
 
-    if (method === 'POST' || method === 'PATCH' || method === 'DELETE') {
+    if (method === 'POST' || method === 'PATCH' || method === 'PUT' || method === 'DELETE') {
       headers['X-Requested-With'] = 'mm';
     }
     if (options.body !== undefined) {
@@ -386,6 +389,33 @@ export class WebTransport implements Transport {
 
   settingsSetServerUrl(): Promise<SettingsView> {
     return Promise.resolve({ server_url: window.location.origin, connected: true });
+  }
+
+  // ── appearance ──────────────────────────────────────────────────────────
+
+  appearanceGet(): Promise<AppearanceEnvelope> {
+    return this.request<AppearanceEnvelope>('GET', '/api/v1/me/appearance');
+  }
+
+  appearancePut(appearance: Appearance): Promise<AppearanceEnvelope> {
+    return this.request<AppearanceEnvelope>('PUT', '/api/v1/me/appearance', {
+      body: { appearance },
+    });
+  }
+
+  async backgroundsList(): Promise<BackgroundPreset[]> {
+    const raw = await this.request<{ items?: BackgroundPreset[] } | BackgroundPreset[]>(
+      'GET',
+      '/api/v1/appearance/backgrounds',
+    );
+    return itemsOf(raw);
+  }
+
+  backgroundUrl(id: string): Promise<string> {
+    return Promise.resolve(
+      new URL(`/api/v1/appearance/backgrounds/${encodeURIComponent(id)}`, window.location.origin)
+        .toString(),
+    );
   }
 
   // ── chat ────────────────────────────────────────────────────────────────
