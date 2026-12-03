@@ -56,39 +56,60 @@
   let usernameBusy = $state(false);
   let usernameError = $state<string | null>(null);
 
+  let displayName = $state('');
+  let displayNameError = $state<string | null>(null);
+
+  const displayNameTrimmed = $derived(displayName.trim());
+  const displayNameChanged = $derived(displayNameTrimmed !== (user?.display_name ?? ''));
+  const displayNameValid = $derived(
+    displayNameTrimmed.length >= 1 && displayNameTrimmed.length <= 64,
+  );
+
   const usernameNormalized = $derived(username.trim().replace(/^@/, '').toLowerCase());
   const usernameChanged = $derived(usernameNormalized !== (user?.username ?? ''));
   const usernameValid = $derived(/^[a-z0-9_]{3,24}$/.test(usernameNormalized));
 
   $effect(() => {
     username = user?.username ?? '';
+    displayName = user?.display_name ?? '';
   });
 
-  async function saveUsername(): Promise<void> {
-    if (usernameBusy || !usernameChanged) return;
+  async function saveProfile(): Promise<void> {
+    if (usernameBusy) return;
     usernameError = null;
+    displayNameError = null;
 
-    if (!usernameValid) {
+    if (displayNameChanged && !displayNameValid) {
+      displayNameError = '1–64 символа';
+      return;
+    }
+    if (usernameChanged && !usernameValid) {
       usernameError = '3–24 символа: латиница, цифры, подчёркивание';
       return;
     }
+    if (!displayNameChanged && !usernameChanged) return;
 
     usernameBusy = true;
 
     try {
-      const updated = await transport.updateMe({ username: usernameNormalized });
+      const updated = await transport.updateMe({
+        displayName: displayNameChanged ? displayNameTrimmed : undefined,
+        username: usernameChanged ? usernameNormalized : undefined,
+      });
       auth.user = updated;
+      displayName = updated.display_name;
       username = updated.username ?? '';
-      showToast('Ник сохранён');
+      showToast('Профиль сохранён');
     } catch (error) {
       const body = toAppError(error);
 
       if (body.code === 'username_taken') {
         usernameError = 'Этот ник уже занят';
       } else if (body.code === 'validation_failed') {
-        usernameError = '3–24 символа: латиница, цифры, подчёркивание';
+        if (displayNameChanged) displayNameError = '1–64 символа';
+        if (usernameChanged) usernameError = '3–24 символа: латиница, цифры, подчёркивание';
       } else {
-        usernameError = errorText(body);
+        displayNameError = errorText(body);
       }
     } finally {
       usernameBusy = false;
@@ -418,9 +439,26 @@
           class="nick"
           onsubmit={(event) => {
             event.preventDefault();
-            void saveUsername();
+            void saveProfile();
           }}
         >
+          <label class="field">
+            <span class="field-label">Отображаемое имя</span>
+            <span class="nick-input" class:invalid={displayNameError !== null}>
+              <input
+                class="field-input nick-field"
+                type="text"
+                autocomplete="name"
+                maxlength="64"
+                placeholder="Как вас зовут"
+                bind:value={displayName}
+              />
+            </span>
+            <span class="password-hint">Видно собеседникам, 1–64 символа</span>
+            {#if displayNameError}
+              <span class="field-error">{displayNameError}</span>
+            {/if}
+          </label>
           <label class="field">
             <span class="field-label">Публичный ник</span>
             <span class="nick-input" class:invalid={usernameError !== null}>
@@ -442,7 +480,11 @@
             {/if}
           </label>
           <div class="nick-actions">
-            <button type="submit" class="btn" disabled={!usernameChanged || usernameBusy}>
+            <button
+              type="submit"
+              class="btn"
+              disabled={(!usernameChanged && !displayNameChanged) || usernameBusy}
+            >
               {usernameBusy ? 'Сохраняем…' : 'Сохранить'}
             </button>
           </div>
