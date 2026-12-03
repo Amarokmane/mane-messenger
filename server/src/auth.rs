@@ -50,6 +50,9 @@ pub struct User {
     #[serde(skip)]
     pub pass_hash: String,
     pub display_name: String,
+    /// Публичный ник; `None` — не задан.
+    #[sqlx(default)]
+    pub username: Option<String>,
     pub role: String,
     pub disabled: bool,
     pub deleted_at: Option<i64>,
@@ -176,7 +179,7 @@ impl FromRequestParts<AppState> for AuthUser {
         }
 
         let user: Option<User> = sqlx::query_as(
-            "SELECT id, email, pass_hash, display_name, role, disabled, deleted_at, \
+            "SELECT id, email, pass_hash, display_name, username, role, disabled, deleted_at, \
              created_at, last_seen FROM users WHERE id = ?",
         )
         .bind(&session.user_id)
@@ -443,6 +446,7 @@ async fn register_in_tx(
         email,
         pass_hash,
         display_name,
+        username: None,
         role: role.to_string(),
         disabled: false,
         deleted_at: None,
@@ -469,7 +473,7 @@ pub async fn login(
     }
 
     let user: Option<User> = sqlx::query_as(
-        "SELECT id, email, pass_hash, display_name, role, disabled, deleted_at, \
+        "SELECT id, email, pass_hash, display_name, username, role, disabled, deleted_at, \
          created_at, last_seen FROM users WHERE email = ?",
     )
     .bind(&email)

@@ -280,6 +280,36 @@ async fn me(server: &TestServer, cookie: &str) -> (StatusCode, Value) {
 }
 
 #[tokio::test]
+async fn username_is_returned_by_me_and_login() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_id, cookie) = new_user(&server, "nick@b.c", Some(INVITE)).await;
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::PATCH,
+            "/api/v1/me",
+            Some(json!({ "username": "nick_test" })),
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user"]["username"], "nick_test");
+
+    let (status, body) = me(&server, &cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["user"]["username"], "nick_test");
+
+    let (status, fresh_cookie) = login(&server, "nick@b.c", PASSWORD).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = me(&server, &fresh_cookie.expect("cookie")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["user"]["username"], "nick_test");
+}
+
+#[tokio::test]
 async fn registration_bootstrap_requires_invite_and_first_user_is_admin() {
     let server = setup(RegistrationMode::Open, None).await;
 
