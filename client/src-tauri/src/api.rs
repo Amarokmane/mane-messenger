@@ -536,7 +536,7 @@ impl Http {
 
     /// Превью GIF → `data:` URL; не больше 2 МиБ.
     pub async fn gif_preview(&self, client: &Client, id: &str) -> Result<String, AppError> {
-        let path = format!("/api/v1/gifs/{}/preview", encode_segment(id));
+        let path = format!("/api/v1/gifs/{}/preview?v=2", encode_segment(id));
         let (content_type, bytes) = self
             .get_raw_capped(client, &path, GIF_PREVIEW_LIMIT)
             .await?;

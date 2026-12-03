@@ -248,7 +248,7 @@ async fn search(
             let width = image.width.as_ref().map_or(0, Dim::value);
             let height = image.height.as_ref().map_or(0, Dim::value);
             Some(GifItem {
-                preview_url: format!("/api/v1/gifs/{}/preview", gif.id),
+                preview_url: format!("/api/v1/gifs/{}/preview?v=2", gif.id),
                 id: gif.id,
                 title: gif.title,
                 width,
@@ -330,26 +330,40 @@ async fn create(
         return Err(AppError::gif_unavailable(rid.clone()));
     }
 
-    let url = format!("{GIPHY_MEDIA}/{}/giphy.gif", body.id);
-    let response = state
-        .http
-        .get(url)
-        .timeout(GIF_TIMEOUT)
-        .send()
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %err, gif = %body.id, "giphy gif request failed");
-            AppError::gif_upstream(rid.clone())
-        })?;
-    if !response.status().is_success() {
-        return Err(AppError::gif_upstream(rid.clone()));
+    // Оригинал у Giphy часто больше 8 МиБ. Пробуем по убыванию качества:
+    // downsized → 200w → original. Первый вариант, который влез, и сохраняем.
+    let mut chosen: Option<Vec<u8>> = None;
+    let mut last_error: Option<AppError> = None;
+
+    for variant in ["downsized.gif", "200w.gif", "giphy.gif"] {
+        let url = format!("{GIPHY_MEDIA}/{}/{variant}", body.id);
+        let response = match state.http.get(url).timeout(GIF_TIMEOUT).send().await {
+            Ok(response) if response.status().is_success() => response,
+            Ok(_) => continue,
+            Err(err) => {
+                tracing::warn!(error = %err, gif = %body.id, variant, "giphy gif request failed");
+                continue;
+            }
+        };
+
+        match read_limited(response, GIF_MAX_BYTES, rid).await {
+            Ok(bytes) if is_gif(&bytes) => {
+                chosen = Some(bytes);
+                break;
+            }
+            Ok(_) => {
+                tracing::warn!(gif = %body.id, variant, "giphy returned non-gif body");
+            }
+            Err(err) => {
+                tracing::warn!(gif = %body.id, variant, "giphy gif too large or failed");
+                last_error = Some(err);
+            }
+        }
     }
 
-    let bytes = read_limited(response, GIF_MAX_BYTES, rid).await?;
-    if !is_gif(&bytes) {
-        tracing::warn!(gif = %body.id, "giphy returned non-gif body");
-        return Err(AppError::gif_upstream(rid.clone()));
-    }
+    let bytes = chosen.ok_or_else(|| {
+        last_error.unwrap_or_else(|| AppError::gif_upstream(rid.clone()))
+    })?;
 
     let attachment = save_gif_attachment(
         &state.pool,

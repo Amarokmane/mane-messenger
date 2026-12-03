@@ -725,7 +725,7 @@ export class WebTransport implements Transport {
       let response: Response;
 
       try {
-        response = await fetch(`/api/v1/gifs/${encodeURIComponent(id)}/preview`, {
+        response = await fetch(`/api/v1/gifs/${encodeURIComponent(id)}/preview?v=2`, {
           credentials: 'include',
         });
       } catch {
