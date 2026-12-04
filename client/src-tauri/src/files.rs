@@ -30,11 +30,7 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Корень локального кэша файлов.
 pub fn files_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-
-    base.join("ManeMessenger").join("files")
+    crate::paths::local_dir().join("files")
 }
 
 fn valid_sha(sha: &str) -> bool {
@@ -92,6 +88,7 @@ struct DownloadProgress {
 }
 
 /// Читает поток чанками, шлёт на сервер и возвращает собранное вложение.
+#[allow(clippy::too_many_arguments)]
 async fn upload_stream<R: Read + Send>(
     app: &AppHandle,
     client: &Client,
@@ -559,37 +556,49 @@ pub async fn attachment_thumb(
 }
 
 fn open_path(path: &Path) -> Result<(), AppError> {
-    #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut command = std::process::Command::new("cmd");
-        command.args(["/C", "start", ""]);
-        command.arg(path);
-        command
-    };
-
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = std::process::Command::new("open");
-        command.arg(path);
-        command
-    };
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = {
-        let mut command = std::process::Command::new("xdg-open");
-        command.arg(path);
-        command
-    };
-
-    let status = command
-        .status()
-        .map_err(|err| AppError::internal(format!("Не удалось открыть файл: {err}")))?;
-
-    if !status.success() {
-        return Err(AppError::internal("Система не открыла файл"));
+    #[cfg(target_os = "android")]
+    {
+        let _ = path;
+        // FileProvider и content:// появятся вместе с медиа в M30.
+        return Err(AppError::internal(
+            "Открытие файлов на Android появится в следующем этапе",
+        ));
     }
 
-    Ok(())
+    #[cfg(not(target_os = "android"))]
+    {
+        #[cfg(target_os = "windows")]
+        let mut command = {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/C", "start", ""]);
+            command.arg(path);
+            command
+        };
+
+        #[cfg(target_os = "macos")]
+        let mut command = {
+            let mut command = std::process::Command::new("open");
+            command.arg(path);
+            command
+        };
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let mut command = {
+            let mut command = std::process::Command::new("xdg-open");
+            command.arg(path);
+            command
+        };
+
+        let status = command
+            .status()
+            .map_err(|err| AppError::internal(format!("Не удалось открыть файл: {err}")))?;
+
+        if !status.success() {
+            return Err(AppError::internal("Система не открыла файл"));
+        }
+
+        Ok(())
+    }
 }
 
 /// `attachment_open`: открывает системной программой, при необходимости качает.
@@ -618,20 +627,32 @@ pub async fn attachment_save_dialog(
     sha: String,
     name: String,
 ) -> Result<Option<String>, AppError> {
-    let picked = rfd::AsyncFileDialog::new()
-        .set_file_name(&name)
-        .save_file()
-        .await;
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app, state, sha, name);
+        return Err(AppError::internal(
+            "Сохранение файлов на Android появится в следующем этапе",
+        ));
+    }
 
-    let Some(handle) = picked else {
-        return Ok(None);
-    };
+    #[cfg(not(target_os = "android"))]
+    {
+        let picked = rfd::AsyncFileDialog::new()
+            .set_file_name(&name)
+            .save_file()
+            .await;
 
-    let dest = handle.path().to_path_buf();
-    save_to(&app, &state, &sha, dest.clone()).await?;
-    Ok(Some(dest.to_string_lossy().to_string()))
+        let Some(handle) = picked else {
+            return Ok(None);
+        };
+
+        let dest = handle.path().to_path_buf();
+        save_to(&app, &state, &sha, dest.clone()).await?;
+        Ok(Some(dest.to_string_lossy().to_string()))
+    }
 }
 
+#[cfg(not(target_os = "android"))]
 async fn save_to(
     app: &AppHandle,
     state: &AppState,

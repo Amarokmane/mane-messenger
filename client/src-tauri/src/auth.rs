@@ -6,8 +6,10 @@
 use serde::Serialize;
 
 /// Имя службы в Credential Manager (SPEC-CLIENT §5).
+#[cfg(not(target_os = "android"))]
 const KEYRING_SERVICE: &str = "ManeMessenger";
 /// Имя записи с токеном.
+#[cfg(not(target_os = "android"))]
 const KEYRING_ACCOUNT: &str = "mm_session";
 
 /// Ошибка команды в формате конверта контракта §11.
@@ -89,6 +91,7 @@ impl AppError {
             && !matches!(self.http_status, Some(408 | 429))
     }
 
+    #[cfg(not(target_os = "android"))]
     fn keyring(err: keyring::Error) -> Self {
         Self::storage(err.to_string())
     }
@@ -140,16 +143,19 @@ pub fn is_account_blocked(code: &str) -> bool {
     matches!(code, "account_disabled" | "account_deleted")
 }
 
+#[cfg(not(target_os = "android"))]
 fn entry() -> Result<keyring::Entry, AppError> {
     keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT).map_err(AppError::keyring)
 }
 
 /// Сохраняет токен сессии в Credential Manager.
+#[cfg(not(target_os = "android"))]
 pub fn store_token(token: &str) -> Result<(), AppError> {
     entry()?.set_password(token).map_err(AppError::keyring)
 }
 
 /// Читает токен сессии. `None` — записи нет, это не ошибка.
+#[cfg(not(target_os = "android"))]
 pub fn read_token() -> Result<Option<String>, AppError> {
     match entry()?.get_password() {
         Ok(token) => Ok(Some(token)),
@@ -159,6 +165,7 @@ pub fn read_token() -> Result<Option<String>, AppError> {
 }
 
 /// Удаляет запись токена. Отсутствие записи ошибкой не считается.
+#[cfg(not(target_os = "android"))]
 pub fn delete_token() -> Result<(), AppError> {
     match entry()?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
@@ -170,4 +177,51 @@ pub fn delete_token() -> Result<(), AppError> {
 #[tauri::command]
 pub async fn auth_clear_token() -> Result<(), AppError> {
     delete_token()
+}
+
+// Android: токен шифруется ключом Android Keystore (см. `secure_store.rs`).
+// Файл `session.token` остаётся только для миграции с первой debug-сборки.
+#[cfg(target_os = "android")]
+fn token_path() -> std::path::PathBuf {
+    crate::paths::data_dir().join("session.token")
+}
+
+#[cfg(target_os = "android")]
+pub fn store_token(token: &str) -> Result<(), AppError> {
+    crate::secure_store::set(token)?;
+    // Токен из старой сборки больше не нужен.
+    let _ = std::fs::remove_file(token_path());
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+pub fn read_token() -> Result<Option<String>, AppError> {
+    if let Some(token) = crate::secure_store::get()? {
+        return Ok(Some(token));
+    }
+
+    // Миграция с первой debug-сборки, где токен лежал в файле.
+    match std::fs::read_to_string(token_path()) {
+        Ok(token) => {
+            crate::secure_store::set(&token)?;
+            let _ = std::fs::remove_file(token_path());
+            Ok(Some(token))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(AppError::storage(format!(
+            "Не удалось прочитать сессию: {err}"
+        ))),
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn delete_token() -> Result<(), AppError> {
+    crate::secure_store::delete()?;
+    match std::fs::remove_file(token_path()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(AppError::storage(format!(
+            "Не удалось удалить сессию: {err}"
+        ))),
+    }
 }

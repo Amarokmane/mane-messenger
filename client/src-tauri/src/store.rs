@@ -133,10 +133,7 @@ pub struct Cache {
 impl Cache {
     /// Путь к кэшу по [[SPEC-DATA|Данные]] §5.
     pub fn path() -> PathBuf {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        base.join("ManeMessenger").join("cache.db")
+        crate::paths::local_dir().join("cache.db")
     }
 
     pub fn open_default() -> Result<Self, AppError> {
@@ -261,6 +258,7 @@ impl Cache {
     }
 
     /// Сбрасывает WAL на диск перед завершением процесса.
+    #[cfg(desktop)]
     pub fn checkpoint(&self) -> Result<(), AppError> {
         let conn = self.lock()?;
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -269,6 +267,7 @@ impl Cache {
 
     /// Закрывает соединение, подменяя его пустой in-memory базой. Вызывается
     /// только при выходе, когда других операций уже нет.
+    #[cfg(desktop)]
     pub fn close(&self) -> Result<(), AppError> {
         let mut guard = self.lock()?;
         let placeholder = Connection::open_in_memory().map_err(sql_error)?;

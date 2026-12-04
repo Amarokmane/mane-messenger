@@ -153,6 +153,7 @@ impl AppState {
 
     /// Аккуратное завершение: останавливает поток, сбрасывает WAL и закрывает
     /// соединение до `app.exit(0)`.
+    #[cfg(desktop)]
     pub fn shutdown(&self) {
         self.stream.stop();
 
@@ -190,7 +191,10 @@ pub async fn auth_login(
     device_name: Option<String>,
 ) -> Result<User, AppError> {
     let client = state.client();
-    let device_id = device_id.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    let device_id = device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
     let device_name = device_name
         .as_deref()
         .map(str::trim)
@@ -230,7 +234,10 @@ pub async fn auth_register(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let device_id = device_id.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    let device_id = device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
     let device_name = device_name
         .as_deref()
         .map(str::trim)
@@ -594,10 +601,10 @@ pub async fn sticker_pack_update(
     hidden: Option<bool>,
 ) -> Result<StickerPack, AppError> {
     let title = title.as_deref().map(str::trim);
-    if let Some(title) = title {
-        if !(1..=64).contains(&title.chars().count()) {
-            return Err(AppError::validation("Название набора: от 1 до 64 символов"));
-        }
+    if let Some(title) = title
+        && !(1..=64).contains(&title.chars().count())
+    {
+        return Err(AppError::validation("Название набора: от 1 до 64 символов"));
     }
     if title.is_none() && hidden.is_none() {
         return Err(AppError::validation("Нечего менять"));
@@ -665,9 +672,12 @@ pub async fn link_preview(
 
 /// Открывает ссылку системным браузером (в вебе это делает `<a target="_blank">`).
 #[tauri::command]
-pub fn open_url(url: String) -> Result<(), AppError> {
+pub fn open_url(app: AppHandle, url: String) -> Result<(), AppError> {
+    use tauri_plugin_opener::OpenerExt;
+
     let parsed = http_url(&url)?;
-    open::that(parsed.as_str())
+    app.opener()
+        .open_url(parsed.as_str(), None::<&str>)
         .map_err(|err| AppError::internal(format!("Не удалось открыть ссылку: {err}")))
 }
 
@@ -1337,11 +1347,7 @@ pub async fn message_edit(
     }
 
     let client = state.client();
-    state
-        .http()
-        .message_edit(&client, &message_id, &body)
-        .await
-        .map_err(AppError::from)
+    state.http().message_edit(&client, &message_id, &body).await
 }
 
 /// `PATCH /api/v1/conversations/{id}/pin`: `null` открепляет сообщение.
@@ -1356,7 +1362,6 @@ pub async fn conversation_pin(
         .http()
         .conversation_pin(&client, &conversation_id, message_id.as_deref())
         .await
-        .map_err(AppError::from)
 }
 
 /// `POST /api/v1/me/avatar`: base64 из UI → сырые байты, без JSON.
@@ -1606,7 +1611,7 @@ if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe }
                 AppError::internal(format!("не удалось запустить помощник перезапуска: {err}"))
             })?;
 
-        return Ok(true);
+        Ok(true)
     }
 
     #[cfg(not(windows))]

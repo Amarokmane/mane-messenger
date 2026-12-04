@@ -1,7 +1,8 @@
-//! Клиентские настройки: `%APPDATA%\ManeMessenger\settings.json`.
+//! Клиентские настройки: `ManeMessenger/settings.json` в каталоге данных.
 //!
-//! Файл общий для клиента; модуль меняет только `server_url` и сохраняет
-//! остальные ключи, которые туда положат другие подсистемы.
+//! На desktop это `%APPDATA%\ManeMessenger`, на Android — приватный каталог
+//! приложения. Файл общий для клиента; модуль меняет только `server_url` и
+//! сохраняет остальные ключи, которые туда положат другие подсистемы.
 
 use std::fs;
 use std::path::PathBuf;
@@ -10,6 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::auth::AppError;
+use crate::paths;
 
 pub const DEFAULT_SERVER_URL: &str = "https://mane-messanger.duckdns.org:9443";
 const LEGACY_SERVER_URL: &str = "http://localhost:8081";
@@ -28,11 +30,7 @@ pub struct SettingsView {
 }
 
 pub fn path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-
-    base.join("ManeMessenger").join("settings.json")
+    paths::data_dir().join("settings.json")
 }
 
 fn read_root() -> Option<Value> {

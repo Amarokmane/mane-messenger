@@ -244,6 +244,7 @@
     height: 100%;
     height: 100dvh;
     overflow: hidden;
+    padding-top: env(safe-area-inset-top);
     background: var(--bg);
   }
 

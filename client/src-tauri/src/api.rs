@@ -696,10 +696,10 @@ impl Http {
         let mut envelope: Envelope = self
             .patch_json(client, &path, Some(json!({ "message_id": message_id })))
             .await?;
-        if let Some(message) = envelope.pinned_message.as_mut() {
-            if let Some(sender) = message.sender.as_mut() {
-                sender.avatar_url = absolute_avatar(client.base_url(), sender.avatar_url.take());
-            }
+        if let Some(message) = envelope.pinned_message.as_mut()
+            && let Some(sender) = message.sender.as_mut()
+        {
+            sender.avatar_url = absolute_avatar(client.base_url(), sender.avatar_url.take());
         }
         Ok(envelope.pinned_message)
     }
@@ -945,8 +945,12 @@ impl Http {
     }
 
     pub async fn privacy_update(&self, client: &Client, rules: Value) -> Result<Value, AppError> {
-        self.patch_json(client, "/api/v1/me/privacy", Some(json!({ "rules": rules })))
-            .await
+        self.patch_json(
+            client,
+            "/api/v1/me/privacy",
+            Some(json!({ "rules": rules })),
+        )
+        .await
     }
 
     pub async fn privacy_set_exception(
@@ -1065,9 +1069,7 @@ impl Http {
 
     /// `GET /api/v1/sticker-packs` → личные наборы пользователя.
     pub async fn sticker_packs(&self, client: &Client) -> Result<Vec<StickerPack>, AppError> {
-        let page: Items<StickerPack> = self
-            .get_json(client, "/api/v1/sticker-packs", &[])
-            .await?;
+        let page: Items<StickerPack> = self.get_json(client, "/api/v1/sticker-packs", &[]).await?;
         Ok(page.items)
     }
 
@@ -1142,10 +1144,7 @@ impl Http {
             sticker: Sticker,
         }
 
-        let path = format!(
-            "/api/v1/sticker-packs/{}/stickers",
-            encode_segment(pack_id)
-        );
+        let path = format!("/api/v1/sticker-packs/{}/stickers", encode_segment(pack_id));
         let envelope: Envelope = self
             .post_json(client, &path, Some(json!({ "blob_sha": blob_sha })))
             .await?;
@@ -1351,10 +1350,10 @@ fn absolute_conversation(base: &str, mut conversation: Conversation) -> Conversa
     if conversation.kind == ConversationKind::Group {
         conversation.avatar_url = absolute_avatar(base, conversation.avatar_url.take());
     }
-    if let Some(pinned) = conversation.pinned_message.as_mut() {
-        if let Some(sender) = pinned.sender.as_mut() {
-            sender.avatar_url = absolute_avatar(base, sender.avatar_url.take());
-        }
+    if let Some(pinned) = conversation.pinned_message.as_mut()
+        && let Some(sender) = pinned.sender.as_mut()
+    {
+        sender.avatar_url = absolute_avatar(base, sender.avatar_url.take());
     }
     conversation
 }

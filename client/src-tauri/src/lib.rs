@@ -4,38 +4,82 @@ mod auth;
 mod commands;
 mod files;
 mod model;
+mod paths;
+#[cfg(target_os = "android")]
+mod secure_store;
 mod settings;
 mod store;
 mod stream;
+
+#[cfg(desktop)]
 mod tray;
 
-use tauri::{Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
+
+/// На desktop поднимает окно из трея, на mobile просто будит интерфейс.
+#[cfg(desktop)]
+fn show_main(app: &AppHandle) {
+    tray::show_main(app);
+}
+
+#[cfg(mobile)]
+fn show_main(app: &AppHandle) {
+    let _ = app.emit("window:shown", ());
+}
+
+/// Убирает браузерное меню WebView2; DevTools остаются только в debug.
+#[cfg(target_os = "windows")]
+fn harden_webview(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+
+    let _ = window.as_ref().with_webview(|webview| unsafe {
+        let controller = webview.controller();
+        let Ok(core) = controller.CoreWebView2() else {
+            return;
+        };
+        let Ok(settings) = core.Settings() else {
+            return;
+        };
+        let _ = settings.SetAreDefaultContextMenusEnabled(false);
+        let _ = settings.SetAreDevToolsEnabled(cfg!(debug_assertions));
+    });
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let settings = settings::load();
-    let client = mm_api::Client::new(settings.server_url.clone());
+    let mut builder = tauri::Builder::default();
 
-    // Недокачанные хвосты прошлых запусков не должны занимать место.
-    files::cleanup_parts();
+    // Обязан быть первым: второй экземпляр поднимает окно первого и выходит.
+    #[cfg(desktop)]
+    {
+        builder = builder
+            .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+                show_main(app);
+            }))
+            .plugin(tauri_plugin_process::init())
+            .plugin(tauri_plugin_autostart::init(
+                tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+                None,
+            ))
+            .plugin(tauri_plugin_updater::Builder::new().build());
+    }
 
-    tauri::Builder::default()
-        // Обязан быть первым: второй экземпляр поднимает окно первого и выходит.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            tray::show_main(app);
-        }))
-        // Должен идти после single-instance: на Windows/Linux второй экземпляр
-        // передаёт URL первому через уже поднятое приложение.
+    // Должен идти после single-instance: на Windows/Linux второй экземпляр
+    // передаёт URL первому через уже поднятое приложение.
+    #[cfg(target_os = "android")]
+    {
+        builder = builder.plugin(secure_store::plugin());
+    }
+
+    builder = builder
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
-        ))
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(commands::AppState::new(client, settings))
+        .plugin(tauri_plugin_opener::init());
+
+    builder
         .invoke_handler(tauri::generate_handler![
             auth::auth_clear_token,
             commands::auth_config,
@@ -154,10 +198,25 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            tray::create(app)?;
+            paths::init(app.handle())?;
+
+            let settings = settings::load();
+            let client = mm_api::Client::new(settings.server_url.clone());
+
+            // Недокачанные хвосты прошлых запусков не должны занимать место.
+            files::cleanup_parts();
+            app.manage(commands::AppState::new(client, settings));
+
+            #[cfg(desktop)]
+            {
+                tray::create(app)?;
+            }
+
+            #[cfg(target_os = "windows")]
+            harden_webview(app.handle());
 
             // В dev схема не прописана установщиком — регистрируем на лету.
-            #[cfg(debug_assertions)]
+            #[cfg(all(desktop, debug_assertions))]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 let _ = app.deep_link().register_all();
@@ -185,7 +244,7 @@ pub fn run() {
                     .unwrap_or_default()
                     .to_string();
 
-                tray::show_main(&handle);
+                show_main(&handle);
 
                 let _ = handle.emit("notification-action", action_key);
             })?;
