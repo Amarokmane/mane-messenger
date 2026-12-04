@@ -681,6 +681,21 @@ pub fn open_url(app: AppHandle, url: String) -> Result<(), AppError> {
         .map_err(|err| AppError::internal(format!("Не удалось открыть ссылку: {err}")))
 }
 
+/// Полноэкранное видео на Android: landscape и скрытые системные бары.
+#[tauri::command]
+pub fn set_video_fullscreen(enter: bool) -> Result<(), AppError> {
+    #[cfg(target_os = "android")]
+    {
+        crate::android_ui::set_video_fullscreen(enter)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = enter;
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // M2: беседы, сообщения, контакты, поток
 // ---------------------------------------------------------------------------

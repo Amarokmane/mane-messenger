@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import Icon from '../Icon.svelte';
+  import { hasTauriBridge, invoke } from '../ipc';
 
   let {
     src,
@@ -15,7 +16,9 @@
     compact?: boolean;
   } = $props();
 
+  let player = $state<HTMLDivElement | null>(null);
   let video = $state<HTMLVideoElement | null>(null);
+  let fullscreen = $state(false);
   let playing = $state(false);
   let current = $state(0);
   let duration = $state(0);
@@ -23,6 +26,13 @@
   let failed = $state(false);
   let controls = $state(true);
   let hideTimer: number | null = null;
+
+  const android =
+    typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
+
+  function markFullscreen(value: boolean): void {
+    (window as Window & { __mmVideoFullscreen?: boolean }).__mmVideoFullscreen = value;
+  }
 
   function formatTime(value: number): string {
     if (!Number.isFinite(value) || value < 0) return '0:00';
@@ -81,21 +91,94 @@
     failed = false;
   }
 
+  async function enterFullscreen(): Promise<void> {
+    if (android && hasTauriBridge()) {
+      try {
+        await invoke('set_video_fullscreen', { enter: true });
+        fullscreen = true;
+        markFullscreen(true);
+      } catch {
+        fullscreen = false;
+        markFullscreen(false);
+      }
+      return;
+    }
+
+    try {
+      await player?.requestFullscreen?.();
+      fullscreen = true;
+      markFullscreen(true);
+    } catch {
+      fullscreen = false;
+      markFullscreen(false);
+    }
+  }
+
+  async function exitFullscreen(): Promise<void> {
+    if (android && hasTauriBridge()) {
+      try {
+        await invoke('set_video_fullscreen', { enter: false });
+      } catch {
+        // Ориентацию всё равно вернём при следующем входе/выходе.
+      }
+      fullscreen = false;
+      markFullscreen(false);
+      return;
+    }
+
+    if (document.fullscreenElement) {
+      try {
+        await document.exitFullscreen();
+      } catch {
+        // ignore
+      }
+    }
+    fullscreen = false;
+    markFullscreen(false);
+  }
+
+  function toggleFullscreen(): void {
+    void (fullscreen ? exitFullscreen() : enterFullscreen());
+  }
+
   onMount(() => {
     scheduleHide();
+
+    const onFullscreenChange = (): void => {
+      if (!android) fullscreen = Boolean(document.fullscreenElement);
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+
+    // В полноэкранном видео Back сначала выходит из него, а не закрывает чат.
+    const onBack = (event: Event): void => {
+      if (!fullscreen) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      void exitFullscreen();
+    };
+    window.addEventListener('mm-back', onBack, true);
+
     return () => {
       if (hideTimer !== null) window.clearTimeout(hideTimer);
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      window.removeEventListener('mm-back', onBack, true);
+      if (fullscreen) void exitFullscreen();
+      markFullscreen(false);
     };
   });
 
   onDestroy(() => {
     if (hideTimer !== null) window.clearTimeout(hideTimer);
+    if (fullscreen) void exitFullscreen();
+    markFullscreen(false);
   });
 </script>
 
 <div
+  bind:this={player}
   class="player"
   class:compact
+  class:fullscreen
   class:failed
   role="group"
   aria-label={name}
@@ -191,6 +274,27 @@
         </svg>
       {/if}
     </button>
+
+    <button
+      type="button"
+      class="icon-btn"
+      title={fullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'}
+      aria-label={fullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'}
+      onclick={(event) => {
+        event.stopPropagation();
+        toggleFullscreen();
+      }}
+    >
+      {#if fullscreen}
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9 3v6H3M15 3v6h6M9 21v-6H3M15 21v-6h6" />
+        </svg>
+      {:else}
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 9V3h6M21 9V3h-6M3 15v6h6M21 15v6h-6" />
+        </svg>
+      {/if}
+    </button>
   </div>
 </div>
 
@@ -213,6 +317,22 @@
     height: auto;
     max-height: 320px;
     aspect-ratio: 16 / 9;
+  }
+
+  .player.fullscreen {
+    position: fixed;
+    inset: 0;
+    z-index: 200;
+    width: 100vw;
+    height: 100dvh;
+    max-height: none;
+    border-radius: 0;
+  }
+
+  .player.fullscreen .controls {
+    right: max(10px, env(safe-area-inset-right));
+    bottom: max(10px, env(safe-area-inset-bottom));
+    left: max(10px, env(safe-area-inset-left));
   }
 
   video {

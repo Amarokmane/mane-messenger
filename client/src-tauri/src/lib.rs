@@ -1,6 +1,8 @@
 mod admin;
 #[cfg(target_os = "android")]
 mod android_files;
+#[cfg(target_os = "android")]
+mod android_ui;
 mod api;
 mod auth;
 mod commands;
@@ -75,7 +77,8 @@ pub fn run() {
     {
         builder = builder
             .plugin(secure_store::plugin())
-            .plugin(android_files::plugin());
+            .plugin(android_files::plugin())
+            .plugin(android_ui::plugin());
     }
 
     builder = builder
@@ -119,6 +122,7 @@ pub fn run() {
             commands::sticker_delete,
             commands::link_preview,
             commands::open_url,
+            commands::set_video_fullscreen,
             commands::conversations_list,
             commands::conversation_open,
             commands::conversation_self,

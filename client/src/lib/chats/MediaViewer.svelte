@@ -439,6 +439,8 @@
     closeButton?.focus();
 
     const onBack = (event: Event): void => {
+      // Полноэкранное видео само обрабатывает первый Back.
+      if ((window as Window & { __mmVideoFullscreen?: boolean }).__mmVideoFullscreen) return;
       event.preventDefault();
       close();
     };
