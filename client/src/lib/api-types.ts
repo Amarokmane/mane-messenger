@@ -68,11 +68,32 @@ export interface ReplyDto {
   deleted: boolean;
 }
 
+/** Публичный профиль (`user_public`): без email, роли и служебных полей. */
+export interface PublicUserDto {
+  id: string;
+  display_name: string;
+  username?: string | null;
+  avatar_url?: string | null;
+  online?: boolean;
+  last_seen?: number | null;
+}
+
+/** Роль участника группы. */
+export type GroupRoleDto = 'owner' | 'admin' | 'member';
+
+/** `group_member` из `GET /conversations/{id}/members`. */
+export interface GroupMemberDto {
+  user: PublicUserDto;
+  role: GroupRoleDto;
+}
+
 export interface MessageDto {
   id: string;
   conversation_id: string;
   sender_id: string;
   kind: string;
+  /** Публичный профиль автора; в группах используется для имени над пузырём. */
+  sender?: PublicUserDto | null;
   /** `null` у сообщения, удалённого «у всех»: текст остаётся только в админке. */
   body: string | null;
   client_id: string;
@@ -100,8 +121,14 @@ export interface MessageDto {
 
 export interface ConversationDto {
   id: string;
-  kind: 'direct';
-  peer: UserDto;
+  kind: 'direct' | 'group';
+  /** null у групп. */
+  peer: UserDto | null;
+  /** Название группы; null у direct. */
+  title: string | null;
+  /** Роль текущего пользователя; у direct — `member`. */
+  role: GroupRoleDto;
+  members_count: number;
   last_message: MessageDto | null;
   unread: number;
   updated_at: number;
@@ -206,6 +233,7 @@ export type StreamEvent =
   | { t: 'message.delivered'; conversation_id: string; ids: string[] }
   | { t: 'message.read'; conversation_id: string; up_to: string }
   | { t: 'message.failed'; conversation_id: string; id: string; reason: string }
+  | { t: 'conversation.updated'; id: string }
   | { t: 'presence'; user_id: string; online: boolean }
   | { t: 'typing'; conversation_id: string; user_id: string }
   | { t: 'ping' }

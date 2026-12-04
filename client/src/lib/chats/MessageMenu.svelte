@@ -43,13 +43,16 @@
   const canForward = $derived(
     messages.length > 0 &&
       messages.length <= 20 &&
-      messages.every((message) => message.status !== 'failed'),
+      messages.every((message) => message.status !== 'failed' && message.kind !== 'system'),
   );
   const canDeleteAll = $derived(
     messages.length > 0 &&
       messages.every(
         (message) =>
-          message.own && !message.deleted && message.status !== 'failed',
+          message.own &&
+          !message.deleted &&
+          message.status !== 'failed' &&
+          message.kind !== 'system',
       ),
   );
 

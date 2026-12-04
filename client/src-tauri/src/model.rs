@@ -283,6 +283,9 @@ pub struct Message {
     pub sender_id: String,
     #[serde(default)]
     pub kind: MessageKind,
+    /// Публичный профиль автора; нужен для имени над пузырём в группах.
+    #[serde(default)]
+    pub sender: Option<UserPublic>,
     #[serde(default, deserialize_with = "string_or_empty")]
     pub body: String,
     #[serde(default)]
@@ -318,13 +321,42 @@ pub struct Message {
     pub deleted: bool,
 }
 
+/// Роль участника группы.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupRole {
+    Owner,
+    Admin,
+    #[default]
+    Member,
+}
+
+/// `group_member` из `GET /conversations/{id}/members`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMember {
+    pub user: UserPublic,
+    #[serde(default)]
+    pub role: GroupRole,
+}
+
 /// Беседа из [[CONTRACT|Контракт]] §6.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: String,
     #[serde(default)]
     pub kind: ConversationKind,
-    pub peer: User,
+    /// null у групп.
+    #[serde(default)]
+    pub peer: Option<User>,
+    /// Название группы; null у direct.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Роль текущего пользователя; у direct — `member`.
+    #[serde(default)]
+    pub role: GroupRole,
+    /// Число участников группы; у direct — 2.
+    #[serde(default)]
+    pub members_count: u32,
     #[serde(default)]
     pub last_message: Option<Message>,
     #[serde(default)]

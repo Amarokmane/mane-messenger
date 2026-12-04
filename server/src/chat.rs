@@ -38,6 +38,25 @@ const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 100;
 const MAX_EMAIL: usize = 254;
 const ULID_LEN: usize = 26;
+/// Предел группы: 50 участников включая создателя.
+const MAX_GROUP_MEMBERS: i64 = 50;
+/// 1–64 символа, как display_name.
+const MAX_TITLE_CHARS: usize = 64;
+/// Сколько участников можно пригласить при создании: 49 + создатель.
+const MAX_GROUP_INVITES: usize = 49;
+/// Предел JSON-объекта сообщения (M9).
+const MAX_OBJECT_BODY: usize = 4096;
+const MAX_OBJECT_TITLE: usize = 128;
+const MAX_OBJECT_TEXT: usize = 512;
+const MAX_POLL_OPTION: usize = 64;
+const MIN_POLL_OPTIONS: usize = 2;
+const MAX_POLL_OPTIONS: usize = 10;
+/// Типы сообщений-объектов. `text`, медиа и `system` — как раньше.
+const OBJECT_KINDS: [&str; 4] = ["event", "geo", "poll", "contact"];
+
+fn is_object_kind(kind: &str) -> bool {
+    OBJECT_KINDS.contains(&kind)
+}
 
 /// Маршруты чата: беседы, сообщения, чтение.
 pub fn routes() -> Router<AppState> {
@@ -50,9 +69,24 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/conversations/{id}/messages",
             get(list_messages).post(send_message),
         )
-        .route("/api/v1/conversations/{id}", delete(hide_conversation))
+        .route(
+            "/api/v1/conversations/{id}",
+            get(get_conversation)
+                .delete(hide_conversation)
+                .patch(rename_conversation),
+        )
+        .route(
+            "/api/v1/conversations/{id}/members",
+            get(list_members).post(add_member),
+        )
+        .route(
+            "/api/v1/conversations/{id}/members/{user_id}",
+            delete(remove_member),
+        )
         .route("/api/v1/conversations/{id}/read", post(mark_read))
+        .route("/api/v1/groups", post(create_group))
         .route("/api/v1/messages/{id}", delete(delete_message))
+        .route("/api/v1/messages/{id}/vote", post(vote_poll))
 }
 
 /// Собеседник в публичной форме: без email, роли, флагов и дат регистрации.
@@ -89,6 +123,15 @@ pub struct UserPublic {
     pub last_seen: Option<i64>,
 }
 
+/// Агрегаты опроса. `total` — сумма голосов по всем вариантам (для
+/// `multiple` это число выбранных вариантов, а не число людей).
+#[derive(Debug, Clone, Serialize)]
+pub struct PollState {
+    pub votes: Vec<i64>,
+    pub total: i64,
+    pub my_vote: Vec<i64>,
+}
+
 /// Сообщение в форме контракта §6.
 ///
 /// `body` — `None` для удалённого «у всех» сообщения: текст остаётся в БД,
@@ -100,6 +143,12 @@ pub struct Message {
     pub sender_id: String,
     pub kind: String,
     pub body: Option<String>,
+    /// Распарсенный JSON-объект для `kind` из `event|geo|poll|contact`.
+    pub payload: Option<Value>,
+    /// Агрегаты голосования (только `kind='poll'`).
+    pub poll: Option<PollState>,
+    /// Короткая подпись: текст или типизированная строка объекта.
+    pub excerpt: String,
     pub padding: Option<String>,
     pub client_id: String,
     pub status: &'static str,
@@ -114,6 +163,9 @@ pub struct Message {
     pub reply_to: Option<ReplyRef>,
     pub forwarded_from: Option<UserPublic>,
     pub forward_batch_id: Option<String>,
+    /// Публичный профиль автора: нужен для имён в группах и системных
+    /// сообщений. У direct клиент может игнорировать.
+    pub sender: Option<UserPublic>,
 }
 
 #[derive(Debug, FromRow)]
@@ -142,6 +194,8 @@ impl Message {
         attachments: Vec<Attachment>,
         reply_to: Option<ReplyRef>,
         forwarded_from: Option<UserPublic>,
+        sender: Option<UserPublic>,
+        contact_name: Option<&str>,
     ) -> Self {
         let status = if row.failed_at.is_some() {
             "failed"
@@ -153,6 +207,8 @@ impl Message {
             "sent"
         };
         let deleted = row.deleted_at.is_some();
+        let payload = object_payload(&row.kind, &row.body, deleted);
+        let excerpt = message_excerpt(&row.kind, &row.body, deleted, contact_name);
         let body = if deleted {
             None
         } else {
@@ -166,6 +222,9 @@ impl Message {
             sender_id: row.sender_id,
             kind: row.kind,
             body,
+            payload,
+            poll: None,
+            excerpt,
             padding,
             client_id: row.client_id,
             status,
@@ -180,6 +239,7 @@ impl Message {
             reply_to,
             forwarded_from,
             forward_batch_id: row.forward_batch_id,
+            sender,
         }
     }
 }
@@ -201,7 +261,13 @@ fn message_padding(bucket: usize, body_len: usize) -> Option<Vec<u8>> {
 pub(crate) struct Conversation {
     id: String,
     kind: String,
-    peer: Peer,
+    /// Собеседник direct-беседы; у группы `null`.
+    peer: Option<Peer>,
+    /// Название группы; у direct `null`.
+    title: Option<String>,
+    /// Роль текущего пользователя: owner/admin/member.
+    role: String,
+    members_count: i64,
     last_message: Option<Message>,
     unread: i64,
     updated_at: i64,
@@ -211,9 +277,12 @@ pub(crate) struct Conversation {
 pub(crate) struct ConversationRow {
     id: String,
     kind: String,
+    title: Option<String>,
     updated_at: i64,
-    peer_id: String,
-    peer_display_name: String,
+    role: String,
+    members_count: i64,
+    peer_id: Option<String>,
+    peer_display_name: Option<String>,
     peer_username: Option<String>,
     peer_avatar_updated_at: Option<i64>,
     peer_last_seen: Option<i64>,
@@ -226,20 +295,29 @@ impl ConversationRow {
         unread: i64,
         online: bool,
     ) -> Conversation {
-        let avatar_url = self
-            .peer_avatar_updated_at
-            .map(|_| format!("/api/v1/users/{}/avatar", self.peer_id));
+        let peer = match (self.kind.as_str(), self.peer_id) {
+            ("direct", Some(peer_id)) => {
+                let avatar_url = self
+                    .peer_avatar_updated_at
+                    .map(|_| format!("/api/v1/users/{peer_id}/avatar"));
+                Some(Peer {
+                    id: peer_id,
+                    display_name: self.peer_display_name.unwrap_or_default(),
+                    username: self.peer_username,
+                    avatar_url,
+                    online,
+                    last_seen: self.peer_last_seen,
+                })
+            }
+            _ => None,
+        };
         Conversation {
             id: self.id,
             kind: self.kind,
-            peer: Peer {
-                id: self.peer_id,
-                display_name: self.peer_display_name,
-                username: self.peer_username,
-                avatar_url,
-                online,
-                last_seen: self.peer_last_seen,
-            },
+            peer,
+            title: self.title,
+            role: self.role,
+            members_count: self.members_count,
             last_message,
             unread,
             updated_at: self.updated_at,
@@ -247,14 +325,19 @@ impl ConversationRow {
     }
 }
 
-const CONVERSATION_SELECT: &str = "SELECT c.id AS id, c.kind AS kind, c.updated_at AS updated_at, \
+const CONVERSATION_SELECT: &str = "SELECT c.id AS id, c.kind AS kind, c.title AS title, \
+     c.updated_at AS updated_at, me.role AS role, \
+     (SELECT COUNT(*) FROM conversation_members mc \
+      WHERE mc.conversation_id = c.id) AS members_count, \
      u.id AS peer_id, u.display_name AS peer_display_name, u.username AS peer_username, \
      u.avatar_updated_at AS peer_avatar_updated_at, u.last_seen AS peer_last_seen \
      FROM conversations c \
-     JOIN conversation_members other ON other.conversation_id = c.id \
-      AND other.user_id = (SELECT MIN(m.user_id) FROM conversation_members m \
-                           WHERE m.conversation_id = c.id AND m.user_id <> ?) \
-     JOIN users u ON u.id = other.user_id";
+     JOIN conversation_members me ON me.conversation_id = c.id AND me.user_id = ? \
+     LEFT JOIN conversation_members other ON c.kind = 'direct' \
+      AND other.conversation_id = c.id AND other.user_id = \
+      (SELECT MIN(m.user_id) FROM conversation_members m \
+       WHERE m.conversation_id = c.id AND m.user_id <> me.user_id) \
+     LEFT JOIN users u ON u.id = other.user_id";
 
 const MESSAGE_SELECT: &str = "SELECT messages.id AS id, \
      messages.conversation_id AS conversation_id, messages.sender_id AS sender_id, \
@@ -327,7 +410,7 @@ pub(crate) async fn conversations_for_user(
         let last_message =
             fetch_last_message(pool, storage, &row.id, user_id, request_id, &online).await?;
         let unread = unread_count(pool, &row.id, user_id, request_id).await?;
-        let online = online(&row.peer_id);
+        let online = row.peer_id.as_deref().is_some_and(&online);
         items.push(row.into_conversation(last_message, unread, online));
     }
     Ok(items)
@@ -401,32 +484,17 @@ async fn create_conversation(
         .await
         .map_err(|err| db_error(err, request_id, "conversation commit"))?;
 
-    let row: Option<ConversationRow> = sqlx::query_as(&format!(
-        "{CONVERSATION_SELECT} WHERE c.id = ? AND EXISTS (SELECT 1 FROM conversation_members me \
-         WHERE me.conversation_id = c.id AND me.user_id = ?)"
-    ))
-    .bind(&auth.user.id)
-    .bind(&conversation_id)
-    .bind(&auth.user.id)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|err| db_error(err, request_id, "conversation load"))?;
-
-    let Some(row) = row else {
-        return Err(AppError::internal(request_id.clone()));
-    };
-    let last_message = fetch_last_message(
+    let online = |id: &str| state.hub.is_online(id);
+    let conversation = conversation_for_user(
         &state.pool,
         &state.storage,
-        &row.id,
+        &conversation_id,
         &auth.user.id,
         request_id,
-        &|id: &str| state.hub.is_online(id),
+        &online,
     )
-    .await?;
-    let unread = unread_count(&state.pool, &row.id, &auth.user.id, request_id).await?;
-    let online = state.hub.is_online(&row.peer_id);
-    let conversation = row.into_conversation(last_message, unread, online);
+    .await?
+    .ok_or_else(|| AppError::internal(request_id.clone()))?;
 
     let status = if created {
         StatusCode::CREATED
@@ -434,6 +502,587 @@ async fn create_conversation(
         StatusCode::OK
     };
     Ok((status, Json(json!({ "conversation": conversation }))).into_response())
+}
+
+/// Беседа глазами участника: `None`, если беседы нет или пользователь не
+/// состоит в ней.
+async fn conversation_for_user(
+    pool: &SqlitePool,
+    storage: &Storage,
+    conversation_id: &str,
+    user_id: &str,
+    request_id: &RequestId,
+    online: &(dyn Fn(&str) -> bool + Send + Sync),
+) -> Result<Option<Conversation>, AppError> {
+    let row: Option<ConversationRow> =
+        sqlx::query_as(&format!("{CONVERSATION_SELECT} WHERE c.id = ?"))
+            .bind(user_id)
+            .bind(conversation_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|err| db_error(err, request_id, "conversation load"))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let last_message =
+        fetch_last_message(pool, storage, &row.id, user_id, request_id, online).await?;
+    let unread = unread_count(pool, &row.id, user_id, request_id).await?;
+    let is_online = row.peer_id.as_deref().is_some_and(online);
+    Ok(Some(row.into_conversation(last_message, unread, is_online)))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateGroupRequest {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    member_ids: Vec<String>,
+}
+
+/// Публичный профиль в списке участников группы (без online-статуса).
+#[derive(Debug, Serialize)]
+pub(crate) struct UserBrief {
+    pub id: String,
+    pub display_name: String,
+    pub username: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct GroupMember {
+    pub user: UserBrief,
+    pub role: String,
+}
+
+#[derive(Debug, FromRow)]
+struct MemberRow {
+    id: String,
+    display_name: String,
+    username: Option<String>,
+    avatar_updated_at: Option<i64>,
+    role: String,
+}
+
+impl MemberRow {
+    fn into_member(self) -> GroupMember {
+        let avatar_url = self
+            .avatar_updated_at
+            .map(|_| format!("/api/v1/users/{}/avatar", self.id));
+        GroupMember {
+            user: UserBrief {
+                id: self.id,
+                display_name: self.display_name,
+                username: self.username,
+                avatar_url,
+            },
+            role: self.role,
+        }
+    }
+}
+
+/// `POST /api/v1/groups`
+async fn create_group(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ApiJson(request): ApiJson<CreateGroupRequest>,
+) -> Result<Response, AppError> {
+    let request_id = &auth.request_id;
+    let title = request.title.trim();
+    if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+
+    let member_ids: Vec<String> = unique_ids(
+        request
+            .member_ids
+            .into_iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty() && id != &auth.user.id),
+    );
+    if member_ids.is_empty() || member_ids.len() > MAX_GROUP_INVITES {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+
+    // Все приглашённые должны существовать и быть активными.
+    for member_id in &member_ids {
+        if !is_ulid(member_id) {
+            return Err(AppError::validation_failed(request_id.clone()));
+        }
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM users WHERE id = ? AND deleted_at IS NULL AND disabled = 0",
+        )
+        .bind(member_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "group member lookup"))?;
+        if exists.is_none() {
+            return Err(AppError::validation_failed(request_id.clone()));
+        }
+    }
+
+    let conversation_id = new_ulid();
+    let system_id = new_ulid();
+    let now = now_ms();
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|err| db_error(err, request_id, "group begin"))?;
+
+    sqlx::query(
+        "INSERT INTO conversations (id, kind, title, created_at, updated_at) \
+         VALUES (?, 'group', ?, ?, ?)",
+    )
+    .bind(&conversation_id)
+    .bind(title)
+    .bind(now)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| db_error(err, request_id, "group insert"))?;
+
+    sqlx::query(
+        "INSERT INTO conversation_members (conversation_id, user_id, last_read_id, role) \
+         VALUES (?, ?, ?, 'owner')",
+    )
+    .bind(&conversation_id)
+    .bind(&auth.user.id)
+    .bind(&system_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| db_error(err, request_id, "group owner insert"))?;
+
+    for member_id in &member_ids {
+        sqlx::query(
+            "INSERT INTO conversation_members (conversation_id, user_id, last_read_id, role) \
+             VALUES (?, ?, ?, 'member')",
+        )
+        .bind(&conversation_id)
+        .bind(member_id)
+        .bind(&system_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| db_error(err, request_id, "group member insert"))?;
+    }
+
+    let body = format!("{} создал группу", auth.user.display_name);
+    insert_system_message(
+        &mut tx,
+        &system_id,
+        &conversation_id,
+        &auth.user.id,
+        &body,
+        now,
+        request_id,
+    )
+    .await?;
+
+    tx.commit()
+        .await
+        .map_err(|err| db_error(err, request_id, "group commit"))?;
+
+    broadcast_message(&state, &system_id, request_id).await?;
+    broadcast_conversation_updated(&state, &conversation_id, request_id).await?;
+
+    let online = |id: &str| state.hub.is_online(id);
+    let conversation = conversation_for_user(
+        &state.pool,
+        &state.storage,
+        &conversation_id,
+        &auth.user.id,
+        request_id,
+        &online,
+    )
+    .await?
+    .ok_or_else(|| AppError::internal(request_id.clone()))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "conversation": conversation })),
+    )
+        .into_response())
+}
+
+/// `GET /api/v1/conversations/{id}`
+async fn get_conversation(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(conversation_id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let request_id = &auth.request_id;
+    ensure_member(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
+    let online = |id: &str| state.hub.is_online(id);
+    let conversation = conversation_for_user(
+        &state.pool,
+        &state.storage,
+        &conversation_id,
+        &auth.user.id,
+        request_id,
+        &online,
+    )
+    .await?
+    .ok_or_else(|| AppError::not_found(request_id.clone()))?;
+    Ok(Json(json!({ "conversation": conversation })))
+}
+
+/// `GET /api/v1/conversations/{id}/members`
+async fn list_members(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(conversation_id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let request_id = &auth.request_id;
+    ensure_member(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
+    let rows: Vec<MemberRow> = sqlx::query_as(
+        "SELECT u.id AS id, u.display_name AS display_name, u.username AS username, \
+         u.avatar_updated_at AS avatar_updated_at, cm.role AS role \
+         FROM conversation_members cm JOIN users u ON u.id = cm.user_id \
+         WHERE cm.conversation_id = ? \
+         ORDER BY CASE cm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, \
+                  u.display_name, u.id",
+    )
+    .bind(&conversation_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "group members list"))?;
+    let items: Vec<GroupMember> = rows.into_iter().map(MemberRow::into_member).collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AddMemberRequest {
+    user_id: String,
+}
+
+/// `POST /api/v1/conversations/{id}/members`
+async fn add_member(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(conversation_id): Path<String>,
+    ApiJson(request): ApiJson<AddMemberRequest>,
+) -> Result<Response, AppError> {
+    let request_id = &auth.request_id;
+    let user_id = request.user_id.trim().to_string();
+    if user_id.is_empty() || !is_ulid(&user_id) {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+    ensure_group(&state.pool, &conversation_id, request_id).await?;
+    let actor_role = member_role(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
+    if actor_role != "owner" && actor_role != "admin" {
+        return Err(AppError::forbidden(request_id.clone()));
+    }
+    if user_id == auth.user.id {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+
+    let member: Option<MemberRow> = sqlx::query_as(
+        "SELECT u.id AS id, u.display_name AS display_name, u.username AS username, \
+         u.avatar_updated_at AS avatar_updated_at, 'member' AS role \
+         FROM users u WHERE u.id = ? AND u.deleted_at IS NULL AND u.disabled = 0",
+    )
+    .bind(&user_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "group add user"))?;
+    let Some(member) = member else {
+        return Err(AppError::validation_failed(request_id.clone()));
+    };
+
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM conversation_members WHERE conversation_id = ?")
+            .bind(&conversation_id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|err| db_error(err, request_id, "group member count"))?;
+    if count >= MAX_GROUP_MEMBERS {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+
+    let already: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?",
+    )
+    .bind(&conversation_id)
+    .bind(&user_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "group member exists"))?;
+    if already.is_some() {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+
+    // Новый участник не получает ворох старых непрочитанных.
+    let last_id: Option<String> =
+        sqlx::query_scalar("SELECT MAX(id) FROM messages WHERE conversation_id = ?")
+            .bind(&conversation_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|err| db_error(err, request_id, "group last message"))?
+            .flatten();
+
+    let system_id = new_ulid();
+    let now = now_ms();
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|err| db_error(err, request_id, "group add begin"))?;
+    sqlx::query(
+        "INSERT INTO conversation_members (conversation_id, user_id, last_read_id, role) \
+         VALUES (?, ?, ?, 'member')",
+    )
+    .bind(&conversation_id)
+    .bind(&user_id)
+    .bind(last_id.as_deref())
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| db_error(err, request_id, "group member add"))?;
+    sqlx::query("UPDATE conversations SET updated_at = ? WHERE id = ?")
+        .bind(now)
+        .bind(&conversation_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| db_error(err, request_id, "group add touch"))?;
+    let body = format!("{} добавил {}", auth.user.display_name, member.display_name);
+    insert_system_message(
+        &mut tx,
+        &system_id,
+        &conversation_id,
+        &auth.user.id,
+        &body,
+        now,
+        request_id,
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|err| db_error(err, request_id, "group add commit"))?;
+
+    broadcast_message(&state, &system_id, request_id).await?;
+    broadcast_conversation_updated(&state, &conversation_id, request_id).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "member": member.into_member() })),
+    )
+        .into_response())
+}
+
+/// `DELETE /api/v1/conversations/{id}/members/{user_id}`
+async fn remove_member(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((conversation_id, user_id)): Path<(String, String)>,
+) -> Result<StatusCode, AppError> {
+    let request_id = &auth.request_id;
+    ensure_group(&state.pool, &conversation_id, request_id).await?;
+    let actor_role = member_role(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
+    let target: Option<(String, String)> = sqlx::query_as(
+        "SELECT u.display_name, cm.role FROM conversation_members cm \
+         JOIN users u ON u.id = cm.user_id \
+         WHERE cm.conversation_id = ? AND cm.user_id = ?",
+    )
+    .bind(&conversation_id)
+    .bind(&user_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "group remove target"))?;
+    let Some((target_name, target_role)) = target else {
+        return Err(AppError::not_found(request_id.clone()));
+    };
+
+    let leaving = user_id == auth.user.id;
+    if leaving {
+        // Владелец уходит только из пустой группы: передача владения в MVP
+        // не поддерживается. Последний участник удаляет группу целиком.
+        if actor_role == "owner" {
+            let others: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM conversation_members \
+                 WHERE conversation_id = ? AND user_id <> ?",
+            )
+            .bind(&conversation_id)
+            .bind(&auth.user.id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|err| db_error(err, request_id, "group leave count"))?;
+            if others > 0 {
+                return Err(AppError::owner_cannot_leave(request_id.clone()));
+            }
+        }
+    } else {
+        if actor_role != "owner" && actor_role != "admin" {
+            return Err(AppError::forbidden(request_id.clone()));
+        }
+        // Админ снимает только member; owner и admin — прерогатива owner.
+        if target_role == "owner" || (target_role == "admin" && actor_role != "owner") {
+            return Err(AppError::forbidden(request_id.clone()));
+        }
+    }
+
+    let system_id = new_ulid();
+    let now = now_ms();
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|err| db_error(err, request_id, "group remove begin"))?;
+    sqlx::query("DELETE FROM conversation_members WHERE conversation_id = ? AND user_id = ?")
+        .bind(&conversation_id)
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| db_error(err, request_id, "group member delete"))?;
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM conversation_members WHERE conversation_id = ?")
+            .bind(&conversation_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|err| db_error(err, request_id, "group remaining"))?;
+
+    let mut targets = conversation_member_ids_tx(&mut tx, &conversation_id, request_id).await?;
+    targets.push(auth.user.id.clone());
+    targets.push(user_id.clone());
+
+    if remaining == 0 {
+        // Последний участник ушёл — пустых групп не оставляем.
+        sqlx::query("DELETE FROM conversations WHERE id = ?")
+            .bind(&conversation_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| db_error(err, request_id, "group delete"))?;
+        tx.commit()
+            .await
+            .map_err(|err| db_error(err, request_id, "group delete commit"))?;
+        broadcast_conversation_updated_to(&state, &conversation_id, &targets);
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    sqlx::query("UPDATE conversations SET updated_at = ? WHERE id = ?")
+        .bind(now)
+        .bind(&conversation_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| db_error(err, request_id, "group remove touch"))?;
+    let body = if leaving {
+        format!("{} покинул группу", target_name)
+    } else {
+        format!("{} удалил {}", auth.user.display_name, target_name)
+    };
+    insert_system_message(
+        &mut tx,
+        &system_id,
+        &conversation_id,
+        &auth.user.id,
+        &body,
+        now,
+        request_id,
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|err| db_error(err, request_id, "group remove commit"))?;
+
+    broadcast_message(&state, &system_id, request_id).await?;
+    broadcast_conversation_updated_to(&state, &conversation_id, &targets);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct RenameRequest {
+    #[serde(default)]
+    title: String,
+}
+
+/// `PATCH /api/v1/conversations/{id}`
+async fn rename_conversation(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(conversation_id): Path<String>,
+    ApiJson(request): ApiJson<RenameRequest>,
+) -> Result<StatusCode, AppError> {
+    let request_id = &auth.request_id;
+    let title = request.title.trim();
+    if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+    ensure_group(&state.pool, &conversation_id, request_id).await?;
+    let role = member_role(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
+    if role != "owner" && role != "admin" {
+        return Err(AppError::forbidden(request_id.clone()));
+    }
+
+    let system_id = new_ulid();
+    let now = now_ms();
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|err| db_error(err, request_id, "group rename begin"))?;
+    sqlx::query("UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?")
+        .bind(title)
+        .bind(now)
+        .bind(&conversation_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| db_error(err, request_id, "group rename"))?;
+    let body = format!("{} сменил название", auth.user.display_name);
+    insert_system_message(
+        &mut tx,
+        &system_id,
+        &conversation_id,
+        &auth.user.id,
+        &body,
+        now,
+        request_id,
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|err| db_error(err, request_id, "group rename commit"))?;
+
+    broadcast_message(&state, &system_id, request_id).await?;
+    broadcast_conversation_updated(&state, &conversation_id, request_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Групповые операции доступны только для `kind='group'`.
+async fn ensure_group(
+    pool: &SqlitePool,
+    conversation_id: &str,
+    request_id: &RequestId,
+) -> Result<(), AppError> {
+    if conversation_kind(pool, conversation_id, request_id).await? == "group" {
+        Ok(())
+    } else {
+        Err(AppError::validation_failed(request_id.clone()))
+    }
+}
+
+async fn member_role(
+    pool: &SqlitePool,
+    conversation_id: &str,
+    user_id: &str,
+    request_id: &RequestId,
+) -> Result<String, AppError> {
+    let role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM conversation_members WHERE conversation_id = ? AND user_id = ?",
+    )
+    .bind(conversation_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "member role"))?;
+    role.ok_or_else(|| AppError::not_found(request_id.clone()))
+}
+
+async fn conversation_member_ids_tx(
+    conn: &mut SqliteConnection,
+    conversation_id: &str,
+    request_id: &RequestId,
+) -> Result<Vec<String>, AppError> {
+    sqlx::query_scalar("SELECT user_id FROM conversation_members WHERE conversation_id = ?")
+        .bind(conversation_id)
+        .fetch_all(conn)
+        .await
+        .map_err(|err| db_error(err, request_id, "conversation members"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -534,7 +1183,15 @@ async fn list_messages(
     }
 
     let online = |id: &str| state.hub.is_online(id);
-    let items = hydrate_messages(&state.pool, &state.storage, rows, request_id, &online).await?;
+    let items = hydrate_messages(
+        &state.pool,
+        &state.storage,
+        rows,
+        Some(&auth.user.id),
+        request_id,
+        &online,
+    )
+    .await?;
     Ok(Json(json!({ "items": items, "has_more": has_more })))
 }
 
@@ -545,6 +1202,9 @@ struct SendMessageRequest {
     body: String,
     #[serde(default)]
     kind: Option<String>,
+    /// JSON-объект для `kind` из `event|geo|poll|contact`.
+    #[serde(default)]
+    payload: Option<Value>,
     #[serde(default)]
     attachment_id: Option<String>,
     #[serde(default)]
@@ -556,6 +1216,154 @@ struct SendMessageRequest {
 }
 
 const MAX_FORWARD: usize = 20;
+
+/// Непустая строка разумного размера: `title`, `question`, опция опроса.
+fn required_text(
+    value: Option<&Value>,
+    max: usize,
+    request_id: &RequestId,
+) -> Result<String, AppError> {
+    let raw = value
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::validation_failed(request_id.clone()))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > max {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Необязательная строка: `null`/пустая → `None`, иначе предел `max`.
+fn optional_text(
+    value: Option<&Value>,
+    max: usize,
+    request_id: &RequestId,
+) -> Result<Option<String>, AppError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.chars().count() > max {
+                return Err(AppError::validation_failed(request_id.clone()));
+            }
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        _ => Err(AppError::validation_failed(request_id.clone())),
+    }
+}
+
+/// Проверяет payload по схеме типа и возвращает канонический JSON в байтах.
+/// В БД попадают только поля схемы, лишние ключи отбрасываются.
+async fn validate_object_payload(
+    pool: &SqlitePool,
+    kind: &str,
+    payload: &Value,
+    request_id: &RequestId,
+) -> Result<Vec<u8>, AppError> {
+    // Сырой payload тоже ограничен 4 КиБ: лишние ключи не дают обойти лимит.
+    let raw =
+        serde_json::to_vec(payload).map_err(|_| AppError::validation_failed(request_id.clone()))?;
+    if raw.len() > MAX_OBJECT_BODY {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+    let object = payload
+        .as_object()
+        .ok_or_else(|| AppError::validation_failed(request_id.clone()))?;
+
+    let value = match kind {
+        "event" => {
+            let title = required_text(object.get("title"), MAX_OBJECT_TITLE, request_id)?;
+            let starts_at = object
+                .get("starts_at")
+                .and_then(Value::as_i64)
+                .filter(|value| *value > 0)
+                .ok_or_else(|| AppError::validation_failed(request_id.clone()))?;
+            let ends_at = match object.get("ends_at") {
+                None | Some(Value::Null) => None,
+                Some(raw) => Some(
+                    raw.as_i64()
+                        .filter(|value| *value >= starts_at)
+                        .ok_or_else(|| AppError::validation_failed(request_id.clone()))?,
+                ),
+            };
+            let location = optional_text(object.get("location"), MAX_OBJECT_TEXT, request_id)?;
+            let note = optional_text(object.get("note"), MAX_OBJECT_TEXT, request_id)?;
+            json!({
+                "title": title,
+                "starts_at": starts_at,
+                "ends_at": ends_at,
+                "location": location,
+                "note": note,
+            })
+        }
+        "geo" => {
+            let lat = object
+                .get("lat")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite() && (-90.0..=90.0).contains(value))
+                .ok_or_else(|| AppError::validation_failed(request_id.clone()))?;
+            let lon = object
+                .get("lon")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite() && (-180.0..=180.0).contains(value))
+                .ok_or_else(|| AppError::validation_failed(request_id.clone()))?;
+            let label = optional_text(object.get("label"), MAX_OBJECT_TEXT, request_id)?;
+            json!({ "lat": lat, "lon": lon, "label": label })
+        }
+        "poll" => {
+            let question = required_text(object.get("question"), MAX_OBJECT_TEXT, request_id)?;
+            let options = object
+                .get("options")
+                .and_then(Value::as_array)
+                .ok_or_else(|| AppError::validation_failed(request_id.clone()))?;
+            if !(MIN_POLL_OPTIONS..=MAX_POLL_OPTIONS).contains(&options.len()) {
+                return Err(AppError::validation_failed(request_id.clone()));
+            }
+            let mut seen = HashSet::new();
+            let mut normalized = Vec::with_capacity(options.len());
+            for option in options {
+                let text = required_text(Some(option), MAX_POLL_OPTION, request_id)?;
+                if !seen.insert(text.clone()) {
+                    return Err(AppError::validation_failed(request_id.clone()));
+                }
+                normalized.push(text);
+            }
+            let multiple = match object.get("multiple") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return Err(AppError::validation_failed(request_id.clone())),
+            };
+            json!({ "question": question, "options": normalized, "multiple": multiple })
+        }
+        "contact" => {
+            let user_id = required_text(object.get("user_id"), 64, request_id)?;
+            if !is_ulid(&user_id) {
+                return Err(AppError::validation_failed(request_id.clone()));
+            }
+            let exists: Option<i64> =
+                sqlx::query_scalar("SELECT 1 FROM users WHERE id = ? AND deleted_at IS NULL")
+                    .bind(&user_id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(|err| db_error(err, request_id, "contact user"))?;
+            if exists.is_none() {
+                return Err(AppError::validation_failed(request_id.clone()));
+            }
+            json!({ "user_id": user_id })
+        }
+        _ => return Err(AppError::validation_failed(request_id.clone())),
+    };
+
+    let bytes = serde_json::to_vec(&value).map_err(|_| AppError::internal(request_id.clone()))?;
+    if bytes.len() > MAX_OBJECT_BODY {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+    Ok(bytes)
+}
 
 const ATTACHMENT_LOOKUP_SELECT: &str = "SELECT a.id AS id, a.name AS name, a.mime AS mime, \
      a.size AS size, a.kind AS kind, a.width AS width, a.height AS height, \
@@ -685,12 +1493,17 @@ struct AttachmentCopyRow {
     duration_ms: Option<i64>,
 }
 
-/// Схлопывает пробелы и обрезает цитату ответа до 120 символов.
-fn reply_excerpt(body: &[u8], deleted: bool) -> String {
-    if deleted {
-        return String::new();
+/// Распарсенный объект для типизированных сообщений. У `text`, медиа и
+/// `system` payload нет.
+fn object_payload(kind: &str, body: &[u8], deleted: bool) -> Option<Value> {
+    if deleted || !is_object_kind(kind) {
+        return None;
     }
-    let text = String::from_utf8_lossy(body);
+    serde_json::from_slice(body).ok()
+}
+
+/// Схлопывает пробелы и обрезает строку до 120 символов.
+fn collapse_excerpt(text: &str) -> String {
     let mut collapsed = String::new();
     let mut pending_space = false;
     for ch in text.chars() {
@@ -714,9 +1527,83 @@ fn reply_excerpt(body: &[u8], deleted: bool) -> String {
         .to_string()
 }
 
+/// Подпись объекта: «Событие: …», «Геоточка: …», «Опрос: …», «Контакт: …».
+fn object_excerpt(kind: &str, payload: &Value, contact_name: Option<&str>) -> Option<String> {
+    let excerpt = match kind {
+        "event" => format!("Событие: {}", payload.get("title")?.as_str()?),
+        "geo" => {
+            let label = payload.get("label").and_then(Value::as_str);
+            match label.filter(|value| !value.is_empty()) {
+                Some(label) => format!("Геоточка: {label}"),
+                None => {
+                    let lat = payload.get("lat")?.as_f64()?;
+                    let lon = payload.get("lon")?.as_f64()?;
+                    format!("Геоточка: {lat}, {lon}")
+                }
+            }
+        }
+        "poll" => format!("Опрос: {}", payload.get("question")?.as_str()?),
+        "contact" => {
+            let user_id = payload.get("user_id")?.as_str()?;
+            format!("Контакт: {}", contact_name.unwrap_or(user_id))
+        }
+        _ => return None,
+    };
+    Some(excerpt)
+}
+
+/// Подпись сообщения для DTO и цитаты ответа.
+fn message_excerpt(kind: &str, body: &[u8], deleted: bool, contact_name: Option<&str>) -> String {
+    if deleted {
+        return String::new();
+    }
+    if let Some(payload) = object_payload(kind, body, false) {
+        if let Some(excerpt) = object_excerpt(kind, &payload, contact_name) {
+            return excerpt.chars().take(120).collect();
+        }
+    }
+    collapse_excerpt(&String::from_utf8_lossy(body))
+}
+
 fn unique_ids(ids: impl Iterator<Item = String>) -> Vec<String> {
     let mut seen = HashSet::new();
     ids.filter(|id| seen.insert(id.clone())).collect()
+}
+
+/// Публичные имена пользователей по id: для подписи контакта и payload.
+async fn display_names_for(
+    pool: &SqlitePool,
+    ids: &[String],
+    request_id: &RequestId,
+) -> Result<HashMap<String, String>, AppError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let sql = format!("SELECT id, display_name FROM users WHERE id IN ({placeholders})");
+    let mut query = sqlx::query_as::<_, (String, String)>(&sql);
+    for id in ids {
+        query = query.bind(id);
+    }
+    let rows = query
+        .fetch_all(pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "display names"))?;
+    Ok(rows.into_iter().collect())
+}
+
+/// id контактов из набора тел сообщений: нужны для подписи «Контакт: имя».
+fn contact_ids_for<'a>(items: impl Iterator<Item = (&'a str, &'a [u8], bool)>) -> Vec<String> {
+    unique_ids(items.filter_map(|(kind, body, deleted)| {
+        if deleted || kind != "contact" {
+            return None;
+        }
+        let payload: Value = serde_json::from_slice(body).ok()?;
+        payload
+            .get("user_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }))
 }
 
 /// Снимки `reply_to` для набора сообщений одним запросом.
@@ -743,11 +1630,33 @@ async fn reply_refs_for(
         .fetch_all(pool)
         .await
         .map_err(|err| db_error(err, request_id, "reply refs"))?;
+    let contact_ids = contact_ids_for(rows.iter().map(|row| {
+        (
+            row.kind.as_str(),
+            row.body.as_slice(),
+            row.deleted_at.is_some(),
+        )
+    }));
+    let contact_names = display_names_for(pool, &contact_ids, request_id).await?;
     Ok(rows
         .into_iter()
         .map(|row| {
             let deleted = row.deleted_at.is_some();
-            let excerpt = reply_excerpt(&row.body, deleted);
+            let contact_name = row
+                .kind
+                .eq("contact")
+                .then(|| {
+                    object_payload("contact", &row.body, false)
+                        .and_then(|payload| {
+                            payload
+                                .get("user_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .and_then(|id| contact_names.get(&id).cloned())
+                })
+                .flatten();
+            let excerpt = message_excerpt(&row.kind, &row.body, deleted, contact_name.as_deref());
             (
                 row.id.clone(),
                 ReplyRef {
@@ -811,10 +1720,12 @@ async fn users_public_for(
 }
 
 /// Собирает сообщения со вложениями, `reply_to` и `forwarded_from` без N+1.
+/// `viewer_id` нужен для `poll.my_vote`; в широковещательных кадрах его нет.
 async fn hydrate_messages(
     pool: &SqlitePool,
     storage: &Storage,
     rows: Vec<MessageRow>,
+    viewer_id: Option<&str>,
     request_id: &RequestId,
     online: &(dyn Fn(&str) -> bool + Send + Sync),
 ) -> Result<Vec<Message>, AppError> {
@@ -824,11 +1735,21 @@ async fn hydrate_messages(
     let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
     let mut attachments = attachments_for(pool, storage, &ids, request_id).await?;
     let reply_ids = unique_ids(rows.iter().filter_map(|row| row.reply_to_id.clone()));
-    let forward_ids = unique_ids(rows.iter().filter_map(|row| row.forwarded_from.clone()));
+    let mut user_ids: Vec<String> = rows.iter().map(|row| row.sender_id.clone()).collect();
+    user_ids.extend(rows.iter().filter_map(|row| row.forwarded_from.clone()));
+    let user_ids = unique_ids(user_ids.into_iter());
     let reply_refs = reply_refs_for(pool, &reply_ids, request_id).await?;
-    let users = users_public_for(pool, &forward_ids, request_id, online).await?;
+    let users = users_public_for(pool, &user_ids, request_id, online).await?;
+    let contact_ids = contact_ids_for(rows.iter().map(|row| {
+        (
+            row.kind.as_str(),
+            row.body.as_slice(),
+            row.deleted_at.is_some(),
+        )
+    }));
+    let contact_names = display_names_for(pool, &contact_ids, request_id).await?;
 
-    Ok(rows
+    let mut messages: Vec<Message> = rows
         .into_iter()
         .map(|row| {
             let row_attachments = attachments.remove(&row.id).unwrap_or_default();
@@ -842,9 +1763,119 @@ async fn hydrate_messages(
                 .as_deref()
                 .and_then(|id| users.get(id))
                 .cloned();
-            Message::from_row(row, row_attachments, reply_to, forwarded_from)
+            let sender = users.get(&row.sender_id).cloned();
+            let contact_name = row
+                .kind
+                .eq("contact")
+                .then(|| {
+                    object_payload("contact", &row.body, false)
+                        .and_then(|payload| {
+                            payload
+                                .get("user_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .and_then(|id| contact_names.get(&id).cloned())
+                })
+                .flatten();
+            Message::from_row(
+                row,
+                row_attachments,
+                reply_to,
+                forwarded_from,
+                sender,
+                contact_name.as_deref(),
+            )
         })
-        .collect())
+        .collect();
+    attach_poll_states(pool, &mut messages, viewer_id, request_id).await?;
+    Ok(messages)
+}
+
+/// Дополняет опросы счётчиками и голосом текущего пользователя.
+async fn attach_poll_states(
+    pool: &SqlitePool,
+    messages: &mut [Message],
+    viewer_id: Option<&str>,
+    request_id: &RequestId,
+) -> Result<(), AppError> {
+    let poll_ids: Vec<String> = messages
+        .iter()
+        .filter(|message| message.kind == "poll" && message.payload.is_some())
+        .map(|message| message.id.clone())
+        .collect();
+    if poll_ids.is_empty() {
+        return Ok(());
+    }
+    let placeholders = vec!["?"; poll_ids.len()].join(", ");
+
+    let counts_sql = format!(
+        "SELECT message_id, option_index, COUNT(*) FROM poll_votes \
+         WHERE message_id IN ({placeholders}) GROUP BY message_id, option_index"
+    );
+    let mut query = sqlx::query_as::<_, (String, i64, i64)>(&counts_sql);
+    for id in &poll_ids {
+        query = query.bind(id);
+    }
+    let counts = query
+        .fetch_all(pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "poll counts"))?;
+
+    let mut my_votes: HashMap<String, Vec<i64>> = HashMap::new();
+    if let Some(viewer_id) = viewer_id {
+        let sql = format!(
+            "SELECT message_id, option_index FROM poll_votes \
+             WHERE user_id = ? AND message_id IN ({placeholders}) \
+             ORDER BY option_index"
+        );
+        let mut query = sqlx::query_as::<_, (String, i64)>(&sql).bind(viewer_id);
+        for id in &poll_ids {
+            query = query.bind(id);
+        }
+        let rows = query
+            .fetch_all(pool)
+            .await
+            .map_err(|err| db_error(err, request_id, "poll my votes"))?;
+        for (message_id, option_index) in rows {
+            my_votes.entry(message_id).or_default().push(option_index);
+        }
+    }
+
+    let mut by_message: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+    for (message_id, option_index, count) in counts {
+        by_message
+            .entry(message_id)
+            .or_default()
+            .push((option_index, count));
+    }
+
+    for message in messages.iter_mut().filter(|message| message.kind == "poll") {
+        let Some(options) = message
+            .payload
+            .as_ref()
+            .and_then(|payload| payload.get("options"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let mut votes = vec![0i64; options.len()];
+        if let Some(rows) = by_message.get(&message.id) {
+            for (option_index, count) in rows {
+                if let Some(slot) = votes.get_mut(*option_index as usize) {
+                    *slot = *count;
+                }
+            }
+        }
+        let total = votes.iter().sum();
+        let my_vote = my_votes.remove(&message.id).unwrap_or_default();
+        message.poll = Some(PollState {
+            votes,
+            total,
+            my_vote,
+        });
+    }
+    Ok(())
 }
 
 /// Собирает сообщение с полным набором вложений (для одной строки).
@@ -852,10 +1883,12 @@ async fn message_from_row(
     pool: &SqlitePool,
     storage: &Storage,
     row: MessageRow,
+    viewer_id: Option<&str>,
     request_id: &RequestId,
     online: &(dyn Fn(&str) -> bool + Send + Sync),
 ) -> Result<Message, AppError> {
-    let mut messages = hydrate_messages(pool, storage, vec![row], request_id, online).await?;
+    let mut messages =
+        hydrate_messages(pool, storage, vec![row], viewer_id, request_id, online).await?;
     Ok(messages.pop().expect("one message"))
 }
 
@@ -885,11 +1918,25 @@ async fn send_message(
         None => None,
         Some(raw) => {
             let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.len() > MAX_KIND_LEN {
+            if trimmed.is_empty() || trimmed.len() > MAX_KIND_LEN || trimmed == "system" {
                 return Err(AppError::validation_failed(request_id.clone()));
             }
             Some(trimmed)
         }
+    };
+    // payload допустим только вместе с одним из типов-объектов.
+    let object_kind = explicit_kind.filter(|kind| is_object_kind(kind));
+    let object_body = if let Some(kind) = object_kind {
+        let payload = request
+            .payload
+            .as_ref()
+            .ok_or_else(|| AppError::validation_failed(request_id.clone()))?;
+        Some(validate_object_payload(&state.pool, kind, payload, request_id).await?)
+    } else {
+        if request.payload.is_some() {
+            return Err(AppError::validation_failed(request_id.clone()));
+        }
+        None
     };
 
     if let Some(existing) = find_by_client_id(&state.pool, &request.client_id, request_id).await? {
@@ -897,8 +1944,15 @@ async fn send_message(
             return Err(AppError::validation_failed(request_id.clone()));
         }
         let online = |id: &str| state.hub.is_online(id);
-        let message =
-            message_from_row(&state.pool, &state.storage, existing, request_id, &online).await?;
+        let message = message_from_row(
+            &state.pool,
+            &state.storage,
+            existing,
+            Some(&auth.user.id),
+            request_id,
+            &online,
+        )
+        .await?;
         let messages = [message.clone()];
         return Ok((
             StatusCode::OK,
@@ -946,7 +2000,9 @@ async fn send_message(
         attachments.push(row.into_attachment(&state.storage).await);
     }
 
-    let kind = if !attachments.is_empty() {
+    let kind = if let Some(kind) = object_kind {
+        kind.to_string()
+    } else if !attachments.is_empty() {
         if attachments
             .iter()
             .all(|attachment| attachment.kind() == "image")
@@ -968,7 +2024,10 @@ async fn send_message(
         }
     };
 
-    let body_bytes = if !attachments.is_empty() {
+    let body_bytes = if let Some(bytes) = object_body {
+        // Объект: payload уже проверен и сериализован, подпись не хранится.
+        bytes
+    } else if !attachments.is_empty() {
         // Подпись к вложению: обычный текст, может быть пустой.
         if request.body.len() > MAX_TEXT_BODY {
             return Err(AppError::validation_failed(request_id.clone()));
@@ -988,39 +2047,38 @@ async fn send_message(
             .map_err(|_| AppError::validation_failed(request_id.clone()))?
     };
 
-    let recipient: Option<(Option<i64>, bool)> = sqlx::query_as(
-        "SELECT u.deleted_at, u.disabled FROM conversation_members cm \
-         JOIN users u ON u.id = cm.user_id \
-         WHERE cm.conversation_id = ? AND cm.user_id <> ? LIMIT 1",
-    )
-    .bind(&conversation_id)
-    .bind(&auth.user.id)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|err| db_error(err, request_id, "message recipient"))?;
-
-    let Some((recipient_deleted, recipient_disabled)) = recipient else {
-        return Err(AppError::not_found(request_id.clone()));
-    };
-    let recipient_id: Option<String> = sqlx::query_scalar(
-        "SELECT user_id FROM conversation_members WHERE conversation_id = ? AND user_id <> ? LIMIT 1",
-    )
-    .bind(&conversation_id)
-    .bind(&auth.user.id)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|err| db_error(err, request_id, "message recipient id"))?;
-
-    let now = now_ms();
-    let fail_reason = if recipient_deleted.is_some() {
-        Some("recipient_deleted")
-    } else if recipient_disabled {
-        Some("recipient_disabled")
+    let conversation_kind = conversation_kind(&state.pool, &conversation_id, request_id).await?;
+    let is_group = conversation_kind == "group";
+    // У группы получателей много и статус доставки общий: failed не ставим.
+    // У direct сохраняем прежнюю семантику одного собеседника.
+    let (recipient_id, fail_reason) = if is_group {
+        (None, None)
     } else {
-        None
+        let recipient: Option<(String, Option<i64>, bool)> = sqlx::query_as(
+            "SELECT cm.user_id, u.deleted_at, u.disabled FROM conversation_members cm \
+             JOIN users u ON u.id = cm.user_id \
+             WHERE cm.conversation_id = ? AND cm.user_id <> ? LIMIT 1",
+        )
+        .bind(&conversation_id)
+        .bind(&auth.user.id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "message recipient"))?;
+        let Some((recipient_id, recipient_deleted, recipient_disabled)) = recipient else {
+            return Err(AppError::not_found(request_id.clone()));
+        };
+        let fail_reason = if recipient_deleted.is_some() {
+            Some("recipient_deleted")
+        } else if recipient_disabled {
+            Some("recipient_disabled")
+        } else {
+            None
+        };
+        (Some(recipient_id), fail_reason)
     };
 
     let message_id = new_ulid();
+    let now = now_ms();
     let padding = message_padding(state.config.pad_bucket, body_bytes.len());
     let mut tx = state
         .pool
@@ -1050,15 +2108,15 @@ async fn send_message(
     let online = |id: &str| state.hub.is_online(id);
     let message = match inserted {
         Ok(_) => {
-            // Новое сообщение возвращает беседу в список и отправителю, и
-            // получателю, даже если кто-то из них её скрывал.
+            // Новое сообщение возвращает беседу в список всем участникам,
+            // даже если кто-то из них её скрывал.
             sqlx::query(
-                "DELETE FROM conversation_hidden \
-                 WHERE conversation_id = ? AND user_id IN (?, ?)",
+                "DELETE FROM conversation_hidden WHERE conversation_id = ? \
+                 AND user_id IN (SELECT user_id FROM conversation_members \
+                                 WHERE conversation_id = ?)",
             )
             .bind(&conversation_id)
-            .bind(&auth.user.id)
-            .bind(recipient_id.as_deref())
+            .bind(&conversation_id)
             .execute(&mut *tx)
             .await
             .map_err(|err| db_error(err, request_id, "conversation unhide"))?;
@@ -1112,9 +2170,15 @@ async fn send_message(
             if existing.conversation_id != conversation_id {
                 return Err(AppError::validation_failed(request_id.clone()));
             }
-            let message =
-                message_from_row(&state.pool, &state.storage, existing, request_id, &online)
-                    .await?;
+            let message = message_from_row(
+                &state.pool,
+                &state.storage,
+                existing,
+                Some(&auth.user.id),
+                request_id,
+                &online,
+            )
+            .await?;
             let messages = [message.clone()];
             return Ok((
                 StatusCode::OK,
@@ -1126,9 +2190,19 @@ async fn send_message(
     };
 
     let frame = json!({ "t": "message.new", "message": message }).to_string();
-    state.hub.send_to(&auth.user.id, &frame);
+    let mut targets: Vec<String> = if is_group {
+        conversation_member_ids(&state.pool, &conversation_id, request_id).await?
+    } else {
+        vec![auth.user.id.clone()]
+    };
     if let Some(recipient_id) = recipient_id.as_deref() {
-        state.hub.send_to(recipient_id, &frame);
+        targets.push(recipient_id.to_string());
+    }
+    let mut seen = HashSet::new();
+    for target in targets {
+        if seen.insert(target.clone()) {
+            state.hub.send_to(&target, &frame);
+        }
     }
     if let Some(reason) = message.fail_reason.as_deref() {
         let failed = json!({
@@ -1178,7 +2252,76 @@ async fn message_by_id(
         .fetch_one(pool)
         .await
         .map_err(|err| db_error(err, request_id, "message load"))?;
-    message_from_row(pool, storage, row, request_id, online).await
+    message_from_row(pool, storage, row, None, request_id, online).await
+}
+
+/// Вставляет системное сообщение от имени действующего пользователя.
+/// `client_id` равен `id`: ULID уникален, ретраи сюда не попадают.
+async fn insert_system_message(
+    conn: &mut SqliteConnection,
+    id: &str,
+    conversation_id: &str,
+    sender_id: &str,
+    body: &str,
+    now: i64,
+    request_id: &RequestId,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "INSERT INTO messages (id, conversation_id, sender_id, kind, body, client_id, sent_at) \
+         VALUES (?, ?, ?, 'system', ?, ?, ?)",
+    )
+    .bind(id)
+    .bind(conversation_id)
+    .bind(sender_id)
+    .bind(body.as_bytes())
+    .bind(id)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map_err(|err| db_error(err, request_id, "system message insert"))?;
+    Ok(())
+}
+
+/// Рассылает `message.new` всем участникам беседы (системные сообщения —
+/// обычным кадром).
+async fn broadcast_message(
+    state: &AppState,
+    message_id: &str,
+    request_id: &RequestId,
+) -> Result<(), AppError> {
+    let online = |id: &str| state.hub.is_online(id);
+    let message =
+        message_by_id(&state.pool, &state.storage, message_id, request_id, &online).await?;
+    let frame = json!({ "t": "message.new", "message": message }).to_string();
+    for target in conversation_member_ids(&state.pool, &message.conversation_id, request_id).await?
+    {
+        state.hub.send_to(&target, &frame);
+    }
+    Ok(())
+}
+
+/// `conversation.updated` всем текущим участникам: клиент перезапросит
+/// беседу и список участников.
+async fn broadcast_conversation_updated(
+    state: &AppState,
+    conversation_id: &str,
+    request_id: &RequestId,
+) -> Result<(), AppError> {
+    let targets = conversation_member_ids(&state.pool, conversation_id, request_id).await?;
+    broadcast_conversation_updated_to(state, conversation_id, &targets);
+    Ok(())
+}
+
+/// Вариант для удаления: получатели известны до/после изменения состава и
+/// могут уже не быть участниками.
+fn broadcast_conversation_updated_to(state: &AppState, conversation_id: &str, targets: &[String]) {
+    let frame = json!({ "t": "conversation.updated", "id": conversation_id }).to_string();
+    let mut seen = HashSet::new();
+    for target in targets {
+        if seen.insert(target.clone()) {
+            state.hub.send_to(target, &frame);
+        }
+    }
 }
 
 /// Цель ответа: сообщение этой же беседы, не удалённое для всех и не скрытое у автора.
@@ -1213,6 +2356,10 @@ async fn recipient_and_failure(
     sender_id: &str,
     request_id: &RequestId,
 ) -> Result<(Option<String>, Option<&'static str>), AppError> {
+    // У группы статус доставки общий: отдельного получателя и failed нет.
+    if conversation_kind(pool, conversation_id, request_id).await? == "group" {
+        return Ok((None, None));
+    }
     let row: Option<(String, Option<i64>, bool)> = sqlx::query_as(
         "SELECT cm.user_id, u.deleted_at, u.disabled FROM conversation_members cm \
          JOIN users u ON u.id = cm.user_id \
@@ -1246,6 +2393,7 @@ async fn messages_for_forward(
     storage: &Storage,
     client_ids: &[String],
     conversation_id: &str,
+    viewer_id: Option<&str>,
     request_id: &RequestId,
     online: &(dyn Fn(&str) -> bool + Send + Sync),
 ) -> Result<Option<Vec<Message>>, AppError> {
@@ -1268,7 +2416,7 @@ async fn messages_for_forward(
     if rows.len() != client_ids.len() {
         return Ok(None);
     }
-    let messages = hydrate_messages(pool, storage, rows, request_id, online).await?;
+    let messages = hydrate_messages(pool, storage, rows, viewer_id, request_id, online).await?;
     let mut by_client: HashMap<String, Message> = messages
         .into_iter()
         .map(|message| (message.client_id.clone(), message))
@@ -1306,6 +2454,7 @@ async fn forward_messages(
         &state.storage,
         &client_ids,
         conversation_id,
+        Some(&auth.user.id),
         request_id,
         &online,
     )
@@ -1326,6 +2475,7 @@ async fn forward_messages(
         "SELECT m.id AS id, m.sender_id AS sender_id, m.kind AS kind, m.body AS body, \
          m.forwarded_from AS forwarded_from FROM messages m \
          WHERE m.id IN ({placeholders}) AND m.deleted_at IS NULL \
+         AND m.kind <> 'system' \
          AND EXISTS (SELECT 1 FROM conversation_members cm \
                      WHERE cm.conversation_id = m.conversation_id AND cm.user_id = ?) \
          AND NOT EXISTS (SELECT 1 FROM message_hidden h \
@@ -1410,6 +2560,7 @@ async fn forward_messages(
                 &state.storage,
                 &client_ids,
                 conversation_id,
+                Some(&auth.user.id),
                 request_id,
                 &online,
             )
@@ -1426,13 +2577,16 @@ async fn forward_messages(
         return Err(db_error(err, request_id, "forward insert"));
     }
 
-    sqlx::query("DELETE FROM conversation_hidden WHERE conversation_id = ? AND user_id IN (?, ?)")
-        .bind(conversation_id)
-        .bind(&auth.user.id)
-        .bind(recipient_id.as_deref())
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| db_error(err, request_id, "forward unhide"))?;
+    sqlx::query(
+        "DELETE FROM conversation_hidden WHERE conversation_id = ? \
+         AND user_id IN (SELECT user_id FROM conversation_members \
+                         WHERE conversation_id = ?)",
+    )
+    .bind(conversation_id)
+    .bind(conversation_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| db_error(err, request_id, "forward unhide"))?;
     sqlx::query("UPDATE conversations SET updated_at = ? WHERE id = ?")
         .bind(now)
         .bind(conversation_id)
@@ -1448,17 +2602,29 @@ async fn forward_messages(
         &state.storage,
         &client_ids,
         conversation_id,
+        Some(&auth.user.id),
         request_id,
         &online,
     )
     .await?
     .ok_or_else(|| AppError::internal(request_id.clone()))?;
 
+    let is_group = recipient_id.is_none();
     for message in &messages {
         let frame = json!({ "t": "message.new", "message": message }).to_string();
-        state.hub.send_to(&auth.user.id, &frame);
+        let mut targets: Vec<String> = if is_group {
+            conversation_member_ids(&state.pool, conversation_id, request_id).await?
+        } else {
+            vec![auth.user.id.clone()]
+        };
         if let Some(recipient_id) = recipient_id.as_deref() {
-            state.hub.send_to(recipient_id, &frame);
+            targets.push(recipient_id.to_string());
+        }
+        let mut seen = HashSet::new();
+        for target in targets {
+            if seen.insert(target.clone()) {
+                state.hub.send_to(&target, &frame);
+            }
         }
         if let Some(reason) = message.fail_reason.as_deref() {
             let failed = json!({
@@ -1592,23 +2758,28 @@ async fn mark_read(
     }
 
     let now = now_ms();
+    let is_group = conversation_kind(&state.pool, &conversation_id, request_id).await? == "group";
     let mut tx = state
         .pool
         .begin()
         .await
         .map_err(|err| db_error(err, request_id, "read begin"))?;
 
-    sqlx::query(
-        "UPDATE messages SET read_at = ? \
-         WHERE conversation_id = ? AND sender_id <> ? AND id <= ? AND read_at IS NULL",
-    )
-    .bind(now)
-    .bind(&conversation_id)
-    .bind(&auth.user.id)
-    .bind(&up_to)
-    .execute(&mut *tx)
-    .await
-    .map_err(|err| db_error(err, request_id, "read messages"))?;
+    // У группы отметка чтения живёт только в last_read_id участника;
+    // read_at не трогаем, иначе один участник «прочитал» бы всем.
+    if !is_group {
+        sqlx::query(
+            "UPDATE messages SET read_at = ? \
+             WHERE conversation_id = ? AND sender_id <> ? AND id <= ? AND read_at IS NULL",
+        )
+        .bind(now)
+        .bind(&conversation_id)
+        .bind(&auth.user.id)
+        .bind(&up_to)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| db_error(err, request_id, "read messages"))?;
+    }
 
     let advanced = sqlx::query(
         "UPDATE conversation_members SET last_read_id = ? \
@@ -1628,7 +2799,9 @@ async fn mark_read(
         .await
         .map_err(|err| db_error(err, request_id, "read commit"))?;
 
-    if advanced > 0 {
+    // У direct «прочитано» видно собеседнику; в группе отметка личная,
+    // кадр message.read не рассылаем.
+    if advanced > 0 && !is_group {
         let frame = json!({
             "t": "message.read",
             "conversation_id": conversation_id,
@@ -1697,6 +2870,134 @@ enum DeleteScope {
 }
 
 #[derive(Debug, Deserialize)]
+struct VoteRequest {
+    #[serde(default)]
+    options: Option<Vec<i64>>,
+    #[serde(default)]
+    option_index: Option<i64>,
+}
+
+/// `POST /api/v1/messages/{id}/vote`
+///
+/// Голосовать может только участник беседы и только в опросе. Повторный
+/// голос заменяет прежний набор: для `multiple=false` — один вариант,
+/// для `multiple=true` — любое непустое подмножество.
+async fn vote_poll(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(message_id): Path<String>,
+    ApiJson(request): ApiJson<VoteRequest>,
+) -> Result<Json<Value>, AppError> {
+    let request_id = &auth.request_id;
+    let row: Option<(String, String, Vec<u8>, Option<i64>)> =
+        sqlx::query_as("SELECT conversation_id, kind, body, deleted_at FROM messages WHERE id = ?")
+            .bind(&message_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|err| db_error(err, request_id, "poll lookup"))?;
+    let Some((conversation_id, kind, body, deleted_at)) = row else {
+        return Err(AppError::not_found(request_id.clone()));
+    };
+    ensure_member(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
+    if kind != "poll" || deleted_at.is_some() {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+
+    let payload: Value = serde_json::from_slice(&body)
+        .map_err(|_| AppError::validation_failed(request_id.clone()))?;
+    let options = payload
+        .get("options")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::validation_failed(request_id.clone()))?;
+    let multiple = payload
+        .get("multiple")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut selected = match (request.options, request.option_index) {
+        (Some(options), None) => options,
+        (None, Some(index)) => vec![index],
+        _ => return Err(AppError::validation_failed(request_id.clone())),
+    };
+    if selected.is_empty() || (!multiple && selected.len() != 1) {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+    let mut seen = HashSet::new();
+    for index in &selected {
+        if !seen.insert(*index) || *index < 0 || *index as usize >= options.len() {
+            return Err(AppError::validation_failed(request_id.clone()));
+        }
+    }
+    selected.sort_unstable();
+
+    let now = now_ms();
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|err| db_error(err, request_id, "poll vote begin"))?;
+    sqlx::query("DELETE FROM poll_votes WHERE message_id = ? AND user_id = ?")
+        .bind(&message_id)
+        .bind(&auth.user.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| db_error(err, request_id, "poll vote clear"))?;
+    for index in &selected {
+        sqlx::query(
+            "INSERT INTO poll_votes (message_id, user_id, option_index, created_at) \
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&message_id)
+        .bind(&auth.user.id)
+        .bind(index)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| db_error(err, request_id, "poll vote insert"))?;
+    }
+    tx.commit()
+        .await
+        .map_err(|err| db_error(err, request_id, "poll vote commit"))?;
+
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT user_id, option_index FROM poll_votes WHERE message_id = ? ORDER BY option_index",
+    )
+    .bind(&message_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "poll votes"))?;
+    let mut votes = vec![0i64; options.len()];
+    let mut by_user: HashMap<String, Vec<i64>> = HashMap::new();
+    for (user_id, option_index) in rows {
+        if let Some(slot) = votes.get_mut(option_index as usize) {
+            *slot += 1;
+        }
+        by_user.entry(user_id).or_default().push(option_index);
+    }
+    let total: i64 = votes.iter().sum();
+    let poll_for = |user_id: &str| -> Value {
+        json!({
+            "votes": votes.clone(),
+            "total": total,
+            "my_vote": by_user.get(user_id).cloned().unwrap_or_default(),
+        })
+    };
+
+    // Счётчики обновляются у всех участников; my_vote у каждого свой.
+    for target in conversation_member_ids(&state.pool, &conversation_id, request_id).await? {
+        let frame = json!({
+            "t": "message.poll",
+            "id": message_id,
+            "poll": poll_for(&target),
+        })
+        .to_string();
+        state.hub.send_to(&target, &frame);
+    }
+
+    Ok(Json(json!({ "poll": poll_for(&auth.user.id) })))
+}
+
+#[derive(Debug, Deserialize)]
 struct DeleteMessageRequest {
     scope: String,
 }
@@ -1720,16 +3021,21 @@ async fn delete_message(
         _ => return Err(AppError::validation_failed(request_id.clone())),
     };
 
-    let row: Option<(String, String, Option<i64>)> =
-        sqlx::query_as("SELECT conversation_id, sender_id, deleted_at FROM messages WHERE id = ?")
-            .bind(&message_id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|err| db_error(err, request_id, "message lookup"))?;
+    let row: Option<(String, String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT conversation_id, sender_id, kind, deleted_at FROM messages WHERE id = ?",
+    )
+    .bind(&message_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "message lookup"))?;
 
-    let Some((conversation_id, sender_id, deleted_at)) = row else {
+    let Some((conversation_id, sender_id, kind, deleted_at)) = row else {
         return Err(AppError::not_found(request_id.clone()));
     };
+    // Системные сообщения создаёт сервер; пользователь их не удаляет.
+    if kind == "system" {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
 
     let is_admin = auth.user.role == "admin";
     let membership: Option<i64> = sqlx::query_scalar(
@@ -1836,7 +3142,7 @@ async fn fetch_last_message(
     .map_err(|err| db_error(err, request_id, "last message"))?;
     match row {
         Some(row) => Ok(Some(
-            message_from_row(pool, storage, row, request_id, online).await?,
+            message_from_row(pool, storage, row, Some(user_id), request_id, online).await?,
         )),
         None => Ok(None),
     }
@@ -1848,6 +3154,29 @@ pub(crate) async fn unread_count(
     user_id: &str,
     request_id: &RequestId,
 ) -> Result<i64, AppError> {
+    let kind = conversation_kind(pool, conversation_id, request_id).await?;
+    if kind == "group" {
+        // Групповой unread — по курсору участника; системные сообщения
+        // не считаются.
+        return sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages \
+             JOIN conversation_members cm ON cm.conversation_id = messages.conversation_id \
+              AND cm.user_id = ? \
+             WHERE messages.conversation_id = ? \
+             AND (cm.last_read_id IS NULL OR messages.id > cm.last_read_id) \
+             AND messages.sender_id <> ? AND messages.kind <> 'system' \
+             AND messages.deleted_at IS NULL \
+             AND NOT EXISTS (SELECT 1 FROM message_hidden h \
+                             WHERE h.message_id = messages.id AND h.user_id = ?)",
+        )
+        .bind(user_id)
+        .bind(conversation_id)
+        .bind(user_id)
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "unread count"));
+    }
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM messages \
          WHERE conversation_id = ? AND sender_id <> ? AND read_at IS NULL \
@@ -1861,6 +3190,33 @@ pub(crate) async fn unread_count(
     .fetch_one(pool)
     .await
     .map_err(|err| db_error(err, request_id, "unread count"))
+}
+
+/// `direct` или `group`; отсутствующая беседа — 404.
+async fn conversation_kind(
+    pool: &SqlitePool,
+    conversation_id: &str,
+    request_id: &RequestId,
+) -> Result<String, AppError> {
+    sqlx::query_scalar("SELECT kind FROM conversations WHERE id = ?")
+        .bind(conversation_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "conversation kind"))?
+        .ok_or_else(|| AppError::not_found(request_id.clone()))
+}
+
+/// Все участники беседы — адресаты `message.new` и `conversation.updated`.
+async fn conversation_member_ids(
+    pool: &SqlitePool,
+    conversation_id: &str,
+    request_id: &RequestId,
+) -> Result<Vec<String>, AppError> {
+    sqlx::query_scalar("SELECT user_id FROM conversation_members WHERE conversation_id = ?")
+        .bind(conversation_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "conversation members"))
 }
 
 /// Вложение сообщения для админской выдачи.

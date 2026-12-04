@@ -4,7 +4,7 @@ type: reference
 status: draft
 tags: [architecture, protocol, data, constraints]
 created: 2026-12-02
-updated: 2026-12-02
+updated: 2026-12-04
 ---
 
 # Контракт
@@ -12,7 +12,7 @@ updated: 2026-12-02
 Единственный источник числовых и именованных значений. Все документы в `Docs/` обязаны совпадать с этим файлом.
 Расхождение — ошибка в документе, а не в контракте. Изменение контракта — только через [[DECISIONS|DECISIONS]].
 
-**Версия контракта:** 5 (2026-12-04). Что изменилось в v5: пользовательские приглашения по ссылке (`POST /api/v1/invites`, публичный `GET /api/v1/invites/{code}`), регистрация по коду в режиме `open` гасит инвайт и создаёт direct-беседу с пригласившим. В v4: удаление сообщений `scope=me|all` без стирания из БД, таблица `message_hidden`, просмотр переписки пользователя в админке, файлы и медиа (`blobs`, `thumbs`, `attachments`, `uploads`), паддинг сообщений до 4 КБ, `attachment` в объекте сообщения, серверное удаление беседы (`conversation_hidden`), `last_seen` и публичный ник в профиле, админские `blobs` и `uploads` для ручной чистки.
+**Версия контракта:** 7 (2026-12-04). Что изменилось в v7: сообщения-объекты M9 (`kind` из `event|geo|poll|contact`, JSON-payload в `body`, `payload`/`poll`/`excerpt` в DTO, `POST /api/v1/messages/{id}/vote`, таблица `poll_votes`, WS `message.poll`). В v6: групповые чаты (`POST /api/v1/groups`, участники и роли `owner`/`admin`/`member`, переименование, системные сообщения `kind='system'`, непрочитанные по `conversation_members.last_read_id`, поле `sender` у сообщения, событие WS `conversation.updated`). В v5: пользовательские приглашения по ссылке (`POST /api/v1/invites`, публичный `GET /api/v1/invites/{code}`), регистрация по коду в режиме `open` гасит инвайт и создаёт direct-беседу с пригласившим. В v4: удаление сообщений `scope=me|all` без стирания из БД, таблица `message_hidden`, просмотр переписки пользователя в админке, файлы и медиа (`blobs`, `thumbs`, `attachments`, `uploads`), паддинг сообщений до 4 КБ, `attachment` в объекте сообщения, серверное удаление беседы (`conversation_hidden`), `last_seen` и публичный ник в профиле, админские `blobs` и `uploads` для ручной чистки.
 
 Что изменилось в v3: самостоятельная регистрация вместо обязательного инвайта, режимы `MM_REGISTRATION` и `MM_SIGNUP_CODE`, состояние `failed` и поле `status` у сообщения, кадр `message.failed`, CLI-клиент `mm-cli` и общий крейт `mm-api`, эндпоинт `GET /auth/config`, bootstrap-инвайт для первого аккаунта, свои сессии и смена своего пароля в профиле, токен `--warning`.
 
@@ -85,11 +85,18 @@ CORS не включается нигде: браузер ходит тольк�
 | DELETE | `/api/v1/auth/sessions/{id}` | отзыв своей сессии → 204 |
 | GET | `/api/v1/conversations` | → 200 `{items:[conversation]}` |
 | POST | `/api/v1/conversations` | `{peer_email}` → 201 новый / 200 существующий `{conversation}` |
+| POST | `/api/v1/groups` | `{title,member_ids:[id]}` → 201 `{conversation}` |
+| GET | `/api/v1/conversations/{id}` | → 200 `{conversation}`, только участник |
+| PATCH | `/api/v1/conversations/{id}` | `{title}` → 204, только группа, owner/admin |
 | DELETE | `/api/v1/conversations/{id}` | → 204, скрывает беседу у текущего пользователя |
+| GET | `/api/v1/conversations/{id}/members` | → 200 `{items:[group_member]}`, только участник |
+| POST | `/api/v1/conversations/{id}/members` | `{user_id}` → 201 `{member}`, только группа, owner/admin |
+| DELETE | `/api/v1/conversations/{id}/members/{user_id}` | → 204, owner/admin или сам участник (выход) |
 | GET | `/api/v1/conversations/{id}/messages` | `?before=<ulid>` или `?after=<ulid>`, `limit=50` → `{items,has_more}` |
-| POST | `/api/v1/conversations/{id}/messages` | `{client_id,body?,kind?,attachment_ids?,reply_to_id?,forward_ids?}` → 201 новое / 200 повтор `{message,messages}` |
+| POST | `/api/v1/conversations/{id}/messages` | `{client_id,body?,kind?,payload?,attachment_ids?,reply_to_id?,forward_ids?}` → 201 новое / 200 повтор `{message,messages}` |
 | POST | `/api/v1/conversations/{id}/read` | `{up_to:<ulid>}` → 204 |
 | DELETE | `/api/v1/messages/{id}` | `{scope:"me"\|"all"}` → 204 |
+| POST | `/api/v1/messages/{id}/vote` | `{options:[0,2]}` или `{option_index:0}` → 200 `{poll}` |
 | POST | `/api/v1/uploads` | `{size,mime,name}` → 201 `{upload_id,chunk_size}` |
 | PUT | `/api/v1/uploads/{id}/{n}` | сырые байты чанка → 204 |
 | POST | `/api/v1/uploads/{id}/complete` | → 201 `{attachment}` |
@@ -156,14 +163,14 @@ reply { "id":"01J...", "sender_id":"01J...", "sender_name":"Аня",
         "deleted":false }
 ```
 
-- `excerpt` — тело, схлопнутые пробелы, обрезка до 120 символов; тело пустое и есть вложения → `excerpt=""`, `has_attachment=true`.
+- `excerpt` — тело, схлопнутые пробелы, обрезка до 120 символов; тело пустое и есть вложения → `excerpt=""`, `has_attachment=true`. Для объектов excerpt типизированный: `Событие: <title>`, `Геоточка: <label|lat, lon>`, `Опрос: <question>`, `Контакт: <display_name>`.
 - Оригинал удалён для всех уже после отправки ответа → `excerpt=""`, `deleted=true`; `id` и `sender_name` сохраняются.
 
 **Пересылка.** `forward_ids` — от 1 до 20 id сообщений в порядке выделения. Каждое должно быть доступно отправителю (он участник беседы, сообщение не скрыто у него); удалённое для всех → 400 `forward_not_found`. Одновременно `reply_to_id` и `forward_ids` → 400 `reply_not_allowed`.
 
 На каждый id сервер создаёт сообщение в целевой беседе:
 
-- тело, `kind` и вложения копируются (новые строки `attachments` с тем же `blob_sha`; файл не дублируется, TTL блоба не сбрасывается);
+- тело, `kind` и вложения копируются (новые строки `attachments` с тем же `blob_sha`; файл не дублируется, TTL блоба не сбрасывается); объект копируется как есть, голоса опроса не переносятся;
 - `forwarded_from` = исходный автор: `source.forwarded_from`, а если его нет — `source.sender_id` (повторная пересылка сохраняет первого автора). В выдаче — `user_public`;
 - `forward_batch_id` = один общий ULID на всю пачку; у обычных сообщений `null`;
 - `client_id` = `<client_id>#<index>` — повтор запроса не создаёт дублей и возвращает те же сообщения;
@@ -171,6 +178,26 @@ reply { "id":"01J...", "sender_id":"01J...", "sender_name":"Аня",
 - ответ `{message, messages}`: `message` — первое, `messages` — вся пачка в порядке `forward_ids`.
 
 Групповая пересылка показывается одним пузырём: клиент группирует подряд идущие сообщения с одинаковым `forward_batch_id` и `sender_id`, внутри — цитата с именем автора по каждому сообщению.
+
+### Сообщения-объекты (M9)
+
+Объект — это `kind` из `event|geo|poll|contact` и JSON-payload. В запросе `POST /conversations/{id}/messages` передаётся `payload` (объект), сервер проверяет его и сериализует в `messages.body`; сырой payload и итоговый JSON не больше 4096 байт. Для `kind="text"` payload запрещён. Вложения разрешены у любого типа, `reply_to_id` и идемпотентность по `client_id` работают как для текста. Системные сообщения (`kind="system"`) по-прежнему создаёт только сервер.
+
+```json
+event   { "title":"Встреча", "starts_at":1735700000000, "ends_at":1735703600000|null,
+          "location":"Офис"|null, "note":"..."|null }
+geo     { "lat":55.75, "lon":37.61, "label":"..."|null }
+poll    { "question":"Куда?", "options":["A","B"], "multiple":false }
+contact { "user_id":"01J..." }
+```
+
+Пределы: `title` 1–128, `question` 1–512, `note`/`label`/`location` ≤512, опций 2–10 по 1–64 символа без дублей; `starts_at > 0`, `ends_at >= starts_at`; `lat` −90…90, `lon` −180…180; `contact.user_id` — ULID существующего неудалённого пользователя. Нарушение → 400 `validation_failed`. Лишние ключи payload отбрасываются, в БД попадает только схема.
+
+`POST /api/v1/messages/{id}/vote` — только участник беседы и только для `kind="poll"`:
+
+- `{"options":[0,2]}` или `{"option_index":0}`; пустой набор, дубли, невалидные индексы и несколько вариантов при `multiple=false` → 400;
+- повторный голос заменяет прежний набор (для `multiple=false` — ровно один вариант);
+- ответ и WS `message.poll` содержат `poll { votes:[count], total, my_vote:[option_index] }`, где `total` — сумма счётчиков (для `multiple` — число выбранных вариантов).
 
 ### Внешний вид
 
@@ -223,7 +250,7 @@ push payload      { "title":"Аня", "body":"привет", "conversation_id":"
 - `POST /api/v1/push/subscribe` — upsert по `endpoint`; endpoint только `https://`, до 2048 символов; `p256dh` (65 байт) и `auth` (16 байт) в base64url; `ua` до 200 символов. Повторная подписка обновляет владельца и `ua`.
 - `POST /api/v1/push/unsubscribe` — удаляет подписку текущего пользователя по endpoint; чужой endpoint не трогается (204 в любом случае).
 - `POST /api/v1/push/test` — отправляет payload `{"title":"Mane Messenger","body":"Уведомления работают","tag":"test"}` на все свои подписки; невалидные (404/410) удаляются.
-- Отправка при новом сообщении: получателям беседы, у которых нет активного WS-соединения. Payload — автор и превью (текст, «Фото», «Видео», «Вложение», «Переслано»); `tag` = `conv:<id>` — несколько сообщений схлопываются в одно уведомление. Ошибки 404/410 удаляют подписку; после 5 подряд ошибок — тоже.
+- Отправка при новом сообщении: получателям беседы, у которых нет активного WS-соединения. Payload — автор и превью (текст, «Фото», «Видео», «Вложение», «Событие», «Геоточка», «Опрос», «Контакт», «Переслано»); `tag` = `conv:<id>` — несколько сообщений схлопываются в одно уведомление. Ошибки 404/410 удаляют подписку; после 5 подряд ошибок — тоже.
 - Шифрование — RFC 8291 (`aes128gcm`), авторизация — RFC 8292 (VAPID, ES256, `sub` из `MM_VAPID_SUBJECT`). Ключи VAPID генерируются командой `mm-server vapid` и хранятся только в `.env`.
 - Service worker `sw.js` показывает уведомление, только если нет видимого окна клиента; клик открывает/фокусирует приложение на беседе.
 - Web Push только в веб-клиенте и PWA; в desktop уведомления нативные.
@@ -250,16 +277,25 @@ user         { "id":"01J...", "email":"a@b.c", "display_name":"A", "role":"admin
 user_public  { "id":"01J...", "display_name":"Аня", "username":"anya"|null,
                "avatar_url":"http://host/api/v1/users/01J.../avatar"|null,
                "online":false, "last_seen":1735700000000|null }
-conversation { "id":"01J...", "kind":"direct", "peer":user_public, "last_message":message|null,
+conversation { "id":"01J...", "kind":"direct"|"group", "peer":user_public|null,
+               "title":"Команда"|null, "role":"owner"|"admin"|"member",
+               "members_count":2, "last_message":message|null,
                "unread":0, "updated_at":1735700000000 }
 message      { "id":"01J...", "conversation_id":"01J...", "sender_id":"01J...",
-               "kind":"text", "body":"hello", "client_id":"01J...",
+               "sender":user_public|null,
+               "kind":"text"|"image"|"video"|"file"|"system"|"event"|"geo"|"poll"|"contact",
+               "body":"hello"|null, "payload":object|null, "poll":poll|null,
+               "excerpt":"первые 120 символов", "client_id":"01J...",
                "status":"sent", "sent_at":1735700000000,
                "delivered_at":null, "read_at":null,
                "failed_at":null, "fail_reason":null,
                "attachment":attachment|null, "attachments":[attachment],
                "reply_to":reply|null, "forwarded_from":user_public|null,
                "forward_batch_id":"01J..."|null }
+poll         { "votes":[3,1], "total":4, "my_vote":[0] }
+group_member { "user":{ "id":"01J...", "display_name":"Аня", "username":"anya"|null,
+                        "avatar_url":"/api/v1/users/01J.../avatar"|null },
+               "role":"owner"|"admin"|"member" }
 reply        { "id":"01J...", "sender_id":"01J...", "sender_name":"Аня",
                "kind":"text", "excerpt":"первые 120 символов", "has_attachment":false }
 attachment   { "id":"01J...", "name":"photo.jpg", "mime":"image/jpeg", "size":184320,
@@ -327,14 +363,14 @@ auth_config  { "registration":"open", "signup_code_required":false, "bootstrap_r
 
 `/auth/config` — единственный источник правды о регистрации для клиента: `registration` повторяет `MM_REGISTRATION`, `signup_code_required` = задан `MM_SIGNUP_CODE`, `bootstrap_required` = в системе ноль пользователей. Экран регистрации показывает поле кода, если `signup_code_required` или `bootstrap_required`.
 
-`body`: для `kind="text"` — строка UTF-8, для остальных — base64.
+`body`: для `kind="text"` — строка UTF-8, для медиа — подпись, для объектов — сериализованный JSON (он же в `payload`), для `system` — служебный текст. `payload` и `poll` заполнены только у объектов: `payload` — распарсенный JSON, `poll` — агрегаты опроса для текущего пользователя (`my_vote=[]`, если он не голосовал). `excerpt` есть у всех неудалённых сообщений.
 
 ## 7. WebSocket
 
 `GET /api/v1/stream`, cookie. Невалидная сессия — 401 до апгрейда.
 
 Клиент → сервер: `hello`, `delivered`, `typing`, `ping`, `pong`.
-Сервер → клиент: `hello`, `message.new`, `message.delivered`, `message.read`, `message.failed`, `presence`, `typing`, `ping`, `pong`.
+Сервер → клиент: `hello`, `message.new`, `message.delivered`, `message.read`, `message.failed`, `message.poll`, `conversation.updated`, `presence`, `typing`, `ping`, `pong`.
 
 ```json
 // клиент → сервер
@@ -349,12 +385,18 @@ auth_config  { "registration":"open", "signup_code_required":false, "bootstrap_r
 {"t":"message.delivered","conversation_id":"01J...","ids":["01J..."]}
 {"t":"message.read","conversation_id":"01J...","up_to":"01J..."}
 {"t":"message.failed","conversation_id":"01J...","id":"01J...","reason":"recipient_deleted"}
+{"t":"message.poll","id":"01J...","poll":{"votes":[3,1],"total":4,"my_vote":[0]}}
+{"t":"conversation.updated","id":"01J..."}
 {"t":"presence","user_id":"01J...","online":true}
 {"t":"typing","conversation_id":"01J...","user_id":"01J..."}
 {"t":"ping"}   {"t":"pong"}
 ```
 
 У `ping` и `pong` других полей нет. `message.new` несёт объект `message` из §6 целиком.
+
+`message.poll` приходит всем участникам беседы после каждого голоса; `poll` считается для получателя, поэтому `my_vote` у каждого свой. Клиент обновляет счётчики у сообщения с `id`.
+
+`conversation.updated` приходит всем участникам при создании группы, добавлении/удалении участника и смене названия; клиент перезапрашивает `GET /conversations/{id}` и `GET /conversations/{id}/members`. Системные сообщения приходят обычным `message.new` с `kind='system'`.
 
 `delivered` — единственный способ поставить `delivered_at`: сервер обновляет сообщения и уведомляет отправителя кадром `message.delivered`. Если получатель был офлайн, он досылает `delivered` после догона истории при следующем подключении.
 
@@ -379,10 +421,12 @@ users(id TEXT PK, email TEXT UNIQUE NOT NULL, pass_hash TEXT NOT NULL,
 sessions(id TEXT PK, token_hash BLOB NOT NULL UNIQUE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
          created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, ua TEXT, ip TEXT)
 conversations(id TEXT PK, kind TEXT NOT NULL DEFAULT 'direct', direct_key TEXT UNIQUE,
+              title TEXT, avatar_updated_at INTEGER,
               created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)
 conversation_members(conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
                      user_id TEXT NOT NULL REFERENCES users(id),
-                     last_read_id TEXT, PRIMARY KEY(conversation_id, user_id))
+                     last_read_id TEXT, role TEXT NOT NULL DEFAULT 'member',
+                     PRIMARY KEY(conversation_id, user_id))
 messages(id TEXT PK, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
          sender_id TEXT NOT NULL REFERENCES users(id), kind TEXT NOT NULL,
          body BLOB NOT NULL, client_id TEXT NOT NULL UNIQUE,
@@ -400,6 +444,10 @@ audit_log(id INTEGER PK AUTOINCREMENT, actor_id TEXT, action TEXT NOT NULL,
 message_hidden(message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
                user_id TEXT NOT NULL REFERENCES users(id),
                hidden_at INTEGER NOT NULL, PRIMARY KEY(message_id, user_id))
+poll_votes(message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+           user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+           option_index INTEGER NOT NULL, created_at INTEGER NOT NULL,
+           PRIMARY KEY(message_id, user_id, option_index))
 conversation_hidden(conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
                     user_id TEXT NOT NULL REFERENCES users(id),
                     hidden_at INTEGER NOT NULL, PRIMARY KEY(conversation_id, user_id))
@@ -425,7 +473,9 @@ uploads(id TEXT PK, user_id TEXT NOT NULL, size INTEGER NOT NULL, mime TEXT NOT 
 
 `conversations.direct_key` — два `user_id` в лексикографическом порядке, склеенные через `:`; `NULL` для групп. `UNIQUE` гарантирует один диалог на пару даже при одновременном `POST /conversations` от обоих участников.
 
-Обязательные индексы: `messages(conversation_id, id DESC)`, `messages(sender_id)`, `sessions(token_hash)`, `sessions(user_id)`, `conversation_members(user_id)`, `audit_log(at DESC)`.
+Обязательные индексы: `messages(conversation_id, id DESC)`, `messages(sender_id)`, `sessions(token_hash)`, `sessions(user_id)`, `conversation_members(user_id)`, `poll_votes(message_id, option_index)`, `poll_votes(user_id, message_id)`, `audit_log(at DESC)`.
+
+`poll_votes` — голос участника в опросе. `option_index` валидируется кодом по `messages.body.options`; повторный голос удаляет прежние строки пользователя и вставляет новый набор. При пересылке опроса создаётся новый `messages.id`, поэтому голоса не переносятся.
 
 Политика хранения: автоудаления нет. `audit_log` не чистится. Очистка только вручную.
 
@@ -497,6 +547,18 @@ Argon2id требует 64 МиБ на проверку. Одновременн�
 
 `POST /conversations/{id}/read` с `up_to` ставит `last_read_id` и заполняет `read_at` у всех сообщений собеседника с `id <= up_to`, у которых `read_at IS NULL`. Повторный вызов не откатывает время назад.
 
+### Группы
+
+- Создание: `POST /api/v1/groups`, `title` 1–64 символа, `member_ids` 1–49 уникальных id кроме создателя, всего не больше 50 участников. Создатель получает роль `owner`, остальные — `member`. Ответ 201 `{conversation}`; всем участникам уходит `conversation.updated`.
+- Беседа группы: `kind='group'`, `title`, `peer=null`, `role` — роль текущего пользователя, `members_count` — число участников. Direct-беседы не изменились: `kind='direct'`, `peer` заполнен, `title=null`, `role='member'`.
+- Роли: `owner` — один на группу; `admin` и `member`. Добавлять и удалять участников и менять название могут `owner` и `admin`. `admin` снимает только `member`; снять `admin` или `owner` может только `owner`. Рядовой участник может выйти сам.
+- Выход: участник удаляет себя через `DELETE /conversations/{id}/members/{user_id}`. `owner` не может выйти, пока в группе есть другие (`409 owner_cannot_leave`); передача владения в MVP не поддерживается. Когда уходит последний участник, беседа удаляется целиком.
+- Удаление участника `owner`/`admin`: `DELETE /conversations/{id}/members/{user_id}`; удалённый сразу получает 404 на беседу.
+- Название: `PATCH /conversations/{id}` `{title}` → 204, только группа и только `owner`/`admin`.
+- Системные сообщения: сервер создаёт `kind='system'` («X создал группу», «X добавил Y», «X покинул группу», «X удалил Y», «X сменил название»). Их нельзя отправить, переслать или удалить через API. В непрочитанные они не входят.
+- Непрочитанные группы: `COUNT(*)` сообщений с `id > last_read_id` участника, `sender_id <> user_id`, `kind <> 'system'`, без удалённых и скрытых. `POST /read` двигает `last_read_id` только текущего участника, `read_at` у группы не меняется. У direct правило прежнее — по `read_at`.
+- Новый участник получает `last_read_id` на последнее сообщение группы: старая история не попадает в `unread`.
+
 ## 11. Ошибки
 
 | Код | HTTP | Когда |
@@ -520,6 +582,7 @@ Argon2id требует 64 МиБ на проверку. Одновременн�
 | `blob_expired` | 410 | файл удалён по TTL, метаданные остались |
 | `storage_full` | 507 | на сервере не осталось места под блобы |
 | `email_taken` | 409 | регистрация на занятый email |
+| `owner_cannot_leave` | 409 | владелец группы пытается выйти, пока в ней есть другие участники |
 | `too_many_attempts` | 429 | лимит входа, с `Retry-After` |
 | `rate_limited` | 429 | общий лимит, с `Retry-After` |
 | `internal` | 500 | непредвиденная ошибка, детали только в лог |
@@ -593,6 +656,8 @@ CLI:
 |---|---|
 | `email` | 254 символа |
 | `display_name` | 1–64 символа |
+| `title` группы | 1–64 символа |
+| участники группы | 1–50 включая создателя |
 | `password` | 10–128 символов |
 | `text` сообщение | 4096 байт UTF-8 |
 | HTTP-тело запроса | 64 КиБ |

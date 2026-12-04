@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::AppError;
 use crate::model::{
-    Conversation, ConversationKind, Message, MessageKind, MessageStatus, ReplyRef, Role, User,
-    UserPublic,
+    Conversation, ConversationKind, GroupRole, Message, MessageKind, MessageStatus, ReplyRef, Role,
+    User, UserPublic,
 };
 
 const SCHEMA: &str = r#"
@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS conversations (
     peer_email    TEXT,
     peer_name     TEXT,
     peer_username TEXT,
+    title         TEXT,
+    role          TEXT NOT NULL DEFAULT 'member',
+    members_count INTEGER NOT NULL DEFAULT 0,
     updated_at    INTEGER NOT NULL,
     unread        INTEGER NOT NULL DEFAULT 0
 );
@@ -52,6 +55,7 @@ CREATE TABLE IF NOT EXISTS messages (
     reply_deleted     INTEGER,
     forwarded_from_name TEXT,
     forward_batch_id  TEXT,
+    sender          TEXT,
     deleted          INTEGER NOT NULL DEFAULT 0,
     state           TEXT NOT NULL DEFAULT 'synced'
 );
@@ -298,23 +302,30 @@ impl Cache {
         for item in items {
             tx.execute(
                 "INSERT INTO conversations
-                     (id, kind, peer_id, peer_email, peer_name, peer_username, updated_at, unread)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     (id, kind, peer_id, peer_email, peer_name, peer_username, title, role,
+                      members_count, updated_at, unread)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(id) DO UPDATE SET
                      kind = excluded.kind,
                      peer_id = excluded.peer_id,
                      peer_email = excluded.peer_email,
                      peer_name = excluded.peer_name,
                      peer_username = excluded.peer_username,
+                     title = excluded.title,
+                     role = excluded.role,
+                     members_count = excluded.members_count,
                      updated_at = excluded.updated_at,
                      unread = excluded.unread",
                 params![
                     item.id,
                     kind_str(item.kind),
-                    item.peer.id,
-                    item.peer.email,
-                    item.peer.display_name,
-                    item.peer.username,
+                    item.peer.as_ref().map(|peer| peer.id.clone()),
+                    item.peer.as_ref().map(|peer| peer.email.clone()),
+                    item.peer.as_ref().map(|peer| peer.display_name.clone()),
+                    item.peer.as_ref().and_then(|peer| peer.username.clone()),
+                    item.title,
+                    role_str(item.role),
+                    i64::from(item.members_count),
                     item.updated_at,
                     i64::from(item.unread),
                 ],
@@ -343,23 +354,30 @@ impl Cache {
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO conversations
-                 (id, kind, peer_id, peer_email, peer_name, peer_username, updated_at, unread)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 (id, kind, peer_id, peer_email, peer_name, peer_username, title, role,
+                  members_count, updated_at, unread)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                  kind = excluded.kind,
                  peer_id = excluded.peer_id,
                  peer_email = excluded.peer_email,
                  peer_name = excluded.peer_name,
                  peer_username = excluded.peer_username,
+                 title = excluded.title,
+                 role = excluded.role,
+                 members_count = excluded.members_count,
                  updated_at = excluded.updated_at,
                  unread = excluded.unread",
             params![
                 item.id,
                 kind_str(item.kind),
-                item.peer.id,
-                item.peer.email,
-                item.peer.display_name,
-                item.peer.username,
+                item.peer.as_ref().map(|peer| peer.id.clone()),
+                item.peer.as_ref().map(|peer| peer.email.clone()),
+                item.peer.as_ref().map(|peer| peer.display_name.clone()),
+                item.peer.as_ref().and_then(|peer| peer.username.clone()),
+                item.title,
+                role_str(item.role),
+                i64::from(item.members_count),
                 item.updated_at,
                 i64::from(item.unread),
             ],
@@ -373,7 +391,8 @@ impl Cache {
 
         let mut statement = conn
             .prepare(
-                "SELECT id, kind, peer_id, peer_email, peer_name, peer_username, updated_at, unread
+                "SELECT id, kind, peer_id, peer_email, peer_name, peer_username, updated_at, unread,
+                        title, role, members_count
                  FROM conversations ORDER BY updated_at DESC",
             )
             .map_err(sql_error)?;
@@ -465,7 +484,7 @@ impl Cache {
                 "SELECT id, conversation_id, sender_id, kind, body, client_id, sent_at,
                         delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
                         reply_to_id, reply_sender_name, reply_excerpt, reply_deleted,
-                        forwarded_from_name, forward_batch_id, deleted
+                        forwarded_from_name, forward_batch_id, deleted, sender
                  FROM messages WHERE conversation_id = ?1 AND id > ?2
                  ORDER BY id ASC LIMIT ?3",
                 after.unwrap_or_default().to_string(),
@@ -475,7 +494,7 @@ impl Cache {
                 "SELECT id, conversation_id, sender_id, kind, body, client_id, sent_at,
                         delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
                         reply_to_id, reply_sender_name, reply_excerpt, reply_deleted,
-                        forwarded_from_name, forward_batch_id, deleted
+                        forwarded_from_name, forward_batch_id, deleted, sender
                  FROM messages WHERE conversation_id = ?1 AND (?2 IS NULL OR id < ?2)
                  ORDER BY id DESC LIMIT ?3",
                 before.unwrap_or_default().to_string(),
@@ -858,8 +877,24 @@ fn parse_kind(value: &str) -> ConversationKind {
     }
 }
 
+fn role_str(role: GroupRole) -> &'static str {
+    match role {
+        GroupRole::Owner => "owner",
+        GroupRole::Admin => "admin",
+        GroupRole::Member => "member",
+    }
+}
+
+fn parse_group_role(value: &str) -> GroupRole {
+    match value {
+        "owner" => GroupRole::Owner,
+        "admin" => GroupRole::Admin,
+        _ => GroupRole::Member,
+    }
+}
+
 /// Текущая версия схемы кэша. Инкрементируется при новых миграциях.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 fn open_connection(path: &Path) -> Result<Connection, AppError> {
     Connection::open(path)
@@ -921,6 +956,20 @@ fn migrate(conn: &Connection) -> Result<(), AppError> {
     add_column(&tx, "outbox", "reply_to_id", "reply_to_id TEXT")?;
     add_column(&tx, "outbox", "forward_ids", "forward_ids TEXT")?;
     add_column(&tx, "conversations", "peer_username", "peer_username TEXT")?;
+    add_column(&tx, "conversations", "title", "title TEXT")?;
+    add_column(
+        &tx,
+        "conversations",
+        "role",
+        "role TEXT NOT NULL DEFAULT 'member'",
+    )?;
+    add_column(
+        &tx,
+        "conversations",
+        "members_count",
+        "members_count INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column(&tx, "messages", "sender", "sender TEXT")?;
 
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
         .map_err(sql_error)?;
@@ -986,11 +1035,12 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
     let peer_email: Option<String> = row.get(3)?;
     let peer_name: Option<String> = row.get(4)?;
     let peer_username: Option<String> = row.get(5)?;
+    let kind = parse_kind(&row.get::<_, String>(1)?);
 
-    Ok(Conversation {
-        id: row.get(0)?,
-        kind: parse_kind(&row.get::<_, String>(1)?),
-        peer: User {
+    let peer = if kind == ConversationKind::Group {
+        None
+    } else {
+        Some(User {
             id: peer_id.unwrap_or_default(),
             email: peer_email.unwrap_or_default(),
             display_name: peer_name.unwrap_or_default(),
@@ -1001,7 +1051,16 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
             created_at: 0,
             last_seen: None,
             avatar_url: None,
-        },
+        })
+    };
+
+    Ok(Conversation {
+        id: row.get(0)?,
+        kind,
+        peer,
+        title: row.get(8)?,
+        role: parse_group_role(&row.get::<_, Option<String>>(9)?.unwrap_or_default()),
+        members_count: row.get::<_, i64>(10)?.clamp(0, i64::from(u32::MAX)) as u32,
         last_message: None,
         unread: row.get::<_, i64>(7)?.clamp(0, i64::from(u32::MAX)) as u32,
         updated_at: row.get(6)?,
@@ -1011,7 +1070,7 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
 const MESSAGE_COLUMNS: &str = "id, conversation_id, sender_id, kind, body, client_id, sent_at,
      delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
      reply_to_id, reply_sender_name, reply_excerpt, reply_deleted, forwarded_from_name,
-     forward_batch_id, deleted";
+     forward_batch_id, deleted, sender";
 
 fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
     let delivered_at: Option<i64> = row.get(7)?;
@@ -1083,6 +1142,9 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         reply_to,
         forwarded_from,
         forward_batch_id: row.get(19)?,
+        sender: row
+            .get::<_, Option<String>>(21)?
+            .and_then(|raw| serde_json::from_str(&raw).ok()),
         deleted: row.get::<_, Option<i64>>(20)?.unwrap_or(0) != 0,
     })
 }
@@ -1100,9 +1162,9 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
         "INSERT INTO messages (id, conversation_id, sender_id, kind, body, client_id, sent_at,
                                delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
                                reply_to_id, reply_sender_name, reply_excerpt, reply_deleted,
-                               forwarded_from_name, forward_batch_id, deleted)
+                               forwarded_from_name, forward_batch_id, deleted, sender)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'synced', ?12, ?13,
-                 ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                 ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
          ON CONFLICT(id) DO UPDATE SET
              conversation_id = excluded.conversation_id,
              sender_id = excluded.sender_id,
@@ -1123,6 +1185,7 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
              forwarded_from_name = excluded.forwarded_from_name,
              forward_batch_id = excluded.forward_batch_id,
              deleted = excluded.deleted,
+             sender = excluded.sender,
              state = 'synced'",
         params![
             message.id,
@@ -1162,6 +1225,10 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
                 .map(|user| user.display_name.clone()),
             message.forward_batch_id.clone(),
             if message.deleted { 1i64 } else { 0 },
+            message
+                .sender
+                .as_ref()
+                .and_then(|sender| serde_json::to_string(sender).ok()),
         ],
     )
     .map_err(sql_error)?;
@@ -1203,12 +1270,15 @@ mod tests {
         Conversation {
             id: id.to_string(),
             kind: ConversationKind::Direct,
-            peer: User {
+            peer: Some(User {
                 id: peer.to_string(),
                 email: format!("{peer}@example.com"),
                 display_name: peer.to_string(),
                 ..Default::default()
-            },
+            }),
+            title: None,
+            role: GroupRole::Member,
+            members_count: 2,
             last_message: None,
             unread: 0,
             updated_at: 1,
@@ -1234,6 +1304,7 @@ mod tests {
             reply_to: None,
             forwarded_from: None,
             forward_batch_id: None,
+            sender: None,
             deleted: false,
         }
     }
@@ -1381,7 +1452,7 @@ mod tests {
         {
             let cache = Cache::open(&path).expect("open");
             let mut named = conversation("c1", "p1");
-            named.peer.username = Some("nick".to_string());
+            named.peer.as_mut().expect("peer").username = Some("nick".to_string());
             cache
                 .upsert_conversations(&[named, conversation("c2", "p2")])
                 .expect("save");
@@ -1391,9 +1462,9 @@ mod tests {
         let cache = Cache::open(&path).expect("reopen");
         let items = cache.load_conversations().expect("load");
         let named = items.iter().find(|c| c.id == "c1").expect("c1");
-        assert_eq!(named.peer.username.as_deref(), Some("nick"));
+        assert_eq!(named.peer.as_ref().expect("peer").username.as_deref(), Some("nick"));
         let anon = items.iter().find(|c| c.id == "c2").expect("c2");
-        assert_eq!(anon.peer.username, None);
+        assert_eq!(anon.peer.as_ref().expect("peer").username, None);
 
         drop(cache);
         cleanup_db(&path);
@@ -1421,11 +1492,13 @@ mod tests {
 
         let cache = Cache::open(&path).expect("migrated open");
         let mut named = conversation("c1", "p1");
-        named.peer.username = Some("nick".to_string());
+        named.peer.as_mut().expect("peer").username = Some("nick".to_string());
         cache.upsert_conversation(&named).expect("save");
         assert_eq!(
             cache.load_conversations().expect("load")[0]
                 .peer
+                .as_ref()
+                .expect("peer")
                 .username
                 .as_deref(),
             Some("nick")

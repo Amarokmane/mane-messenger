@@ -6,6 +6,7 @@ import type {
   ContactCode,
   ConversationDto,
   GifDto,
+  GroupMemberDto,
   LinkPreviewDto,
   MessageDto,
   MessagePage,
@@ -131,8 +132,15 @@ export interface Transport {
 
   // chat
   listConversations(): Promise<ConversationDto[]>;
+  getConversation(conversationId: string): Promise<ConversationDto>;
   openConversation(peer: string): Promise<ConversationDto>;
   pageMessages(conversationId: string, options?: PageOptions): Promise<MessagePage>;
+  /** Группы (контракт §6). */
+  createGroup(title: string, memberIds: string[]): Promise<ConversationDto>;
+  groupMembers(conversationId: string): Promise<GroupMemberDto[]>;
+  addGroupMember(conversationId: string, userId: string): Promise<GroupMemberDto>;
+  removeGroupMember(conversationId: string, userId: string): Promise<void>;
+  renameGroup(conversationId: string, title: string): Promise<void>;
   sendMessage(
     conversationId: string,
     body: string,
@@ -431,6 +439,43 @@ class TauriTransport implements Transport {
       { peerEmail: peer },
     );
     return unwrap<ConversationDto>(raw, 'conversation');
+  }
+
+  async getConversation(conversationId: string): Promise<ConversationDto> {
+    const raw = await invoke<ConversationDto | { conversation: ConversationDto }>(
+      'conversation_get',
+      { conversationId },
+    );
+    return unwrap<ConversationDto>(raw, 'conversation');
+  }
+
+  async createGroup(title: string, memberIds: string[]): Promise<ConversationDto> {
+    const raw = await invoke<ConversationDto | { conversation: ConversationDto }>(
+      'group_create',
+      { title, memberIds },
+    );
+    return unwrap<ConversationDto>(raw, 'conversation');
+  }
+
+  async groupMembers(conversationId: string): Promise<GroupMemberDto[]> {
+    const raw = await invoke<ItemsResponse<GroupMemberDto>>('group_members', { conversationId });
+    return itemsOf(raw);
+  }
+
+  async addGroupMember(conversationId: string, userId: string): Promise<GroupMemberDto> {
+    const raw = await invoke<GroupMemberDto | { member: GroupMemberDto }>('group_member_add', {
+      conversationId,
+      userId,
+    });
+    return unwrap<GroupMemberDto>(raw, 'member');
+  }
+
+  async removeGroupMember(conversationId: string, userId: string): Promise<void> {
+    await invoke<null>('group_member_remove', { conversationId, userId });
+  }
+
+  async renameGroup(conversationId: string, title: string): Promise<void> {
+    await invoke<null>('group_rename', { conversationId, title });
   }
 
   async pageMessages(

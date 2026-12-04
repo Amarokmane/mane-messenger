@@ -201,6 +201,9 @@
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+{#if primary.kind === 'system'}
+  <div class="system-row" role="note">{primary.text}</div>
+{:else}
 <div
   class="row"
   class:own
@@ -290,7 +293,7 @@
               {/if}
               {#if item.text}
                 <p class="text">
-                  {#each linkify(item.text) as segment, index (index)}{#if segment.kind === 'link'}<a class="link" href={segment.url} target="_blank" rel="noopener noreferrer" onclick={(event) => onLinkClick(event, segment.url)}>{segment.text}</a>{:else}{segment.text}{/if}{/each}
+                  {#each linkify(item.text) as segment, index (index)}{#if segment.kind === 'link'}<a class="link" href={segment.url} target="_blank" rel="noopener noreferrer" onclick={(event) => onLinkClick(event, segment.url)}>{segment.text}</a>{:else if segment.kind === 'mention'}<span class="mention">{segment.text}</span>{:else}{segment.text}{/if}{/each}
                 </p>
               {/if}
             {/if}
@@ -342,7 +345,7 @@
         {/if}
         {#if primary.text}
           <p class="text">
-            {#each linkify(primary.text) as segment, index (index)}{#if segment.kind === 'link'}<a class="link" href={segment.url} target="_blank" rel="noopener noreferrer" onclick={(event) => onLinkClick(event, segment.url)}>{segment.text}</a>{:else}{segment.text}{/if}{/each}
+            {#each linkify(primary.text) as segment, index (index)}{#if segment.kind === 'link'}<a class="link" href={segment.url} target="_blank" rel="noopener noreferrer" onclick={(event) => onLinkClick(event, segment.url)}>{segment.text}</a>{:else if segment.kind === 'mention'}<span class="mention">{segment.text}</span>{:else}{segment.text}{/if}{/each}
           </p>
         {/if}
         {#if previewUrl}
@@ -406,8 +409,20 @@
     </button>
   {/if}
 </div>
+{/if}
 
 <style>
+  .system-row {
+    align-self: center;
+    max-width: 80%;
+    padding: 2px 12px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.45;
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
+
   .row {
     position: relative;
     display: flex;
@@ -621,6 +636,11 @@
     outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
     outline-offset: 1px;
     border-radius: 3px;
+  }
+
+  .mention {
+    color: color-mix(in srgb, var(--accent) 82%, var(--text));
+    font-weight: 500;
   }
 
   .attachment {

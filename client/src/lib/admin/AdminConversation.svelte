@@ -36,6 +36,9 @@
   );
 
   function peerName(conversation: ConversationDto): string {
+    if (!conversation.peer) {
+      return conversation.title || 'Группа';
+    }
     return (
       conversation.peer.display_name ||
       conversation.peer.email ||
@@ -45,6 +48,9 @@
 
   function authorName(message: MessageDto): string {
     if (message.sender_id === user.id) return user.display_name || user.email;
+    if (message.sender) {
+      return message.sender.display_name || shortId(message.sender.id);
+    }
     if (selected) return peerName(selected);
     return shortId(message.sender_id);
   }

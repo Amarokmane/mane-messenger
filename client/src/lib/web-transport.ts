@@ -6,6 +6,7 @@ import type {
   ContactCode,
   ConversationDto,
   GifDto,
+  GroupMemberDto,
   LinkPreviewDto,
   MessageDto,
   MessagePage,
@@ -67,7 +68,10 @@ interface ServerPeer {
 interface ServerConversation {
   id: string;
   kind?: string;
-  peer: ServerPeer;
+  peer?: ServerPeer | null;
+  title?: string | null;
+  role?: string;
+  members_count?: number;
   last_message?: MessageDto | null;
   unread?: number;
   updated_at: number;
@@ -167,10 +171,19 @@ function toUserDto(raw: ServerPeer): UserDto {
 }
 
 function toConversationDto(raw: ServerConversation): ConversationDto {
+  const kind = raw.kind === 'group' ? 'group' : 'direct';
+  const role =
+    raw.role === 'owner' || raw.role === 'admin' || raw.role === 'member'
+      ? raw.role
+      : 'member';
+
   return {
     id: raw.id,
-    kind: 'direct',
-    peer: toUserDto(raw.peer),
+    kind,
+    peer: raw.peer ? toUserDto(raw.peer) : null,
+    title: raw.title ?? null,
+    role,
+    members_count: raw.members_count ?? (kind === 'direct' ? 2 : 0),
     last_message: raw.last_message ?? null,
     unread: raw.unread ?? 0,
     updated_at: raw.updated_at,
@@ -514,6 +527,62 @@ export class WebTransport implements Transport {
     >('POST', '/api/v1/conversations', { body });
 
     return toConversationDto(unwrap<ServerConversation>(raw, 'conversation'));
+  }
+
+  async getConversation(conversationId: string): Promise<ConversationDto> {
+    const raw = await this.request<{ conversation: ServerConversation } | ServerConversation>(
+      'GET',
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
+    );
+    return toConversationDto(unwrap<ServerConversation>(raw, 'conversation'));
+  }
+
+  async createGroup(title: string, memberIds: string[]): Promise<ConversationDto> {
+    const raw = await this.request<
+      { conversation: ServerConversation } | ServerConversation
+    >('POST', '/api/v1/groups', { body: { title, member_ids: memberIds } });
+
+    return toConversationDto(unwrap<ServerConversation>(raw, 'conversation'));
+  }
+
+  async groupMembers(conversationId: string): Promise<GroupMemberDto[]> {
+    const raw = await this.request<{ items?: GroupMemberDto[] } | GroupMemberDto[]>(
+      'GET',
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/members`,
+    );
+    return itemsOf(raw).map((member) => ({
+      user: member.user,
+      role:
+        member.role === 'owner' || member.role === 'admin' ? member.role : 'member',
+    }));
+  }
+
+  async addGroupMember(
+    conversationId: string,
+    userId: string,
+  ): Promise<GroupMemberDto> {
+    const raw = await this.request<GroupMemberDto | { member: GroupMemberDto }>(
+      'POST',
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/members`,
+      { body: { user_id: userId } },
+    );
+
+    return unwrap<GroupMemberDto>(raw, 'member');
+  }
+
+  async removeGroupMember(conversationId: string, userId: string): Promise<void> {
+    await this.request<void>(
+      'DELETE',
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/members/${encodeURIComponent(userId)}`,
+    );
+  }
+
+  async renameGroup(conversationId: string, title: string): Promise<void> {
+    await this.request<void>(
+      'PATCH',
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
+      { body: { title } },
+    );
   }
 
   async pageMessages(

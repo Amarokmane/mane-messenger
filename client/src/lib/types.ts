@@ -7,6 +7,7 @@ export type IconName =
   | 'chats'
   | 'settings'
   | 'user'
+  | 'users'
   | 'back'
   | 'send'
   | 'clock'
@@ -77,6 +78,30 @@ export interface Reply {
   deleted: boolean;
 }
 
+/** Роль участника группы (контракт §6). */
+export type GroupRole = 'owner' | 'admin' | 'member';
+
+/** Публичный профиль отправителя в сообщении группы (`message.sender`). */
+export interface MessageSender {
+  id: string;
+  displayName: string;
+  username: string | null;
+  avatarUrl: string | null;
+  online: boolean;
+  lastSeen: number | null;
+}
+
+/** Участник группы из `GET /conversations/{id}/members`. */
+export interface GroupMember {
+  id: string;
+  name: string;
+  username: string | null;
+  avatarUrl: string | null;
+  online: boolean;
+  lastSeen: number | null;
+  role: GroupRole;
+}
+
 /** Контракт §5: автор пересланного сообщения. */
 export interface ForwardedAuthor {
   id: string;
@@ -91,6 +116,10 @@ export interface Message {
   /** Unix-время отправки, мс. */
   sentAt: number;
   own: boolean;
+  /** `system` — служебная строка группы; у direct практически всегда `text`. */
+  kind?: 'text' | 'system' | 'other';
+  /** Публичный профиль автора у чужих сообщений; у direct может отсутствовать. */
+  sender?: MessageSender | null;
   status?: MessageStatus;
   /**
    * Клиентский ULID отправки. По нему pending схлопывается с пришедшим
@@ -120,8 +149,17 @@ export interface UserFolder {
 
 export interface Conversation {
   id: string;
-  peerId: string;
-  peerEmail: string;
+  kind: 'direct' | 'group';
+  /** Название группы; null у direct. */
+  title: string | null;
+  /** Роль текущего пользователя в группе; у direct — `member`. */
+  role: GroupRole;
+  /** Число участников группы; у direct — 2. */
+  membersCount: number;
+  /** id собеседника; null у групп. */
+  peerId: string | null;
+  /** email собеседника; у групп пусто. */
+  peerEmail: string | null;
   /** Аватар собеседника из `user_public.avatar_url`. */
   avatarUrl: string | null;
   /** Публичный ник собеседника; null — не задан. */

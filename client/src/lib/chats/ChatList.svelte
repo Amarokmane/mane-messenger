@@ -6,6 +6,7 @@
   import { layout } from '../layout.svelte';
   import { formatTime } from '../time';
   import type { Conversation, UserFolder } from '../types';
+  import NewGroupDialog from './NewGroupDialog.svelte';
 
   let menuId = $state<string | null>(null);
   let menuPos = $state<{ top: number; left: number } | null>(null);
@@ -19,6 +20,7 @@
   let editingFolderId = $state<string | null>(null);
   let editingName = $state('');
   let renameInput = $state<HTMLInputElement | null>(null);
+  let groupOpen = $state(false);
 
   const menuConversation = $derived(
     chats.filtered.find((conversation) => conversation.id === menuId) ?? null,
@@ -194,6 +196,18 @@
       <span class="count num">{chats.filtered.length}</span>
       <button
         type="button"
+        class="new-group"
+        title="Новая группа"
+        aria-label="Новая группа"
+        onclick={() => {
+          closeMenus();
+          groupOpen = true;
+        }}
+      >
+        <Icon name="users" size={16} />
+      </button>
+      <button
+        type="button"
         class="add-contact"
         title="Добавить контакт"
         aria-label="Добавить контакт"
@@ -330,6 +344,11 @@
             <Avatar initials={conversation.initials} size={36} src={conversation.avatarUrl} />
             <span class="body">
               <span class="top">
+                {#if conversation.kind === 'group'}
+                  <span class="kind" title="Группа" aria-label="Группа">
+                    <Icon name="users" size={12} />
+                  </span>
+                {/if}
                 <span class="name">{conversation.name}</span>
                 {#if conversation.updatedAt}
                   <span class="time num">{formatTime(conversation.updatedAt)}</span>
@@ -420,6 +439,10 @@
   {/if}
 </aside>
 
+{#if groupOpen}
+  <NewGroupDialog onclose={() => (groupOpen = false)} />
+{/if}
+
 <style>
   .list {
     display: flex;
@@ -470,7 +493,8 @@
     font-weight: 500;
   }
 
-  .add-contact {
+  .add-contact,
+  .new-group {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -484,7 +508,8 @@
       color var(--t) var(--ease);
   }
 
-  .add-contact:hover {
+  .add-contact:hover,
+  .new-group:hover {
     background: var(--surface-2);
     color: var(--text);
   }
@@ -765,6 +790,14 @@
     white-space: nowrap;
   }
 
+  .kind {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted);
+  }
+
   .row:has(.badge) .name {
     font-weight: 600;
   }
@@ -894,7 +927,8 @@
       font-size: 15px;
     }
 
-    .add-contact {
+    .add-contact,
+    .new-group {
       width: 44px;
       height: 44px;
     }

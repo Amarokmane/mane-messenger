@@ -13,7 +13,7 @@ use tauri::{AppHandle, Emitter, State};
 use crate::api::{GifDto, Http, LinkPreviewDto, PushConfig};
 use crate::auth::{self, AppError};
 use crate::model::{
-    ContactCode, Conversation, CreatedInvite, InviteInfo, Items, Message, MessagePage,
+    ContactCode, Conversation, CreatedInvite, GroupMember, InviteInfo, Items, Message, MessagePage,
     MessageStatus, Session, StreamState, UserPublic,
 };
 use crate::settings::{self, Settings, SettingsView};
@@ -614,6 +614,105 @@ pub async fn conversation_open(
     Ok(conversation)
 }
 
+/// Текущее состояние беседы: нужно после `conversation.updated`.
+#[tauri::command]
+pub async fn conversation_get(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<Conversation, AppError> {
+    let client = state.client();
+    let conversation = state
+        .http()
+        .conversation_get(&client, &conversation_id)
+        .await?;
+
+    if let Ok(cache) = state.cache()
+        && let Err(err) = cache.upsert_conversation(&conversation)
+    {
+        log::warn!("cache conversation: {}", err.error.message);
+    }
+
+    Ok(conversation)
+}
+
+/// Создание группы: создатель получает роль `owner` (контракт §6).
+#[tauri::command]
+pub async fn group_create(
+    state: State<'_, AppState>,
+    title: String,
+    member_ids: Vec<String>,
+) -> Result<Conversation, AppError> {
+    let client = state.client();
+    let conversation = state
+        .http()
+        .group_create(&client, &title, &member_ids)
+        .await?;
+
+    if let Ok(cache) = state.cache()
+        && let Err(err) = cache.upsert_conversation(&conversation)
+    {
+        log::warn!("cache group: {}", err.error.message);
+    }
+
+    Ok(conversation)
+}
+
+/// Участники группы с ролями.
+#[tauri::command]
+pub async fn group_members(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<Items<GroupMember>, AppError> {
+    let client = state.client();
+    let items = state
+        .http()
+        .group_members(&client, &conversation_id)
+        .await?;
+    Ok(Items { items })
+}
+
+/// Добавление участника: доступно owner/admin.
+#[tauri::command]
+pub async fn group_member_add(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    user_id: String,
+) -> Result<GroupMember, AppError> {
+    let client = state.client();
+    state
+        .http()
+        .group_member_add(&client, &conversation_id, &user_id)
+        .await
+}
+
+/// Удаление участника или выход из группы (сам себя удаляет любой участник).
+#[tauri::command]
+pub async fn group_member_remove(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    user_id: String,
+) -> Result<(), AppError> {
+    let client = state.client();
+    state
+        .http()
+        .group_member_remove(&client, &conversation_id, &user_id)
+        .await
+}
+
+/// Переименование группы: доступно owner/admin.
+#[tauri::command]
+pub async fn group_rename(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    title: String,
+) -> Result<(), AppError> {
+    let client = state.client();
+    state
+        .http()
+        .group_rename(&client, &conversation_id, &title)
+        .await
+}
+
 /// Страница сообщений: сеть + write-through в кэш, офлайн — из кэша.
 #[tauri::command]
 pub async fn messages_page(
@@ -775,6 +874,7 @@ pub async fn message_send(
                     reply_to: None,
                     forwarded_from: None,
                     forward_batch_id: None,
+                    sender: None,
                     deleted: false,
                 }]);
             }
@@ -797,6 +897,7 @@ pub async fn message_send(
                 reply_to: None,
                 forwarded_from: None,
                 forward_batch_id: None,
+                sender: None,
                 deleted: false,
             }])
         }

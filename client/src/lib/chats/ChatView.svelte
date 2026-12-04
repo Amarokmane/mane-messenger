@@ -10,6 +10,7 @@
   import type { Attachment, Message } from '../types';
   import Composer from './Composer.svelte';
   import ForwardDialog from './ForwardDialog.svelte';
+  import GroupMembers from './GroupMembers.svelte';
   import MessageBubble from './MessageBubble.svelte';
   import MessageMenu from './MessageMenu.svelte';
   import SelectionBar from './SelectionBar.svelte';
@@ -32,14 +33,18 @@
   /** Первое входящее подряд: у остальных серии аватар и имя скрываются. */
   function startsPeerSeries(items: ThreadItem[], index: number): boolean {
     const current = items[index];
-    if (!current || firstMessageOf(current).own) return true;
+    if (!current) return true;
+    const currentFirst = firstMessageOf(current);
+    if (currentFirst.own) return true;
     const previous = items[index - 1];
     if (!previous) return true;
     const previousLast =
       previous.kind === 'single'
         ? previous.message
         : previous.messages[previous.messages.length - 1];
-    return previousLast.own;
+    if (previousLast.own) return true;
+    // В группе каждый новый автор начинает свою серию.
+    return (previousLast.sender?.id ?? '') !== (currentFirst.sender?.id ?? '');
   }
 
   let scroller = $state<HTMLDivElement | null>(null);
@@ -191,6 +196,16 @@
     else chats.openProfile();
   }
 
+  /** Клик по заголовку: direct — профиль, группа — панель участников. */
+  function openHeaderPanel(): void {
+    if (chats.active?.kind === 'group') {
+      if (chats.membersOpen) chats.closeMembers();
+      else chats.openMembers();
+      return;
+    }
+    toggleProfile();
+  }
+
   function writeMessage(): void {
     chats.closeProfile();
     focusSignal += 1;
@@ -210,6 +225,8 @@
   }
 
   function openMessageMenu(messages: Message[], point: { x: number; y: number }): void {
+    // Системные сообщения не пересылаются, не удаляются и не выделяются.
+    if (messages.some((message) => message.kind === 'system')) return;
     // Неотправленное сообщение оставляем доступным для «Повторить»/«Удалить».
     const targets = messages.filter(
       (message) => !message.id.startsWith('pending-') || isFailed(message),
@@ -277,13 +294,18 @@
   }
 
   function startSelection(messages: Message[]): void {
+    const selectable = messages.filter((message) => message.kind !== 'system');
+    if (selectable.length === 0) return;
     selectionMode = true;
-    selectedIds = [...new Set(messages.map((message) => message.id))];
+    selectedIds = [...new Set(selectable.map((message) => message.id))];
     msgMenu = null;
   }
 
   function toggleSelected(messages: Message[]): void {
-    const ids = messages.map((message) => message.id);
+    const ids = messages
+      .filter((message) => message.kind !== 'system')
+      .map((message) => message.id);
+    if (ids.length === 0) return;
     const allSelected = ids.every((id) => selectedIds.includes(id));
 
     if (allSelected) {
@@ -477,9 +499,13 @@
       if (!element?.closest('[data-message-menu]')) closeMessageMenu();
     }
 
-    if (!chats.profileOpen) return;
-    if (element?.closest('.chat-identity, .profile-panel')) return;
-    chats.closeProfile();
+    if (chats.profileOpen) {
+      if (!element?.closest('.chat-identity, .profile-panel')) chats.closeProfile();
+    }
+
+    if (chats.membersOpen) {
+      if (!element?.closest('.chat-identity, .group-panel')) chats.closeMembers();
+    }
   }
 
   function onWindowKeydown(event: KeyboardEvent): void {
@@ -498,6 +524,10 @@
     }
     if (msgMenu) {
       closeMessageMenu();
+      return;
+    }
+    if (chats.membersOpen) {
+      chats.closeMembers();
       return;
     }
     if (chats.profileOpen) chats.closeProfile();
@@ -620,10 +650,12 @@
       <button
         type="button"
         class="chat-identity"
-        title="Профиль собеседника"
-        aria-label="Открыть профиль: {chats.active.name}"
-        aria-expanded={chats.profileOpen}
-        onclick={toggleProfile}
+        title={chats.active.kind === 'group' ? 'Участники группы' : 'Профиль собеседника'}
+        aria-label={chats.active.kind === 'group'
+          ? 'Открыть участников группы: ' + chats.active.name
+          : 'Открыть профиль: ' + chats.active.name}
+        aria-expanded={chats.active.kind === 'group' ? chats.membersOpen : chats.profileOpen}
+        onclick={openHeaderPanel}
       >
         <Avatar
           initials={chats.active.initials}
@@ -633,13 +665,18 @@
         <span class="who">
           <span class="name">{chats.active.name}</span>
           <span class="presence" class:typing={chats.active.typing}>
-            <span class="dot" class:online={chats.active.online} aria-hidden="true"></span>
-            {#if chats.active.typing}
-              печатает…
-            {:else if chats.active.peerDeleted}
-              удалён
+            {#if chats.active.kind === 'group'}
+              {chats.active.membersCount}
+              {chats.active.membersCount === 1 ? 'участник' : 'участников'}
             {:else}
-              {formatLastSeen(chats.active.lastSeen, chats.active.online)}
+              <span class="dot" class:online={chats.active.online} aria-hidden="true"></span>
+              {#if chats.active.typing}
+                печатает…
+              {:else if chats.active.peerDeleted}
+                удалён
+              {:else}
+                {formatLastSeen(chats.active.lastSeen, chats.active.online)}
+              {/if}
             {/if}
           </span>
         </span>
@@ -681,9 +718,11 @@
             {#if item.kind === 'single'}
               <MessageBubble
                 message={item.message}
-                peerName={chats.active.name}
-                peerAvatar={chats.active.avatarUrl}
-                peerInitials={chats.active.initials}
+                peerName={item.message.sender?.displayName || chats.active.name}
+                peerAvatar={chats.active.kind === 'group'
+                  ? (item.message.sender?.avatarUrl ?? null)
+                  : chats.active.avatarUrl}
+                peerInitials={chats.active.kind === 'group' ? '' : chats.active.initials}
                 firstInGroup={startsPeerSeries(group.items, index)}
                 selectionMode={selectionMode}
                 selected={selectedIds.includes(item.message.id)}
@@ -698,9 +737,11 @@
               <MessageBubble
                 message={item.messages[0]}
                 batch={item.messages}
-                peerName={chats.active.name}
-                peerAvatar={chats.active.avatarUrl}
-                peerInitials={chats.active.initials}
+                peerName={item.messages[0].sender?.displayName || chats.active.name}
+                peerAvatar={chats.active.kind === 'group'
+                  ? (item.messages[0].sender?.avatarUrl ?? null)
+                  : chats.active.avatarUrl}
+                peerInitials={chats.active.kind === 'group' ? '' : chats.active.initials}
                 firstInGroup={startsPeerSeries(group.items, index)}
                 selectionMode={selectionMode}
                 selected={item.messages.every((message) => selectedIds.includes(message.id))}
@@ -794,6 +835,10 @@
         </button>
       </div>
     </aside>
+
+    {#if chats.active.kind === 'group' && chats.membersOpen}
+      <GroupMembers conversation={chats.active} />
+    {/if}
 
     {#if msgMenu}
       <MessageMenu

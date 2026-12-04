@@ -1,4 +1,10 @@
-import type { ConnectionState, ConversationDto, MessageDto, StreamEvent } from './api-types';
+import type {
+  ConnectionState,
+  ConversationDto,
+  GroupMemberDto,
+  MessageDto,
+  StreamEvent,
+} from './api-types';
 import { auth } from './auth.svelte';
 import {
   albumOf,
@@ -18,6 +24,7 @@ import type {
   AppErrorBody,
   Attachment,
   Conversation,
+  GroupMember,
   Message,
   MessageStatus,
   User,
@@ -120,6 +127,17 @@ function toMessage(message: MessageDto, myId: string): Message {
     text: deleted ? '' : (message.body ?? ''),
     sentAt: timestampOf(message),
     own: message.sender_id === myId,
+    kind: message.kind === 'system' ? 'system' : message.kind === 'text' ? 'text' : 'other',
+    sender: message.sender
+      ? {
+          id: message.sender.id,
+          displayName: message.sender.display_name,
+          username: message.sender.username ?? null,
+          avatarUrl: message.sender.avatar_url ?? null,
+          online: message.sender.online === true,
+          lastSeen: message.sender.last_seen ?? null,
+        }
+      : null,
     status: statusOf(message),
     failReason: message.fail_reason,
     deleted,
@@ -161,18 +179,32 @@ function attachmentPreview(attachments: Attachment[]): string {
   return attachmentsLabel(attachments);
 }
 
-function previewOf(message: MessageDto): string {
+function previewOf(message: MessageDto, group = false, myId = ''): string {
   if (message.deleted === true || message.deleted_at != null) return DELETED_PREVIEW;
 
   const body = message.body ?? '';
-  if (body) return body;
+  const text = body || attachmentPreview(attachmentsOf(message));
 
-  return attachmentPreview(attachmentsOf(message));
+  if (!group || message.kind === 'system' || !text) return text;
+  if (message.sender_id === myId) return `Вы: ${text}`;
+
+  const author = message.sender?.display_name?.trim();
+  return author ? `${author}: ${text}` : text;
 }
 
-function messagePreview(message: Message): string {
+function messagePreview(message: Message, group = false): string {
   if (message.deleted) return DELETED_PREVIEW;
-  return message.text || attachmentPreview(albumOf(message));
+  const text = message.text || attachmentPreview(albumOf(message));
+  if (!group || message.kind === 'system' || !text) return text;
+  if (message.own) return `Вы: ${text}`;
+
+  const author = message.sender?.displayName?.trim();
+  return author ? `${author}: ${text}` : text;
+}
+
+/** Превью для конкретной беседы: в группе добавляется автор. */
+function previewFor(conversation: Conversation, message: Message): string {
+  return messagePreview(message, conversation.kind === 'group');
 }
 
 /** Ответ транспорта может быть DTO (snake_case) или уже готовым `Message`. */
@@ -226,25 +258,33 @@ function mergeMessages(existing: Message[], incoming: Message[]): Message[] {
 }
 
 function toConversation(dto: ConversationDto, myId: string): Conversation {
-  const name = dto.peer.display_name || dto.peer.email;
+  const group = dto.kind === 'group';
+  const peer = dto.peer;
+  const name = group
+    ? (dto.title?.trim() || 'Группа')
+    : (peer?.display_name || peer?.email || 'Собеседник');
   const last = dto.last_message;
 
   return {
     id: dto.id,
-    peerId: dto.peer.id,
-    peerEmail: dto.peer.email,
-    avatarUrl: dto.peer.avatar_url ?? null,
-    username: dto.peer.username ?? null,
+    kind: group ? 'group' : 'direct',
+    title: group ? (dto.title ?? null) : null,
+    role: dto.role ?? 'member',
+    membersCount: group ? dto.members_count : 2,
+    peerId: peer?.id ?? null,
+    peerEmail: peer?.email ?? null,
+    avatarUrl: group ? null : (peer?.avatar_url ?? null),
+    username: group ? null : (peer?.username ?? null),
     name,
     initials: initialsOf(name),
-    preview: last ? previewOf(last) : '',
+    preview: last ? previewOf(last, group, myId) : '',
     unread: dto.unread,
-    online: dto.peer.online === true,
-    lastSeen: dto.peer.last_seen ?? null,
+    online: group ? false : peer?.online === true,
+    lastSeen: group ? null : (peer?.last_seen ?? null),
     folderId: null,
     archived: false,
     deleteName: name,
-    memberSince: dto.peer.created_at,
+    memberSince: group ? 0 : (peer?.created_at ?? 0),
     sharedChats: 1,
     messages: [],
     updatedAt: dto.updated_at,
@@ -256,7 +296,19 @@ function toConversation(dto: ConversationDto, myId: string): Conversation {
     loadingOlder: false,
     typing: false,
     lastReadUpTo: null,
-    peerDeleted: dto.peer.deleted_at != null,
+    peerDeleted: group ? false : peer?.deleted_at != null,
+  };
+}
+
+function toGroupMember(dto: GroupMemberDto): GroupMember {
+  return {
+    id: dto.user.id,
+    name: dto.user.display_name || dto.user.username || 'Участник',
+    username: dto.user.username ?? null,
+    avatarUrl: dto.user.avatar_url ?? null,
+    online: dto.user.online === true,
+    lastSeen: dto.user.last_seen ?? null,
+    role: dto.role,
   };
 }
 
@@ -269,6 +321,11 @@ class ChatsStore {
   /** На узком окне список и чат показываются по очереди. */
   mobileOpen = $state(false);
   profileOpen = $state(false);
+  /** Панель участников группы; у direct не открывается. */
+  membersOpen = $state(false);
+  members = $state<GroupMember[]>([]);
+  membersLoading = $state(false);
+  membersError = $state<AppErrorBody | null>(null);
   pendingDeleteId = $state<string | null>(null);
   deleteError = $state<string | null>(null);
   deleting = $state(false);
@@ -346,7 +403,7 @@ class ChatsStore {
       senderName:
         message.own
           ? (auth.user?.display_name ?? 'Вы')
-          : (conversation?.name ?? 'Собеседник'),
+          : (message.sender?.displayName ?? conversation?.name ?? 'Собеседник'),
       excerpt: message.text,
       hasAttachment: albumOf(message).length > 0,
       deleted: message.deleted === true,
@@ -416,6 +473,9 @@ class ChatsStore {
     this.replyTo = null;
     this.mobileOpen = false;
     this.profileOpen = false;
+    this.membersOpen = false;
+    this.members = [];
+    this.membersError = null;
     this.error = null;
 
     try {
@@ -741,7 +801,7 @@ class ChatsStore {
     }
 
     const last = conversation.messages[conversation.messages.length - 1];
-    conversation.preview = last ? messagePreview(last) : '';
+    conversation.preview = last ? previewFor(conversation, last) : '';
   }
 
   /**
@@ -828,7 +888,7 @@ class ChatsStore {
     this.pendingSends.delete(localId);
 
     const last = conversation.messages[conversation.messages.length - 1];
-    conversation.preview = last ? messagePreview(last) : '';
+    conversation.preview = last ? previewFor(conversation, last) : '';
   }
 
   private async deliverPending(
@@ -964,7 +1024,7 @@ class ChatsStore {
     const last = conversation.messages[conversation.messages.length - 1];
     if (!last) return;
 
-    conversation.preview = messagePreview(last);
+    conversation.preview = previewFor(conversation, last);
     conversation.updatedAt = Math.max(conversation.updatedAt, last.sentAt);
   }
 
@@ -1014,19 +1074,27 @@ class ChatsStore {
   }
 
   private applyDto(conversation: Conversation, dto: ConversationDto): void {
-    const name = dto.peer.display_name || dto.peer.email;
+    const group = dto.kind === 'group';
+    const peer = dto.peer;
+    const name = group
+      ? (dto.title?.trim() || conversation.title?.trim() || 'Группа')
+      : (peer?.display_name || peer?.email || 'Собеседник');
 
-    conversation.peerId = dto.peer.id;
-    conversation.peerEmail = dto.peer.email;
-    conversation.avatarUrl = dto.peer.avatar_url ?? null;
-    conversation.username = dto.peer.username ?? null;
-    conversation.online = dto.peer.online === true;
-    conversation.lastSeen = dto.peer.last_seen ?? null;
+    conversation.kind = group ? 'group' : 'direct';
+    conversation.title = group ? (dto.title ?? null) : null;
+    conversation.role = dto.role ?? 'member';
+    conversation.membersCount = group ? dto.members_count : 2;
+    conversation.peerId = peer?.id ?? null;
+    conversation.peerEmail = peer?.email ?? null;
+    conversation.avatarUrl = group ? null : (peer?.avatar_url ?? null);
+    conversation.username = group ? null : (peer?.username ?? null);
+    conversation.online = group ? false : peer?.online === true;
+    conversation.lastSeen = group ? null : (peer?.last_seen ?? null);
     conversation.name = name;
     conversation.initials = initialsOf(name);
     conversation.deleteName = name;
-    conversation.peerDeleted = dto.peer.deleted_at != null;
-    conversation.memberSince = dto.peer.created_at;
+    conversation.peerDeleted = group ? false : peer?.deleted_at != null;
+    conversation.memberSince = group ? 0 : (peer?.created_at ?? 0);
     // Локальное время могло уйти вперёд после отправки — меньшим не перезаписываем.
     conversation.updatedAt = Math.max(conversation.updatedAt, dto.updated_at);
 
@@ -1035,7 +1103,9 @@ class ChatsStore {
     }
 
     if (!conversation.loaded) {
-      conversation.preview = dto.last_message ? previewOf(dto.last_message) : '';
+      conversation.preview = dto.last_message
+        ? previewOf(dto.last_message, group, this.myId())
+        : '';
     }
   }
 
@@ -1049,7 +1119,7 @@ class ChatsStore {
     }
 
     conversation.messages = sortMessages(conversation.messages);
-    conversation.preview = messagePreview(message);
+    conversation.preview = previewFor(conversation, message);
     conversation.updatedAt = Math.max(conversation.updatedAt, message.sentAt);
     this.sort();
   }
@@ -1069,6 +1139,9 @@ class ChatsStore {
         break;
       case 'message.failed':
         this.onFailed(event.conversation_id, event.id, event.reason);
+        break;
+      case 'conversation.updated':
+        void this.onConversationUpdated(event.id);
         break;
       case 'presence':
         this.onPresence(event.user_id, event.online);
@@ -1101,6 +1174,7 @@ class ChatsStore {
 
     const myId = this.myId();
     const message = toMessage(dto, myId);
+    const system = message.kind === 'system';
     const wasActive = conversation.id === this.activeId;
     const focused = isWindowFocused();
 
@@ -1117,6 +1191,8 @@ class ChatsStore {
         if (sentIds.size > 0) return !albumOf(item).some((attachment) => sentIds.has(attachment.id));
         return item.text !== message.text;
       });
+    } else if (system) {
+      // Системные сообщения не входят в непрочитанные и не уведомляют.
     } else if (wasActive && focused) {
       conversation.unread = 0;
       void this.markRead(conversation.id);
@@ -1124,7 +1200,7 @@ class ChatsStore {
       conversation.unread += 1;
     }
 
-    if (!message.own) {
+    if (!message.own && !system) {
       void transport.sendDelivered([dto.id]).catch((error) => connection.noteError(error));
       if (!wasActive || !focused) this.notifyIncoming(conversation, dto);
     }
@@ -1137,7 +1213,7 @@ class ChatsStore {
     notifications.notify({
       key: dto.id,
       title: conversation.name,
-      body: previewOf(dto).slice(0, 120),
+      body: previewOf(dto, conversation.kind === 'group', this.myId()).slice(0, 120),
       onClick: () => {
         layout.setTab('chats');
         if (route.isAdmin) route.navigate('/chats');
@@ -1342,6 +1418,9 @@ class ChatsStore {
     this.activeId = id;
     this.mobileOpen = true;
     this.profileOpen = false;
+    this.membersOpen = false;
+    this.members = [];
+    this.membersError = null;
     this.replyTo = null;
 
     const conversation = this.find(id);
@@ -1420,6 +1499,118 @@ class ChatsStore {
 
   closeProfile(): void {
     this.profileOpen = false;
+  }
+
+  /** true — текущий пользователь может добавлять/удалять участников и менять название. */
+  get canManageGroup(): boolean {
+    const role = this.active?.role;
+    return role === 'owner' || role === 'admin';
+  }
+
+  openMembers(): void {
+    const conversation = this.active;
+    if (!conversation || conversation.kind !== 'group') return;
+    this.profileOpen = false;
+    this.membersOpen = true;
+    void this.loadMembers(conversation.id);
+  }
+
+  closeMembers(): void {
+    this.membersOpen = false;
+  }
+
+  async loadMembers(id: string): Promise<void> {
+    const conversation = this.find(id);
+    if (!conversation || conversation.kind !== 'group') return;
+
+    this.membersLoading = true;
+    this.membersError = null;
+
+    try {
+      const items = await transport.groupMembers(id);
+      // Пока грузили, могли открыть другую группу.
+      if (this.activeId === id) this.members = items.map(toGroupMember);
+    } catch (error) {
+      if (this.activeId === id) this.membersError = toAppError(error);
+      connection.noteError(error);
+    } finally {
+      this.membersLoading = false;
+    }
+  }
+
+  /** Создать группу и сразу открыть её. */
+  async createGroup(title: string, memberIds: string[]): Promise<Conversation> {
+    const dto = await transport.createGroup(title, memberIds);
+    this.mergeOne(dto);
+    this.select(dto.id);
+    await this.open(dto.id);
+    await this.loadMembers(dto.id);
+    return (this.find(dto.id) ?? toConversation(dto, this.myId())) as Conversation;
+  }
+
+  async addMember(userId: string): Promise<void> {
+    const conversation = this.active;
+    if (!conversation || conversation.kind !== 'group' || !this.canManageGroup) return;
+
+    const member = await transport.addGroupMember(conversation.id, userId);
+    if (!this.members.some((item) => item.id === member.user.id)) {
+      this.members = [...this.members, toGroupMember(member)];
+    }
+    conversation.membersCount = Math.max(conversation.membersCount, this.members.length);
+  }
+
+  /** Удаление участника; удаление себя — выход из группы. */
+  async removeMember(userId: string): Promise<void> {
+    const conversation = this.active;
+    if (!conversation || conversation.kind !== 'group') return;
+
+    await transport.removeGroupMember(conversation.id, userId);
+
+    if (userId === this.myId()) {
+      this.membersOpen = false;
+      this.remove(conversation.id);
+      return;
+    }
+
+    this.members = this.members.filter((item) => item.id !== userId);
+    conversation.membersCount = Math.max(0, conversation.membersCount - 1);
+  }
+
+  /** Выйти из группы; owner получит `owner_cannot_leave` от сервера. */
+  async leaveGroup(): Promise<void> {
+    const conversation = this.active;
+    if (!conversation || conversation.kind !== 'group') return;
+    await this.removeMember(this.myId());
+  }
+
+  async renameGroup(title: string): Promise<void> {
+    const conversation = this.active;
+    if (!conversation || conversation.kind !== 'group' || !this.canManageGroup) return;
+
+    await transport.renameGroup(conversation.id, title);
+    conversation.title = title;
+    conversation.name = title;
+    conversation.initials = initialsOf(title);
+    conversation.deleteName = title;
+  }
+
+  /** `conversation.updated`: перезапрашиваем беседу и участников открытой группы. */
+  private async onConversationUpdated(id: string): Promise<void> {
+    try {
+      const dto = await transport.getConversation(id);
+      this.mergeOne(dto);
+    } catch (error) {
+      const failure = toAppError(error);
+      // Удалённый из группы сразу получает 404 — убираем беседу из списка.
+      if (failure.code === 'not_found') {
+        if (this.find(id)) this.remove(id);
+        return;
+      }
+      connection.noteError(error);
+      return;
+    }
+
+    if (this.activeId === id && this.membersOpen) await this.loadMembers(id);
   }
 }
 

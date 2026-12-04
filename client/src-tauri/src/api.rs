@@ -20,8 +20,8 @@ use serde_json::{Value, json};
 
 use crate::auth::AppError;
 use crate::model::{
-    Attachment, ContactCode, Conversation, CreatedInvite, InviteInfo, Items, Message, MessagePage,
-    PublicUserEnvelope, Session, UserPublic,
+    Attachment, ContactCode, Conversation, CreatedInvite, GroupMember, InviteInfo, Items, Message,
+    MessagePage, PublicUserEnvelope, Session, UserPublic,
 };
 
 /// Таймаут одного запроса: UI не должен ждать дольше.
@@ -148,8 +148,10 @@ impl Http {
         body: Option<Value>,
     ) -> Result<Value, AppError> {
         let url = format!("{}{}", client.base_url(), path);
-        let needs_csrf =
-            method == Method::POST || method == Method::PUT || method == Method::DELETE;
+        let needs_csrf = method == Method::POST
+            || method == Method::PATCH
+            || method == Method::PUT
+            || method == Method::DELETE;
         let mut request = self.http.request(method, url).query(query);
 
         if needs_csrf {
@@ -225,6 +227,16 @@ impl Http {
         Ok(())
     }
 
+    async fn patch_empty(
+        &self,
+        client: &Client,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(), AppError> {
+        self.send(client, Method::PATCH, path, &[], body).await?;
+        Ok(())
+    }
+
     // --- беседы -------------------------------------------------------------
 
     pub async fn conversations_list(&self, client: &Client) -> Result<Vec<Conversation>, AppError> {
@@ -234,8 +246,9 @@ impl Http {
             .items
             .into_iter()
             .map(|mut conversation| {
-                conversation.peer.avatar_url =
-                    absolute_avatar(&base, conversation.peer.avatar_url.take());
+                if let Some(peer) = conversation.peer.as_mut() {
+                    peer.avatar_url = absolute_avatar(&base, peer.avatar_url.take());
+                }
                 conversation
             })
             .collect();
@@ -275,9 +288,144 @@ impl Http {
             .post_json(client, "/api/v1/conversations", Some(body))
             .await?;
         let mut conversation = envelope.conversation;
-        conversation.peer.avatar_url =
-            absolute_avatar(client.base_url(), conversation.peer.avatar_url.take());
+        if let Some(peer) = conversation.peer.as_mut() {
+            peer.avatar_url = absolute_avatar(client.base_url(), peer.avatar_url.take());
+        }
         Ok(conversation)
+    }
+
+    /// `POST /api/v1/groups`: создатель становится owner.
+    pub async fn group_create(
+        &self,
+        client: &Client,
+        title: &str,
+        member_ids: &[String],
+    ) -> Result<Conversation, AppError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(AppError::validation("Введите название группы"));
+        }
+
+        if member_ids.is_empty() {
+            return Err(AppError::validation("Выберите хотя бы одного участника"));
+        }
+
+        #[derive(serde::Deserialize)]
+        struct ConversationEnvelope {
+            conversation: Conversation,
+        }
+
+        let envelope: ConversationEnvelope = self
+            .post_json(
+                client,
+                "/api/v1/groups",
+                Some(json!({ "title": title, "member_ids": member_ids })),
+            )
+            .await?;
+
+        Ok(envelope.conversation)
+    }
+
+    pub async fn conversation_get(
+        &self,
+        client: &Client,
+        conversation_id: &str,
+    ) -> Result<Conversation, AppError> {
+        #[derive(serde::Deserialize)]
+        struct ConversationEnvelope {
+            conversation: Conversation,
+        }
+
+        let path = format!(
+            "/api/v1/conversations/{}",
+            encode_segment(conversation_id)
+        );
+        let envelope: ConversationEnvelope = self.get_json(client, &path, &[]).await?;
+        let mut conversation = envelope.conversation;
+        if let Some(peer) = conversation.peer.as_mut() {
+            peer.avatar_url = absolute_avatar(client.base_url(), peer.avatar_url.take());
+        }
+        Ok(conversation)
+    }
+
+    pub async fn group_members(
+        &self,
+        client: &Client,
+        conversation_id: &str,
+    ) -> Result<Vec<GroupMember>, AppError> {
+        let path = format!(
+            "/api/v1/conversations/{}/members",
+            encode_segment(conversation_id)
+        );
+        let page: Items<GroupMember> = self.get_json(client, &path, &[]).await?;
+        let base = client.base_url().to_string();
+
+        Ok(page
+            .items
+            .into_iter()
+            .map(|mut member| {
+                member.user.avatar_url =
+                    absolute_avatar(&base, member.user.avatar_url.take());
+                member
+            })
+            .collect())
+    }
+
+    pub async fn group_member_add(
+        &self,
+        client: &Client,
+        conversation_id: &str,
+        user_id: &str,
+    ) -> Result<GroupMember, AppError> {
+        #[derive(serde::Deserialize)]
+        struct MemberEnvelope {
+            member: GroupMember,
+        }
+
+        let path = format!(
+            "/api/v1/conversations/{}/members",
+            encode_segment(conversation_id)
+        );
+        let envelope: MemberEnvelope = self
+            .post_json(client, &path, Some(json!({ "user_id": user_id })))
+            .await?;
+        let mut member = envelope.member;
+        member.user.avatar_url =
+            absolute_avatar(client.base_url(), member.user.avatar_url.take());
+        Ok(member)
+    }
+
+    pub async fn group_member_remove(
+        &self,
+        client: &Client,
+        conversation_id: &str,
+        user_id: &str,
+    ) -> Result<(), AppError> {
+        let path = format!(
+            "/api/v1/conversations/{}/members/{}",
+            encode_segment(conversation_id),
+            encode_segment(user_id)
+        );
+        self.delete_empty(client, &path).await
+    }
+
+    pub async fn group_rename(
+        &self,
+        client: &Client,
+        conversation_id: &str,
+        title: &str,
+    ) -> Result<(), AppError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(AppError::validation("Введите название группы"));
+        }
+
+        let path = format!(
+            "/api/v1/conversations/{}",
+            encode_segment(conversation_id)
+        );
+        self.patch_empty(client, &path, Some(json!({ "title": title })))
+            .await
     }
 
     async fn resolve_username(&self, client: &Client, query: &str) -> Result<UserPublic, AppError> {
@@ -318,7 +466,14 @@ impl Http {
             "/api/v1/conversations/{}/messages",
             encode_segment(conversation_id)
         );
-        self.get_json(client, &path, &query).await
+        let mut page: MessagePage = self.get_json(client, &path, &query).await?;
+        let base = client.base_url().to_string();
+        for message in &mut page.items {
+            if let Some(sender) = message.sender.as_mut() {
+                sender.avatar_url = absolute_avatar(&base, sender.avatar_url.take());
+            }
+        }
+        Ok(page)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -761,7 +916,7 @@ impl Http {
 }
 
 /// Относительный путь аватара → абсолютный по адресу сервера.
-fn absolute_avatar(base: &str, path: Option<String>) -> Option<String> {
+pub(crate) fn absolute_avatar(base: &str, path: Option<String>) -> Option<String> {
     path.map(|value| {
         if value.starts_with("http://") || value.starts_with("https://") {
             value

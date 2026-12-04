@@ -211,6 +211,17 @@ impl AppError {
         )
     }
 
+    /// Владелец группы не может выйти, пока в ней есть другие участники:
+    /// сначала нужно удалить их (передача владения в MVP не поддерживается).
+    pub fn owner_cannot_leave(request_id: RequestId) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "owner_cannot_leave",
+            "owner must remove other members before leaving",
+            request_id,
+        )
+    }
+
     pub fn account_disabled(request_id: RequestId) -> Self {
         Self::new(
             StatusCode::FORBIDDEN,

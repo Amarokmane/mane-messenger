@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-use crate::api::Http;
+use crate::api::{Http, absolute_avatar};
 use crate::auth;
 use crate::model::Message;
 use crate::store::{Cache, MAX_SEND_ATTEMPTS, now_ms};
@@ -360,13 +360,30 @@ async fn session(
 }
 
 async fn handle_frame(ctx: &Ctx<'_>, text: &str) -> Result<Action, End> {
-    let value: Value = match serde_json::from_str(text) {
+    let mut value: Value = match serde_json::from_str(text) {
         Ok(value) => value,
         Err(err) => {
             log::warn!("stream frame is not json: {err}");
             return Ok(Action::None);
         }
     };
+
+    // Аватар отправителя сервер отдаёт относительным путём: в webview
+    // он должен быть абсолютным, иначе не загрузится.
+    if let Some(sender) = value
+        .get_mut("message")
+        .and_then(|message| message.get_mut("sender"))
+    {
+        let avatar = sender
+            .get("avatar_url")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(url) = absolute_avatar(ctx.client.base_url(), avatar) {
+            sender["avatar_url"] = Value::String(url);
+        }
+    }
+    let text = value.to_string();
+    let text = text.as_str();
 
     // Дубли `message.new` не должны второй раз попадать в UI и кэш.
     if value.get("t").and_then(Value::as_str) == Some("message.new")
@@ -527,7 +544,10 @@ async fn catch_up(sink: &mut WsSink, ctx: &Ctx<'_>) -> Result<(), End> {
             for message in &page.items {
                 let fresh = mark_seen(ctx, &message.id);
                 if fresh
-                    && message.sender_id == conversation.peer.id
+                    && conversation
+                        .peer
+                        .as_ref()
+                        .is_some_and(|peer| message.sender_id == peer.id)
                     && let Err(err) =
                         ctx.cache
                             .queue_delivered(&message.id, &message.conversation_id, now_ms())

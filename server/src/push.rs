@@ -110,6 +110,10 @@ pub fn preview(kind: &str, body: &str, forwarded: bool) -> String {
         "image" => "Фото".to_string(),
         "video" => "Видео".to_string(),
         "file" => "Вложение".to_string(),
+        "event" => "Событие".to_string(),
+        "geo" => "Геоточка".to_string(),
+        "poll" => "Опрос".to_string(),
+        "contact" => "Контакт".to_string(),
         _ => body.chars().take(PAYLOAD_PREVIEW).collect(),
     }
 }
