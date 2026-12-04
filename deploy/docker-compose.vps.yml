@@ -5,7 +5,7 @@
 
 services:
   mm:
-    image: mm:0.2.0
+    image: mm:1.0.9
     container_name: mm
     restart: unless-stopped
     ports:
@@ -20,7 +20,7 @@ services:
       MM_STATIC_DIR: /app/static
       MM_PUBLIC_URL: ${MM_PUBLIC_URL}
       MM_ALLOWED_ORIGINS: ${MM_ALLOWED_ORIGINS}
-      MM_INVITE: ${MM_INVITE:-example-invite}
+      MM_INVITE: ${MM_INVITE:?MM_INVITE is required}
       MM_LOG: info
       MM_LOG_FORMAT: json
       MM_COOKIE_SECURE: ${MM_COOKIE_SECURE:-true}

@@ -132,6 +132,7 @@ export interface Transport {
     attachmentIds?: string[],
     replyToId?: string | null,
     forwardIds?: string[],
+    clientId?: string,
   ): Promise<MessageDto[]>;
   markRead(conversationId: string, upTo: string): Promise<void>;
   deleteConversation(conversationId: string): Promise<void>;
@@ -145,7 +146,6 @@ export interface Transport {
   attachmentPath(sha: string): Promise<string | null>;
   attachmentDownload(sha: string): Promise<unknown>;
   attachmentOpen(sha: string): Promise<unknown>;
-  attachmentSaveAs(sha: string, dest?: string | null): Promise<unknown>;
   attachmentSave(sha: string, name: string): Promise<string | null>;
   blobUrl(sha: string): string | Promise<string | null>;
   thumbUrl(sha: string): string | Promise<string | null>;
@@ -445,6 +445,7 @@ class TauriTransport implements Transport {
     attachmentIds: string[] = [],
     replyToId?: string | null,
     forwardIds: string[] = [],
+    clientId?: string,
   ): Promise<MessageDto[]> {
     const raw = await invoke<
       MessageDto[] | MessageDto | { message: MessageDto; messages?: MessageDto[] }
@@ -456,6 +457,8 @@ class TauriTransport implements Transport {
         attachmentIds,
         replyToId: replyToId ?? null,
         forwardIds,
+        // Rust-команда принимает client_id: повтор использует тот же ULID.
+        clientId: clientId ?? null,
       },
     );
     return unwrapMessages(raw);
@@ -552,11 +555,6 @@ class TauriTransport implements Transport {
 
   async attachmentOpen(sha: string): Promise<void> {
     await invoke<null>('attachment_open', { sha });
-  }
-
-  async attachmentSaveAs(sha: string, dest?: string | null): Promise<void> {
-    if (!dest) throw new Error('Укажите путь для сохранения');
-    await invoke<null>('attachment_save_as', { sha, dest });
   }
 
   async attachmentSave(sha: string, name: string): Promise<string | null> {

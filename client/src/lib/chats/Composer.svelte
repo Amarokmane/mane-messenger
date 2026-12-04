@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick } from 'svelte';
   import Icon from '../Icon.svelte';
+  import { drafts as draftStore, type DraftAttachment } from '../drafts.svelte';
   import type { Attachment } from '../types';
   import AttachmentGlyph from './AttachmentGlyph.svelte';
   import AttachmentProgress from './AttachmentProgress.svelte';
@@ -10,17 +11,28 @@
   import { replyText, type ReplyView } from './message-meta';
 
   let {
+    conversationId,
     onSend,
     onTyping,
     focusSignal = 0,
     reply = null,
     onCancelReply,
+    dropFiles = [],
+    dropSignal = 0,
   }: {
-    onSend: (text: string, attachments: Attachment[]) => void;
+    conversationId: string;
+    /** false — отправка не удалась, черновик остаётся на месте. */
+    onSend: (
+      text: string,
+      attachments: Attachment[],
+    ) => void | boolean | Promise<void | boolean>;
     onTyping?: () => void;
     focusSignal?: number;
     reply?: ReplyView | null;
     onCancelReply?: () => void;
+    /** Файлы, брошенные на область чата, а не на сам композер. */
+    dropFiles?: File[];
+    dropSignal?: number;
   } = $props();
 
   /** Пять строк по 20.3px + вертикальные отступы 12px. */
@@ -31,32 +43,21 @@
   /** Проводник — любой файл. */
   const FILE_ACCEPT = '*/*';
 
-  type DraftStatus = 'queued' | 'uploading' | 'ready' | 'failed';
+  type Draft = DraftAttachment;
 
-  interface Draft {
-    key: string;
-    /** null — готовое вложение из GIF: файла на диске нет. */
-    file: File | null;
-    /** Имя и размер дублируются: у GIF нет `File`. */
-    name: string;
-    size: number;
-    mime: string;
-    /** Локальный object URL только для картинок. */
-    preview: string | null;
-    status: DraftStatus;
-    /** 0…1, null — размер ещё неизвестен. */
-    progress: number | null;
-    attachment: Attachment | null;
-    error: string;
-  }
+  const initialDraft = draftStore.read(conversationId);
 
-  let value = $state('');
+  let value = $state(initialDraft.text);
   let field = $state<HTMLTextAreaElement | null>(null);
   let mediaPicker = $state<HTMLInputElement | null>(null);
   let filePicker = $state<HTMLInputElement | null>(null);
-  let drafts = $state<Draft[]>([]);
+  let drafts = $state<DraftAttachment[]>(initialDraft.items);
   let notice = $state('');
   let dragActive = $state(false);
+  let sending = $state(false);
+
+  let loadedConversation = conversationId;
+  let lastDropSignal = dropSignal;
 
   let pickerOpen = $state(false);
   let pickerTab = $state<'emoji' | 'gif'>('emoji');
@@ -65,7 +66,7 @@
   let pickerPos = $state({ left: 8, bottom: 80, width: 360, height: 440 });
 
   let keySeq = 0;
-  let queueBusy = false;
+  const pumping = new WeakSet<DraftAttachment[]>();
 
   const readyCount = $derived(drafts.filter((item) => item.status === 'ready').length);
   const failedCount = $derived(drafts.filter((item) => item.status === 'failed').length);
@@ -74,7 +75,7 @@
   );
 
   const canSend = $derived(
-    !uploading && (value.trim().length > 0 || readyCount > 0),
+    !sending && !uploading && (value.trim().length > 0 || readyCount > 0),
   );
 
   function grow(): void {
@@ -91,13 +92,13 @@
   }
 
   /** Очередь строго последовательная: один файл за раз, у каждого свой прогресс. */
-  async function pump(): Promise<void> {
-    if (queueBusy) return;
-    queueBusy = true;
+  async function pump(target: Draft[]): Promise<void> {
+    if (pumping.has(target)) return;
+    pumping.add(target);
 
     try {
       for (;;) {
-        const item = drafts.find((draft) => draft.status === 'queued');
+        const item = target.find((draft) => draft.status === 'queued');
         if (!item) break;
 
         item.status = 'uploading';
@@ -123,7 +124,7 @@
         }
       }
     } finally {
-      queueBusy = false;
+      pumping.delete(target);
     }
   }
 
@@ -160,13 +161,17 @@
     if (accepted.length === 0) return;
 
     drafts.push(...accepted);
-    void pump();
+    void pump(drafts);
   }
 
   /** GIF отправляется сразу по клику, без очереди и второй кнопки. */
-  function sendGifNow(attachment: Attachment): void {
+  async function sendGifNow(attachment: Attachment): Promise<void> {
     closePicker();
-    onSend('', [attachment]);
+    try {
+      await onSend('', [attachment]);
+    } catch {
+      // Неудачная отправка остаётся в ленте с кнопкой «Повторить».
+    }
     field?.focus();
   }
 
@@ -288,6 +293,7 @@
     dragActive = false;
     if (files.length === 0) return;
     event.preventDefault();
+    event.stopPropagation();
     addFiles(files);
   }
 
@@ -296,11 +302,12 @@
     item.status = 'queued';
     item.progress = null;
     item.error = '';
-    void pump();
+    void pump(drafts);
   }
 
   function remove(item: Draft): void {
     drafts = drafts.filter((draft) => draft.key !== item.key);
+    draftStore.remove(loadedConversation, item.key);
     releasePreview(item);
     if (drafts.length === 0) notice = '';
     field?.focus();
@@ -308,32 +315,60 @@
 
   function removeFailed(): void {
     for (const item of drafts) {
-      if (item.status === 'failed') releasePreview(item);
+      if (item.status === 'failed') {
+        releasePreview(item);
+        draftStore.remove(loadedConversation, item.key);
+      }
     }
     drafts = drafts.filter((item) => item.status !== 'failed');
     field?.focus();
   }
 
-  function submit(): void {
-    if (!canSend) return;
+  async function submit(): Promise<void> {
+    if (!canSend || sending) return;
 
-    const attachments = drafts
-      .filter((item) => item.status === 'ready' && item.attachment !== null)
-      .map((item) => item.attachment as Attachment);
+    const conversation = loadedConversation;
+    const sentText = value;
+    const outgoing = drafts.filter(
+      (item) => item.status === 'ready' && item.attachment !== null,
+    );
+    const attachments = outgoing.map((item) => item.attachment as Attachment);
 
-    onSend(value, attachments);
-    value = '';
+    sending = true;
+    let ok = true;
+    try {
+      const result = await onSend(sentText, attachments);
+      ok = result !== false;
+    } catch {
+      ok = false;
+    } finally {
+      sending = false;
+    }
 
-    for (const item of drafts) releasePreview(item);
-    drafts = [];
-    notice = '';
-    field?.focus();
+    if (!ok) return;
+
+    for (const item of outgoing) {
+      releasePreview(item);
+      draftStore.remove(conversation, item.key);
+    }
+
+    if (loadedConversation === conversation) {
+      drafts = drafts.filter(
+        (item) => !outgoing.some((sent) => sent.key === item.key),
+      );
+      if (value === sentText) value = '';
+      field?.focus();
+    }
+
+    if (draftStore.text(conversation) === sentText) {
+      draftStore.setText(conversation, '');
+    }
   }
 
   function onKeydown(event: KeyboardEvent): void {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
-      submit();
+      void submit();
     }
   }
 
@@ -347,6 +382,39 @@
   }
 
   $effect(() => {
+    const id = conversationId;
+    if (id === loadedConversation) return;
+
+    draftStore.setText(loadedConversation, value);
+    draftStore.setItems(loadedConversation, drafts);
+
+    const next = draftStore.read(id);
+    loadedConversation = id;
+    value = next.text;
+    drafts = next.items;
+    notice = '';
+    dragActive = false;
+    sending = false;
+    closePicker();
+    void tick().then(grow);
+  });
+
+  $effect(() => {
+    draftStore.setText(loadedConversation, value);
+  });
+
+  $effect(() => {
+    draftStore.setItems(loadedConversation, drafts);
+  });
+
+  /** Файлы, брошенные на ленту, композер забирает через сигнал. */
+  $effect(() => {
+    if (dropSignal === lastDropSignal) return;
+    lastDropSignal = dropSignal;
+    if (dropFiles.length > 0) addFiles(dropFiles);
+  });
+
+  $effect(() => {
     value;
     grow();
   });
@@ -356,7 +424,8 @@
   });
 
   onDestroy(() => {
-    for (const item of drafts) releasePreview(item);
+    draftStore.setText(loadedConversation, value);
+    draftStore.setItems(loadedConversation, drafts);
   });
 </script>
 

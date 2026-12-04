@@ -14,6 +14,9 @@ const KEYRING_ACCOUNT: &str = "mm_session";
 #[derive(Debug, Serialize)]
 pub struct AppError {
     pub error: ErrorBody,
+    /// HTTP-статус для классификации повторов. В UI не сериализуется.
+    #[serde(skip)]
+    pub http_status: Option<u16>,
 }
 
 /// Тело конверта ошибки.
@@ -32,7 +35,14 @@ impl AppError {
                 message: message.into(),
                 request_id: None,
             },
+            http_status: None,
         }
+    }
+
+    /// Дополняет ошибку HTTP-статусом.
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.http_status = Some(status);
+        self
     }
 
     pub fn validation(message: impl Into<String>) -> Self {
@@ -60,6 +70,7 @@ impl AppError {
                 message: message.into(),
                 request_id,
             },
+            http_status: None,
         }
     }
 
@@ -70,6 +81,12 @@ impl AppError {
 
     pub fn storage(message: impl Into<String>) -> Self {
         Self::new("local.storage", message)
+    }
+
+    /// Явная серверная 4xx, после которой повтор бессмысленен.
+    pub fn is_client_rejection(&self) -> bool {
+        matches!(self.http_status, Some(status) if (400..500).contains(&status))
+            && !matches!(self.http_status, Some(408 | 429))
     }
 
     fn keyring(err: keyring::Error) -> Self {
@@ -83,6 +100,7 @@ impl AppError {
                 message: error.message,
                 request_id: error.request_id,
             },
+            http_status: None,
         }
     }
 }
@@ -92,7 +110,7 @@ impl From<mm_api::Error> for AppError {
         match err {
             mm_api::Error::Api { error, .. } => Self::from_api(error),
             mm_api::Error::HttpStatus { status } => {
-                Self::new(status_code(status), format!("HTTP {status}"))
+                Self::new(status_code(status), format!("HTTP {status}")).with_status(status)
             }
             mm_api::Error::Network(_) => {
                 Self::new("local.network", "Не удалось соединиться с сервером")
@@ -114,6 +132,12 @@ fn status_code(status: u16) -> &'static str {
         429 => "rate_limited",
         _ => "internal",
     }
+}
+
+/// 403, после которого сессия действительно мертва. Остальные 403 —
+/// недостаток прав на конкретный запрос, токен сохраняем.
+pub fn is_account_blocked(code: &str) -> bool {
+    matches!(code, "account_disabled" | "account_deleted")
 }
 
 fn entry() -> Result<keyring::Entry, AppError> {
@@ -140,18 +164,6 @@ pub fn delete_token() -> Result<(), AppError> {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(err) => Err(AppError::keyring(err)),
     }
-}
-
-/// Сохраняет токен сессии в Credential Manager.
-#[tauri::command]
-pub async fn auth_save_token(token: String) -> Result<(), AppError> {
-    store_token(&token)
-}
-
-/// Читает токен сессии. `None` — записи нет, это не ошибка.
-#[tauri::command]
-pub async fn auth_load_token() -> Result<Option<String>, AppError> {
-    read_token()
 }
 
 /// Удаляет токен сессии.

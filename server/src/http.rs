@@ -159,15 +159,29 @@ where
 {
     type Rejection = AppError;
 
-    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(request: Request, _state: &S) -> Result<Self, Self::Rejection> {
         let request_id = request
             .extensions()
             .get::<RequestId>()
             .cloned()
             .unwrap_or_default();
 
-        let declared = request
-            .headers()
+        let (parts, body) = request.into_parts();
+        if parts
+            .headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                let essence = value.split(';').next().unwrap_or("").trim();
+                !essence.eq_ignore_ascii_case("application/json")
+                    && !essence.to_ascii_lowercase().ends_with("+json")
+            })
+        {
+            return Err(AppError::validation_failed(request_id));
+        }
+
+        let declared = parts
+            .headers
             .get(axum::http::header::CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<usize>().ok());
@@ -175,10 +189,15 @@ where
             return Err(AppError::payload_too_large(request_id));
         }
 
-        match Json::<T>::from_request(request, state).await {
-            Ok(Json(value)) => Ok(Self(value)),
-            Err(_) => Err(AppError::validation_failed(request_id)),
-        }
+        // Читаем тело с реальным лимитом: проверки Content-Length мало —
+        // chunked-запрос и заниженный заголовок иначе обходят ограничение.
+        let bytes = match axum::body::to_bytes(body, MAX_JSON_BODY).await {
+            Ok(bytes) if bytes.len() <= MAX_JSON_BODY => bytes,
+            _ => return Err(AppError::payload_too_large(request_id)),
+        };
+        serde_json::from_slice::<T>(&bytes)
+            .map(Self)
+            .map_err(|_| AppError::validation_failed(request_id))
     }
 }
 
@@ -422,9 +441,13 @@ async fn general_rate_limit(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|info| info.0);
     let ip = auth::client_ip(request.headers(), addr, state.config.trust_proxy);
+    // Ключ по cookie только для токена правильного формата: произвольная
+    // cookie иначе заводила бы новую запись лимитера на каждый запрос.
     let key = match auth::session_cookie_value(request.headers()) {
-        Some(token) => format!("s:{}", auth::sha256_hex(token)),
-        None => format!("ip:{ip}"),
+        Some(token) if auth::valid_session_token(token) => {
+            format!("s:{}", auth::sha256_hex(token))
+        }
+        _ => format!("ip:{ip}"),
     };
 
     if let Err(retry_after) = state.general_limiter.hit(&key) {

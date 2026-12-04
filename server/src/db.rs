@@ -65,6 +65,68 @@ pub async fn init(path: &Path) -> Result<SqlitePool, DbError> {
     Ok(pool)
 }
 
+/// Отдельное соединение без внешних ключей. Нужно для операций, которые
+/// намеренно оставляют висячие ссылки; в пул такое соединение не попадает.
+pub async fn open_without_foreign_keys(path: &Path) -> Result<sqlx::SqliteConnection, sqlx::Error> {
+    use sqlx::ConnectOptions;
+
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .busy_timeout(Duration::from_secs(5))
+        .foreign_keys(false)
+        .connect()
+        .await
+}
+
+/// Сколько записей удалила плановая очистка.
+#[derive(Debug, Default)]
+pub struct RetentionCounts {
+    pub sessions: u64,
+    pub invites: u64,
+    pub contact_codes: u64,
+    pub audit: u64,
+}
+
+/// Срок хранения audit_log.
+const AUDIT_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1000;
+
+/// Удаляет истёкшие сессии, приглашения и коды контактов, а также старый
+/// audit_log. Возвращает счётчики для лога.
+pub async fn retention_cleanup(
+    pool: &SqlitePool,
+    now: i64,
+) -> Result<RetentionCounts, sqlx::Error> {
+    let sessions = sqlx::query("DELETE FROM sessions WHERE expires_at <= ?")
+        .bind(now)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    let invites =
+        sqlx::query("DELETE FROM invites WHERE expires_at IS NOT NULL AND expires_at <= ?")
+            .bind(now)
+            .execute(pool)
+            .await?
+            .rows_affected();
+    let contact_codes = sqlx::query("DELETE FROM contact_codes WHERE expires_at <= ?")
+        .bind(now)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    let audit = sqlx::query("DELETE FROM audit_log WHERE at < ?")
+        .bind(now - AUDIT_RETENTION_MS)
+        .execute(pool)
+        .await?
+        .rows_affected();
+
+    Ok(RetentionCounts {
+        sessions,
+        invites,
+        contact_codes,
+        audit,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

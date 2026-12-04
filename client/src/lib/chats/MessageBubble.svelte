@@ -26,6 +26,8 @@
     onmenu,
     onselect,
     onjump,
+    onretry,
+    ondiscard,
   }: {
     message: Message;
     batch?: Message[];
@@ -42,6 +44,8 @@
     onmenu?: (messages: Message[], point: { x: number; y: number }) => void;
     onselect?: (messages: Message[]) => void;
     onjump?: (id: string) => void;
+    onretry?: (message: Message) => void;
+    ondiscard?: (message: Message) => void;
   } = $props();
 
   const items = $derived(batch.length > 0 ? batch : [message]);
@@ -59,6 +63,7 @@
   );
   const last = $derived(items[items.length - 1]);
   const hasMedia = $derived(albumCount > 0);
+  const failed = $derived(!multi && primary.status === 'failed');
   const showPeerName = $derived(!own && (hasMedia || firstInGroup));
   const initials = $derived.by(() => {
     if (peerInitials) return peerInitials;
@@ -195,6 +200,7 @@
   });
 </script>
 
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 <div
   class="row"
   class:own
@@ -202,6 +208,7 @@
   class:selected
   class:selectable={selectionMode}
   role={selectionMode ? 'button' : 'article'}
+  tabindex={selectionMode ? 0 : undefined}
   onkeydown={onkeydown}
   onpointerdown={onpointerdown}
   onpointermove={onpointermove}
@@ -350,6 +357,35 @@
         <MessageStatus status={primary.status} reason={primary.failReason ?? null} />
       {/if}
     </div>
+
+    {#if failed && (onretry || ondiscard)}
+      <div class="failed-actions">
+        {#if onretry}
+          <button
+            type="button"
+            class="failed-btn"
+            onclick={(event) => {
+              event.stopPropagation();
+              onretry(primary);
+            }}
+          >
+            Повторить
+          </button>
+        {/if}
+        {#if ondiscard}
+          <button
+            type="button"
+            class="failed-btn danger"
+            onclick={(event) => {
+              event.stopPropagation();
+              ondiscard(primary);
+            }}
+          >
+            Удалить
+          </button>
+        {/if}
+      </div>
+    {/if}
     </div>
   </div>
 
@@ -494,6 +530,30 @@
 
   .bubble.failed {
     border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  }
+
+  .failed-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 6px;
+  }
+
+  .failed-btn {
+    padding: 2px 0;
+    border: none;
+    background: none;
+    color: color-mix(in srgb, var(--accent) 82%, var(--text));
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .failed-btn.danger {
+    color: var(--danger);
+  }
+
+  .failed-btn:hover {
+    text-decoration: underline;
   }
 
   .bubble.deleted {

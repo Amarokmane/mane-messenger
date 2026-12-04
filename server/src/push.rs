@@ -6,6 +6,7 @@
 //! не нужен.
 
 use std::{
+    net::IpAddr,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -43,10 +44,14 @@ use crate::{
     auth::AuthUser,
     error::{AppError, RequestId},
     http::{ApiJson, AppState},
+    links,
 };
 
 const MAX_ENDPOINT: usize = 2048;
 const MAX_UA: usize = 200;
+/// Предел подписок на пользователя.
+const MAX_SUBSCRIPTIONS: i64 = 10;
+const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
 const PAYLOAD_PREVIEW: usize = 120;
 const RECORD_SIZE: u32 = 4096;
 const TTL_SECONDS: u32 = 86_400;
@@ -118,12 +123,12 @@ where
     members.into_iter().filter(|id| !is_online(id)).collect()
 }
 
-/// Служба отправки: подпись VAPID и общий HTTP-клиент.
+/// Служба отправки: подпись VAPID. HTTP-клиент создаётся на отправку с
+/// прибитым DNS-адресом, чтобы исключить rebinding.
 pub struct PushService {
     signing: SigningKey,
     public_key: String,
     subject: String,
-    client: reqwest::Client,
 }
 
 impl PushService {
@@ -165,18 +170,10 @@ impl PushService {
             return Err("MM_VAPID_PUBLIC_KEY and MM_VAPID_PRIVATE_KEY do not match".to_string());
         }
 
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
-            .user_agent("mm-server/push")
-            .build()
-            .map_err(|err| format!("cannot create push http client: {err}"))?;
-
         Ok(Some(Arc::new(Self {
             signing,
             public_key: public.to_string(),
             subject: subject.to_string(),
-            client,
         })))
     }
 
@@ -220,9 +217,42 @@ impl PushService {
             return Outcome::Removed;
         };
 
-        let response = self
-            .client
-            .post(&sub.endpoint)
+        // SSRF: проверяем endpoint и прибиваем проверенный IP к клиенту.
+        let Some(url) = validate_endpoint(&sub.endpoint) else {
+            return Outcome::Removed;
+        };
+        let Some(host) = url.host_str().map(str::to_string) else {
+            return Outcome::Removed;
+        };
+        let Some(port) = url.port_or_known_default() else {
+            return Outcome::Removed;
+        };
+        let addrs = match links::resolve_target(&host, port).await {
+            Ok(addrs) if !addrs.is_empty() => addrs,
+            _ => {
+                warn!("push endpoint rejected by SSRF policy");
+                return Outcome::Removed;
+            }
+        };
+        let Some(addr) = addrs.first().copied() else {
+            return Outcome::Removed;
+        };
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(PUSH_TIMEOUT)
+            .user_agent("mm-server/push");
+        if bare.parse::<IpAddr>().is_err() {
+            builder = builder.resolve(bare, addr);
+        }
+        let Ok(client) = builder.build() else {
+            return Outcome::Failed;
+        };
+
+        let response = client
+            .post(url)
             .header("Content-Encoding", "aes128gcm")
             .header("Content-Type", "application/octet-stream")
             .header("TTL", TTL_SECONDS.to_string())
@@ -382,8 +412,37 @@ async fn subscribe(
         return Err(AppError::push_unavailable(request_id.clone()));
     };
 
-    if !valid_endpoint(&request.endpoint) {
+    let Some(url) = validate_endpoint(&request.endpoint) else {
         return Err(AppError::validation_failed(request_id.clone()));
+    };
+    // DNS-проверка: приватный адрес отклоняем сразу; если хост временно не
+    // резолвится, оставляем подписку — отправка всё равно проверит адрес.
+    if let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) {
+        if matches!(
+            links::resolve_target(host, port).await,
+            Err(links::TargetError::Blocked)
+        ) {
+            return Err(AppError::validation_failed(request_id.clone()));
+        }
+    }
+    let existing: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM push_subscriptions WHERE user_id = ? AND endpoint = ?",
+    )
+    .bind(&auth.user.id)
+    .bind(&request.endpoint)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|err| db_error(err, request_id))?;
+    if existing == 0 {
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM push_subscriptions WHERE user_id = ?")
+                .bind(&auth.user.id)
+                .fetch_one(&state.pool)
+                .await
+                .map_err(|err| db_error(err, request_id))?;
+        if count >= MAX_SUBSCRIPTIONS {
+            return Err(AppError::validation_failed(request_id.clone()));
+        }
     }
     let p256dh = decode_b64(&request.p256dh)
         .filter(|bytes| bytes.len() == 65)
@@ -462,10 +521,30 @@ async fn test_push(State(state): State<AppState>, auth: AuthUser) -> Result<Stat
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn valid_endpoint(endpoint: &str) -> bool {
-    endpoint.len() <= MAX_ENDPOINT
-        && endpoint.starts_with("https://")
-        && reqwest::Url::parse(endpoint).is_ok()
+/// Синтаксическая проверка endpoint: только https, без учётных данных и
+/// заведомо служебных хостов. DNS-адреса проверяются отдельно.
+fn validate_endpoint(endpoint: &str) -> Option<reqwest::Url> {
+    if endpoint.len() > MAX_ENDPOINT {
+        return None;
+    }
+    let url = reqwest::Url::parse(endpoint).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    if links::is_localhost_name(host) {
+        return None;
+    }
+    if let Ok(ip) = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+    {
+        if links::is_blocked_ip(&ip) {
+            return None;
+        }
+    }
+    Some(url)
 }
 
 fn db_error(err: sqlx::Error, request_id: &RequestId) -> AppError {
@@ -637,6 +716,30 @@ mod tests {
         let members = vec!["a".to_string(), "b".to_string(), "c".to_string()];
         let selected = offline_recipients(members, |id| id == "b");
         assert_eq!(selected, vec!["a".to_string(), "c".to_string()]);
+    }
+
+    #[test]
+    fn endpoint_rejects_insecure_and_private_hosts() {
+        for bad in [
+            "http://push.example.com/send/1",
+            "https://127.0.0.1/send/1",
+            "https://10.0.0.1/send/1",
+            "https://172.16.0.1/send/1",
+            "https://192.168.1.1/send/1",
+            "https://169.254.1.1/send/1",
+            "https://192.0.2.1/send/1",
+            "https://198.51.100.1/send/1",
+            "https://203.0.113.1/send/1",
+            "https://[2001:db8::1]/send/1",
+            "https://[::1]/send/1",
+            "https://localhost/send/1",
+            "https://app.localhost/send/1",
+            "https://user:pass@push.example.com/send/1",
+        ] {
+            assert!(validate_endpoint(bad).is_none(), "endpoint: {bad}");
+        }
+        assert!(validate_endpoint("https://push.example.com/send/1").is_some());
+        assert!(validate_endpoint("https://push.example.com:8443/send/1").is_some());
     }
 
     #[test]

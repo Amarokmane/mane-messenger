@@ -11,7 +11,6 @@
   let loading = $state(true);
   let applying = $state(false);
   let loadError = $state('');
-  let cacheSize = $state('12,4 МБ');
   let copied = $state(false);
   let note = $state('');
   let noteDanger = $state(false);
@@ -74,12 +73,6 @@
     }
   }
 
-  function resetCache(): void {
-    cacheSize = '0 Б';
-    note = 'Кэш очищен (мок)';
-    noteDanger = false;
-  }
-
   async function logout(): Promise<void> {
     layout.closeDevMenu();
     await auth.logout();
@@ -135,10 +128,6 @@
           {loading ? 'Проверка…' : connected ? 'Подключено' : 'Нет соединения'}
         </dd>
       </div>
-      <div class="fact">
-        <dt>Размер кэша</dt>
-        <dd class="num">{cacheSize}</dd>
-      </div>
     </dl>
 
     <div class="actions">
@@ -153,7 +142,6 @@
       <button type="button" class="btn" disabled={!serverUrl} onclick={copyAddress}>
         {copied ? 'Скопировано' : 'Копировать адрес'}
       </button>
-      <button type="button" class="btn" onclick={resetCache}>Сбросить кэш</button>
       <button type="button" class="btn danger" onclick={logout}>Выход из аккаунта</button>
     </div>
 

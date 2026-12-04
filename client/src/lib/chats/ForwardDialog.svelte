@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import type { Conversation } from '../types';
   import Avatar from '../Avatar.svelte';
 
@@ -15,10 +16,70 @@
     onpick: (conversationId: string) => void;
     onclose: () => void;
   } = $props();
+
+  let dialog = $state<HTMLDivElement | null>(null);
+
+  $effect(() => {
+    const node = dialog;
+    if (!node) return;
+    const root: HTMLElement = node;
+
+    const previous =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    function onKeydown(event: KeyboardEvent): void {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onclose();
+        return;
+      }
+
+      if (event.key !== 'Tab') return;
+      const items = Array.from(
+        root.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+      if (items.length === 0) {
+        event.preventDefault();
+        return;
+      }
+
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+
+      if (event.shiftKey && (active === first || !root.contains(active))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || !root.contains(active))) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+
+    root.addEventListener('keydown', onKeydown);
+    void tick().then(() => {
+      node.querySelector<HTMLElement>('button:not([disabled])')?.focus();
+    });
+
+    return () => {
+      root.removeEventListener('keydown', onKeydown);
+      if (previous?.isConnected) previous.focus();
+      else document.querySelector<HTMLElement>('.composer textarea')?.focus();
+    };
+  });
 </script>
 
 <div class="overlay">
-  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="forward-title">
+  <div
+    bind:this={dialog}
+    class="dialog"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="forward-title"
+  >
     <h2 id="forward-title">Переслать</h2>
 
     {#if conversations.length === 0}

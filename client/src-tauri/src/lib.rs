@@ -9,13 +9,16 @@ mod store;
 mod stream;
 mod tray;
 
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let settings = settings::load();
     let client = mm_api::Client::new(settings.server_url.clone());
+
+    // Недокачанные хвосты прошлых запусков не должны занимать место.
+    files::cleanup_parts();
 
     tauri::Builder::default()
         // Обязан быть первым: второй экземпляр поднимает окно первого и выходит.
@@ -31,8 +34,6 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(commands::AppState::new(client, settings))
         .invoke_handler(tauri::generate_handler![
-            auth::auth_save_token,
-            auth::auth_load_token,
             auth::auth_clear_token,
             commands::auth_config,
             commands::auth_login,
@@ -71,7 +72,6 @@ pub fn run() {
             files::attachment_download,
             files::attachment_thumb,
             files::attachment_open,
-            files::attachment_save_as,
             files::attachment_save_dialog,
             commands::users_search,
             commands::contact_code_create,
@@ -104,6 +104,13 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;
+            }
+
+            // Пути из drag&drop запоминаем: attachment_upload примет только их.
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                window
+                    .state::<commands::AppState>()
+                    .allow_dropped_paths(paths.clone());
             }
 
             // Крестик скрывает окно в трей; процесс и соединение продолжают жить.

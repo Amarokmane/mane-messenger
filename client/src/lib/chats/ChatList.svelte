@@ -296,6 +296,18 @@
   <div class="rows scroll-area" onscroll={closeMenus}>
     {#if chats.loading && chats.conversations.length === 0}
       <p class="folder-empty">Загрузка…</p>
+    {:else if chats.conversations.length === 0 && chats.error}
+      <div class="list-empty">
+        <p class="empty-title">Не удалось загрузить чаты</p>
+        <p class="empty-text">{chats.error.message}</p>
+        <button
+          type="button"
+          class="empty-add"
+          onclick={() => void chats.loadConversations()}
+        >
+          Повторить
+        </button>
+      </div>
     {:else if chats.conversations.length === 0}
       <div class="list-empty">
         <p class="empty-title">Пока нет чатов</p>

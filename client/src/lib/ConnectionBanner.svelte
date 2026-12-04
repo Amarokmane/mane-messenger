@@ -22,7 +22,7 @@
     <span class="dot" aria-hidden="true"></span>
     <span class="text">{text}</span>
     {#if connection.state === 'offline'}
-      <span class="note">Отправка продолжится после подключения</span>
+      <span class="note">Отправка недоступна без соединения</span>
       <button type="button" class="retry" onclick={() => void chats.retry()}>
         Повторить
       </button>

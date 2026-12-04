@@ -166,7 +166,7 @@ async fn preview(
 }
 
 /// Почему не удалось получить страницу.
-enum TargetError {
+pub(crate) enum TargetError {
     /// Адрес запрещён политикой SSRF.
     Blocked,
     /// Сеть, статус, тип содержимого и т.п.
@@ -286,7 +286,7 @@ async fn read_body(mut response: reqwest::Response) -> Result<String, TargetErro
 
 /// Проверяет URL и резолвит хост; запрещает loopback, приватные и прочие
 /// служебные адреса (SSRF).
-async fn resolve_target(host: &str, port: u16) -> Result<Vec<SocketAddr>, TargetError> {
+pub(crate) async fn resolve_target(host: &str, port: u16) -> Result<Vec<SocketAddr>, TargetError> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
 
     if is_localhost_name(bare) {
@@ -313,13 +313,13 @@ async fn resolve_target(host: &str, port: u16) -> Result<Vec<SocketAddr>, Target
     Ok(addrs)
 }
 
-fn is_localhost_name(host: &str) -> bool {
+pub(crate) fn is_localhost_name(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     host == "localhost" || host.ends_with(".localhost")
 }
 
 /// Запрещённые адреса: loopback, приватные, link-local, multicast, broadcast.
-fn is_blocked_ip(ip: &IpAddr) -> bool {
+pub(crate) fn is_blocked_ip(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_v4(v4),
         IpAddr::V6(v6) => is_blocked_v6(v6),
@@ -337,6 +337,14 @@ fn is_blocked_v4(ip: &Ipv4Addr) -> bool {
         || ip.octets()[0] == 0
         // 100.64.0.0/10 — CGNAT.
         || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
+        // 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 — документация.
+        || (ip.octets()[0] == 192 && ip.octets()[1] == 0 && ip.octets()[2] == 2)
+        || (ip.octets()[0] == 198 && ip.octets()[1] == 51 && ip.octets()[2] == 100)
+        || (ip.octets()[0] == 203 && ip.octets()[1] == 0 && ip.octets()[2] == 113)
+        // 198.18.0.0/15 — бенчмарки.
+        || (ip.octets()[0] == 198 && (ip.octets()[1] == 18 || ip.octets()[1] == 19))
+        // 240.0.0.0/4 — зарезервировано.
+        || ip.octets()[0] >= 240
 }
 
 fn is_blocked_v6(ip: &Ipv6Addr) -> bool {
@@ -348,7 +356,10 @@ fn is_blocked_v6(ip: &Ipv6Addr) -> bool {
     }
     let segments = ip.segments();
     // fc00::/7 — unique local, fe80::/10 — link local.
-    (segments[0] & 0xfe00) == 0xfc00 || (segments[0] & 0xffc0) == 0xfe80
+    (segments[0] & 0xfe00) == 0xfc00
+        || (segments[0] & 0xffc0) == 0xfe80
+        // 2001:db8::/32 — документация.
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
 }
 
 /// Извлекает OpenGraph/Twitter/`<title>` из HTML.

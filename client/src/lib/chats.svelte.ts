@@ -1,4 +1,4 @@
-import type { ConversationDto, MessageDto, StreamEvent } from './api-types';
+import type { ConnectionState, ConversationDto, MessageDto, StreamEvent } from './api-types';
 import { auth } from './auth.svelte';
 import {
   albumOf,
@@ -31,7 +31,31 @@ const PREFETCH_PAGES = 20;
 const TYPING_MS = 3000;
 /** Не чаще одного `typing` в 2 с на беседу. */
 const TYPING_THROTTLE_MS = 2000;
+/** Один POST `/read` на беседу за это окно, отправляется максимальный id. */
+const READ_DEBOUNCE_MS = 500;
 const DELETED_PREVIEW = 'Сообщение удалено';
+const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+
+/** ULID для `client_id`: тот же формат, что у сервера и браузерного транспорта. */
+function newClientId(): string {
+  let time = Date.now();
+  let stamp = '';
+
+  for (let index = 0; index < 10; index += 1) {
+    stamp = CROCKFORD[time % 32] + stamp;
+    time = Math.floor(time / 32);
+  }
+
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+
+  let random = '';
+  for (let index = 0; index < 16; index += 1) {
+    random += CROCKFORD[bytes[index] % 32];
+  }
+
+  return stamp + random;
+}
 
 interface StoredChatMeta {
   folderId: string | null;
@@ -124,18 +148,31 @@ function toMessage(message: MessageDto, myId: string): Message {
   } as Message;
 }
 
+/** Подпись без текста: одно вложение — «Фото»/«Видео»/«Файл». */
+function attachmentPreview(attachments: Attachment[]): string {
+  if (attachments.length === 0) return '';
+  if (attachments.length === 1) {
+    const attachment = attachments[0];
+    if (attachment.expired) return 'Файл больше не хранится';
+    if (attachment.kind === 'image') return 'Фото';
+    if (attachment.kind === 'video') return 'Видео';
+    return 'Файл';
+  }
+  return attachmentsLabel(attachments);
+}
+
 function previewOf(message: MessageDto): string {
   if (message.deleted === true || message.deleted_at != null) return DELETED_PREVIEW;
 
   const body = message.body ?? '';
   if (body) return body;
 
-  return attachmentsLabel(attachmentsOf(message));
+  return attachmentPreview(attachmentsOf(message));
 }
 
 function messagePreview(message: Message): string {
   if (message.deleted) return DELETED_PREVIEW;
-  return message.text || attachmentsLabel(albumOf(message));
+  return message.text || attachmentPreview(albumOf(message));
 }
 
 /** Ответ транспорта может быть DTO (snake_case) или уже готовым `Message`. */
@@ -149,6 +186,43 @@ function sortMessages(messages: Message[]): Message[] {  const real = messages.f
   real.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   pending.sort((a, b) => a.sentAt - b.sentAt);
   return [...real, ...pending];
+}
+
+/**
+ * Слить пришедшую страницу с уже показанными сообщениями по id.
+ * Существующие записи главнее: `message.new`, локальный статус и удаление
+ * не должны откатываться к более старому снимку страницы.
+ */
+function mergeMessages(existing: Message[], incoming: Message[]): Message[] {
+  const byId = new Map<string, Message>();
+
+  for (const message of incoming) byId.set(message.id, message);
+
+  for (const message of existing) {
+    const previous = byId.get(message.id);
+    if (!previous) {
+      byId.set(message.id, message);
+      continue;
+    }
+
+    // Существующая запись главнее по тексту/локальному состоянию, но статус
+    // не откатываем, а удаление и очистку вложений применяем из любого источника.
+    const merged: Message = { ...previous, ...message };
+    const previousRank = STATUS_RANK[previous.status ?? 'sent'];
+    const incomingRank = STATUS_RANK[merged.status ?? 'sent'];
+    if (previousRank > incomingRank) merged.status = previous.status;
+
+    if (previous.deleted || message.deleted) {
+      merged.deleted = true;
+      merged.text = '';
+      merged.attachments = [];
+      merged.attachment = null;
+    }
+
+    byId.set(message.id, merged);
+  }
+
+  return sortMessages([...byId.values()]);
 }
 
 function toConversation(dto: ConversationDto, myId: string): Conversation {
@@ -210,6 +284,16 @@ class ChatsStore {
   private refreshing: Promise<void> | null = null;
   private prefetching = new Set<string>();
   private lastTypingAt = new Map<string, number>();
+  /** Беседы, где после реконнекта нужна догрузка при следующем открытии. */
+  private needsRefresh = new Set<string>();
+  private readTimers = new Map<string, number>();
+  private readQueue = new Map<string, string>();
+  /** Данные неудачной отправки для повторной попытки с тем же `client_id`. */
+  private pendingSends = new Map<
+    string,
+    { conversationId: string; body: string; attachmentIds: string[]; replyId: string | null }
+  >();
+  private lastState: ConnectionState = 'disconnected';
 
   constructor() {
     this.restore();
@@ -286,7 +370,20 @@ class ChatsStore {
     this.started = true;
 
     this.unsubEvent = transport.onEvent((event) => this.handleEvent(event));
-    this.unsubState = transport.onState((state) => connection.fromCore(state));
+    this.unsubState = transport.onState((state) => {
+      const previous = this.lastState;
+      this.lastState = state;
+      connection.fromCore(state);
+
+      // Первый online при старте уже покрыт загрузкой; догоняем только после разрыва.
+      if (
+        state === 'online' &&
+        previous !== 'connecting' &&
+        (previous === 'reconnecting' || previous === 'offline' || previous === 'disconnected')
+      ) {
+        this.onReconnected(null);
+      }
+    });
     connection.start();
 
     try {
@@ -308,6 +405,12 @@ class ChatsStore {
     this.unsubState?.();
     this.unsubEvent = null;
     this.unsubState = null;
+    this.lastState = 'disconnected';
+    this.needsRefresh.clear();
+    for (const timer of this.readTimers.values()) window.clearTimeout(timer);
+    this.readTimers.clear();
+    this.readQueue.clear();
+    this.pendingSends.clear();
     this.conversations = [];
     this.activeId = null;
     this.replyTo = null;
@@ -346,7 +449,8 @@ class ChatsStore {
       const items = await transport.listConversations();
       this.merge(items);
     } catch (error) {
-      if (!silent) this.error = toAppError(error);
+      // Список не очищаем: показываем последнее известное и оставляем ошибку в `error`.
+      this.error = toAppError(error);
       connection.noteError(error);
     } finally {
       if (!silent) this.loading = false;
@@ -380,25 +484,28 @@ class ChatsStore {
 
   async ensureLoaded(id: string): Promise<void> {
     const conversation = this.find(id);
-    if (!conversation || conversation.loaded || conversation.loading) return;
+    if (!conversation) return;
+
+    // После реконнекта список мог отстать: догружаем перед показом.
+    if (conversation.loaded) {
+      if (this.needsRefresh.delete(id)) await this.refreshConversation(id);
+      return;
+    }
+    if (conversation.loading) return;
 
     conversation.loading = true;
 
     try {
       const page = await transport.pageMessages(id, { limit: PAGE_SIZE });
       const myId = this.myId();
-      conversation.messages = sortMessages(
-        page.items.map((message) => toMessage(message, myId)),
-      );
+      const incoming = page.items.map((message) => toMessage(message, myId));
+      // Не заменяем массив: `message.new`, пришедшие за время запроса, должны остаться.
+      conversation.messages = mergeMessages(conversation.messages, incoming);
       conversation.hasMore = page.has_more;
-      conversation.oldestId = page.items[0]?.id ?? null;
+      conversation.oldestId =
+        conversation.messages.find((message) => !isPending(message))?.id ?? null;
       conversation.loaded = true;
-
-      const last = conversation.messages[conversation.messages.length - 1];
-      if (last) {
-        conversation.preview = last.text;
-        conversation.updatedAt = Math.max(conversation.updatedAt, last.sentAt);
-      }
+      this.updateTail(conversation);
     } catch (error) {
       this.error = toAppError(error);
       connection.noteError(error);
@@ -407,6 +514,65 @@ class ChatsStore {
     }
 
     void this.prefetchHistory(id);
+  }
+
+  /**
+   * Догрузить историю, пока не найдено сообщение (переход к цитате).
+   * `false` — сообщение не найдено или история кончилась.
+   */
+  async ensureLoadedUntil(conversationId: string, messageId: string): Promise<boolean> {
+    const conversation = this.find(conversationId);
+    if (!conversation) return false;
+
+    await this.ensureLoaded(conversationId);
+
+    // Фоновая догрузка может уже содержать нужное сообщение — вливаем её.
+    if (conversation.prefetched.length > 0) {
+      conversation.messages = mergeMessages(conversation.messages, conversation.prefetched);
+      conversation.prefetched = [];
+      this.updateOldest(conversation);
+    }
+
+    if (conversation.messages.some((message) => message.id === messageId)) return true;
+
+    // Предохранитель от сервера, который всегда отвечает `has_more`.
+    let guard = 0;
+
+    while (conversation.hasMore && guard < 200) {
+      guard += 1;
+      const before = conversation.oldestId;
+      if (!before) break;
+
+      try {
+        const page = await transport.pageMessages(conversationId, {
+          before,
+          limit: PAGE_SIZE,
+        });
+        const myId = this.myId();
+        const previous = conversation.messages;
+        const seen = new Set(previous.map((message) => message.id));
+        const older = page.items
+          .filter((message) => !seen.has(message.id))
+          .map((message) => toMessage(message, myId));
+
+        conversation.messages = mergeMessages(previous, older);
+        if (older.length > 0) {
+          conversation.oldestId = older[0].id;
+        }
+        conversation.hasMore = page.has_more;
+
+        if (conversation.messages.some((message) => message.id === messageId)) {
+          return true;
+        }
+        // Сервер повторил уже известную страницу — дальше не продвинемся.
+        if (older.length === 0 || page.items.length === 0) break;
+      } catch (error) {
+        connection.noteError(error);
+        return false;
+      }
+    }
+
+    return conversation.messages.some((message) => message.id === messageId);
   }
 
   /**
@@ -515,11 +681,28 @@ class ChatsStore {
 
     conversation.lastReadUpTo = last.id;
 
-    try {
-      await transport.markRead(id, last.id);
-    } catch (error) {
+    // В окне 500 мс шлём один POST, но максимальный прочитанный id.
+    const queued = this.readQueue.get(id);
+    if (!queued || last.id > queued) this.readQueue.set(id, last.id);
+    if (this.readTimers.has(id)) return;
+
+    this.readTimers.set(
+      id,
+      window.setTimeout(() => this.flushRead(id), READ_DEBOUNCE_MS),
+    );
+  }
+
+  private flushRead(id: string): void {
+    this.readTimers.delete(id);
+    const upTo = this.readQueue.get(id);
+    this.readQueue.delete(id);
+    if (!upTo) return;
+
+    void transport.markRead(id, upTo).catch((error) => {
+      const conversation = this.find(id);
+      if (conversation?.lastReadUpTo === upTo) conversation.lastReadUpTo = null;
       connection.noteError(error);
-    }
+    });
   }
 
   /** `typing` в поток: не чаще одного кадра в 2 с на беседу. */
@@ -551,18 +734,14 @@ class ChatsStore {
     if (scope === 'all') {
       message.deleted = true;
       message.text = '';
+      message.attachments = [];
+      message.attachment = null;
     } else {
       conversation.messages = conversation.messages.filter((item) => item.id !== id);
     }
 
     const last = conversation.messages[conversation.messages.length - 1];
-    if (last) {
-      conversation.preview = last.deleted
-        ? DELETED_PREVIEW
-        : last.text || attachmentsLabel(albumOf(last));
-    } else {
-      conversation.preview = '';
-    }
+    conversation.preview = last ? messagePreview(last) : '';
   }
 
   /**
@@ -575,7 +754,7 @@ class ChatsStore {
     const files = attachments.filter(Boolean);
     if (!conversation || (!body && files.length === 0)) return;
 
-    const preview = body || attachmentsLabel(files);
+    const preview = body || attachmentPreview(files);
 
     this.pendingSeq += 1;
     const pending: Message = {
@@ -584,13 +763,14 @@ class ChatsStore {
       sentAt: Date.now(),
       own: true,
       status: 'sending',
+      clientId: newClientId(),
       attachment: files[0] ?? null,
       attachments: files,
     } as Message;
 
     conversation.messages.push(pending);
     conversation.preview = preview;
-    conversation.updatedAt = pending.sentAt;
+    conversation.updatedAt = Math.max(conversation.updatedAt, pending.sentAt);
     this.sort();
 
     const replyId =
@@ -600,27 +780,107 @@ class ChatsStore {
         ? this.replyTo.message.id
         : null;
 
+    const payload = {
+      conversationId: conversation.id,
+      body,
+      attachmentIds: files.map((item) => item.id),
+      replyId,
+    };
+    this.pendingSends.set(pending.id, payload);
+
+    await this.deliverPending(conversation, pending, payload);
+  }
+
+  /** Повторить неудачную отправку с тем же `client_id`: сервер не создаст дубль. */
+  async retryPending(localId: string): Promise<void> {
+    const found = this.findPending(localId);
+    if (!found) return;
+
+    const { conversation, message } = found;
+    if (message.status === 'sending') return;
+
+    const payload = this.pendingSends.get(localId) ?? {
+      conversationId: conversation.id,
+      body: message.text,
+      attachmentIds: albumOf(message).map((item) => item.id),
+      replyId: null,
+    };
+
+    if (!message.clientId) message.clientId = newClientId();
+    message.status = 'sending';
+    message.failReason = null;
+    this.pendingSends.set(localId, payload);
+    conversation.updatedAt = Math.max(conversation.updatedAt, message.sentAt);
+    this.sort();
+
+    await this.deliverPending(conversation, message, payload);
+  }
+
+  /** Убрать неудачное сообщение из ленты (текст хранится в pending до вызова). */
+  discardPending(localId: string): void {
+    const found = this.findPending(localId);
+    if (!found) return;
+
+    const { conversation } = found;
+    conversation.messages = conversation.messages.filter(
+      (message) => message.id !== localId,
+    );
+    this.pendingSends.delete(localId);
+
+    const last = conversation.messages[conversation.messages.length - 1];
+    conversation.preview = last ? messagePreview(last) : '';
+  }
+
+  private async deliverPending(
+    conversation: Conversation,
+    pending: Message,
+    payload: {
+      conversationId: string;
+      body: string;
+      attachmentIds: string[];
+      replyId: string | null;
+    },
+  ): Promise<void> {
     try {
       const sent = await sendWithAttachments(
         conversation.id,
-        body,
-        files.map((item) => item.id),
-        replyId,
+        payload.body,
+        payload.attachmentIds,
+        payload.replyId,
+        [],
+        pending.clientId,
       );
       conversation.messages = conversation.messages.filter(
         (message) => message.id !== pending.id,
       );
+      this.pendingSends.delete(pending.id);
       for (const dto of sent) this.upsert(conversation, toSent(dto, this.myId()));
       if (this.replyTo?.conversationId === conversation.id) this.replyTo = null;
     } catch (error) {
+      // Текст и вложения остаются в pending: UI покажет «повторить».
       const failed = conversation.messages.find((message) => message.id === pending.id);
       const failure = toAppError(error);
       if (failed) {
         failed.status = 'failed';
         failed.failReason = failure.message;
+        failed.text = payload.body;
+        failed.attachments = pending.attachments;
+        failed.attachment = pending.attachment ?? null;
       }
       connection.noteError(error);
     }
+  }
+
+  private findPending(
+    localId: string,
+  ): { conversation: Conversation; message: Message } | null {
+    for (const conversation of this.conversations) {
+      const message = conversation.messages.find(
+        (item) => item.id === localId && isPending(item),
+      );
+      if (message) return { conversation, message };
+    }
+    return null;
   }
 
   /**
@@ -699,6 +959,60 @@ class ChatsStore {
     this.sort();
   }
 
+  /** Превью и `updatedAt` по последнему сообщению; меньшим временем не перезаписываем. */
+  private updateTail(conversation: Conversation): void {
+    const last = conversation.messages[conversation.messages.length - 1];
+    if (!last) return;
+
+    conversation.preview = messagePreview(last);
+    conversation.updatedAt = Math.max(conversation.updatedAt, last.sentAt);
+  }
+
+  private updateOldest(conversation: Conversation): void {
+    const oldest = conversation.messages.find((message) => !isPending(message));
+    conversation.oldestId = oldest?.id ?? null;
+  }
+
+  /** После реконнекта/`hello`: активную беседу догоняем сразу, остальные — при открытии. */
+  private onReconnected(lastSeenId: string | null): void {
+    for (const conversation of this.conversations) {
+      this.needsRefresh.add(conversation.id);
+    }
+
+    const activeId = this.activeId;
+    if (!activeId) return;
+
+    this.needsRefresh.delete(activeId);
+    void this.refreshConversation(activeId, lastSeenId);
+  }
+
+  /** Последняя страница (или всё после `after`) без дублей и без стирания pending. */
+  private async refreshConversation(
+    id: string,
+    after: string | null = null,
+  ): Promise<void> {
+    const conversation = this.find(id);
+    if (!conversation || !conversation.loaded) return;
+
+    try {
+      const page = await transport.pageMessages(
+        id,
+        after ? { after, limit: PAGE_SIZE } : { limit: PAGE_SIZE },
+      );
+      const myId = this.myId();
+      conversation.messages = mergeMessages(
+        conversation.messages,
+        page.items.map((message) => toMessage(message, myId)),
+      );
+      conversation.loaded = true;
+      this.updateTail(conversation);
+    } catch (error) {
+      // Не теряем пометку: следующее открытие попробует снова.
+      this.needsRefresh.add(id);
+      connection.noteError(error);
+    }
+  }
+
   private applyDto(conversation: Conversation, dto: ConversationDto): void {
     const name = dto.peer.display_name || dto.peer.email;
 
@@ -713,7 +1027,8 @@ class ChatsStore {
     conversation.deleteName = name;
     conversation.peerDeleted = dto.peer.deleted_at != null;
     conversation.memberSince = dto.peer.created_at;
-    conversation.updatedAt = dto.updated_at;
+    // Локальное время могло уйти вперёд после отправки — меньшим не перезаписываем.
+    conversation.updatedAt = Math.max(conversation.updatedAt, dto.updated_at);
 
     if (conversation.id !== this.activeId) {
       conversation.unread = dto.unread;
@@ -761,6 +1076,10 @@ class ChatsStore {
       case 'typing':
         this.onTyping(event.conversation_id, event.user_id);
         break;
+      case 'hello':
+        // Сервер подтвердил соединение: догоняем пропущенное.
+        this.onReconnected(event.last_seen_id ?? null);
+        break;
       default:
         break;
     }
@@ -788,9 +1107,13 @@ class ChatsStore {
     this.upsert(conversation, message);
 
     if (message.own) {
+      const clientId = dto.client_id;
       const sentIds = new Set(albumOf(message).map((item) => item.id));
       conversation.messages = conversation.messages.filter((item) => {
         if (!isPending(item)) return true;
+        // Основной путь: pending и `message.new` связаны одним `client_id`.
+        if (clientId && item.clientId) return item.clientId !== clientId;
+        // Старые/чужие pending без client_id — прежняя эвристика.
         if (sentIds.size > 0) return !albumOf(item).some((attachment) => sentIds.has(attachment.id));
         return item.text !== message.text;
       });
@@ -863,7 +1186,7 @@ class ChatsStore {
     for (const conversation of this.conversations) {
       if (conversation.peerId !== userId) continue;
       conversation.online = online;
-      if (!online) conversation.lastSeen = Date.now();
+      // Время последнего входа приходит в DTO (обновление списка), не выдумываем его.
     }
   }
 

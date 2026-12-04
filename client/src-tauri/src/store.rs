@@ -136,14 +136,24 @@ impl Cache {
             })?;
         }
 
-        let conn = Connection::open(path)
-            .map_err(|err| AppError::storage(format!("Не удалось открыть кэш: {err}")))?;
+        // Ошибку открытия (занятый файл, нет прав) не считаем порчей и не
+        // трогаем базу. Восстановление — только для схемы/миграций.
+        let conn = open_connection(path)?;
 
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(|err| AppError::storage(err.to_string()))?;
-        conn.execute_batch(SCHEMA)
-            .map_err(|err| AppError::storage(format!("Не удалось создать схему кэша: {err}")))?;
-        migrate(&conn)?;
+        let conn = match prepare(&conn) {
+            Ok(()) => conn,
+            Err(err) => {
+                log::error!(
+                    "cache migrate failed: {}; recreating database",
+                    err.error.message
+                );
+                drop(conn);
+                quarantine(path)?;
+                let conn = open_connection(path)?;
+                prepare(&conn)?;
+                conn
+            }
+        };
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -189,27 +199,93 @@ impl Cache {
         Ok(())
     }
 
-    /// Сверка владельца кэша: другой пользователь или сервер → очистка
+    /// Сверка владельца кэша: другой пользователь или сервер → полная очистка
     /// ([[SPEC-DATA|Данные]] §5, шаг 1).
     pub fn ensure_owner(&self, user_id: &str, server_url: &str) -> Result<(), AppError> {
         let same_user = self.meta_get("user_id")?.as_deref() == Some(user_id);
         let same_server = self.meta_get("server_url")?.as_deref() == Some(server_url);
 
         if !(same_user && same_server) {
-            let conn = self.lock()?;
-            conn.execute_batch(
-                "DELETE FROM messages; DELETE FROM conversations; DELETE FROM outbox;
-                 DELETE FROM pending_delivered;",
-            )
-            .map_err(sql_error)?;
+            self.wipe()?;
         }
 
         self.meta_set("user_id", user_id)?;
         self.meta_set("server_url", server_url)
     }
 
+    /// Полная очистка кэша при выходе/смене аккаунта.
+    ///
+    /// `secure_delete` + `VACUUM` не оставляют старых строк в свободных
+    /// страницах файла. WAL сбрасывается до `VACUUM`, иначе данные остаются
+    /// в `cache.db-wal`. Каталог блобов принадлежит только кэшу, поэтому
+    /// удаляется целиком.
+    pub fn wipe(&self) -> Result<(), AppError> {
+        {
+            let conn = self.lock()?;
+            conn.execute_batch(
+                "PRAGMA secure_delete = ON;
+                 DELETE FROM messages;
+                 DELETE FROM conversations;
+                 DELETE FROM outbox;
+                 DELETE FROM pending_delivered;
+                 DELETE FROM meta;
+                 PRAGMA wal_checkpoint(TRUNCATE);
+                 VACUUM;",
+            )
+            .map_err(sql_error)?;
+        }
+
+        let dir = crate::files::files_dir();
+        if dir.exists()
+            && let Err(err) = std::fs::remove_dir_all(&dir)
+        {
+            // Файл мог быть открыт просмотрщиком: это не повод не выходить.
+            log::warn!("cache files wipe: {err}");
+        }
+
+        Ok(())
+    }
+
+    /// Сбрасывает WAL на диск перед завершением процесса.
+    pub fn checkpoint(&self) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(sql_error)
+    }
+
+    /// Закрывает соединение, подменяя его пустой in-memory базой. Вызывается
+    /// только при выходе, когда других операций уже нет.
+    pub fn close(&self) -> Result<(), AppError> {
+        let mut guard = self.lock()?;
+        let placeholder = Connection::open_in_memory().map_err(sql_error)?;
+        let conn = std::mem::replace(&mut *guard, placeholder);
+        conn.close()
+            .map_err(|(_, err)| AppError::storage(format!("Не удалось закрыть кэш: {err}")))
+    }
+
     pub fn user_id(&self) -> Result<Option<String>, AppError> {
         self.meta_get("user_id")
+    }
+
+    /// Курсор догона конкретной беседы: последний известный серверный id.
+    pub fn conversation_cursor(&self, conversation_id: &str) -> Result<Option<String>, AppError> {
+        self.meta_get(&cursor_key(conversation_id))
+    }
+
+    /// Двигает курсор беседы только вперёд.
+    pub fn advance_conversation_cursor(
+        &self,
+        conversation_id: &str,
+        cursor: &str,
+    ) -> Result<(), AppError> {
+        let key = cursor_key(conversation_id);
+        let current = self.meta_get(&key)?;
+
+        if current.as_deref().is_none_or(|value| value < cursor) {
+            self.meta_set(&key, cursor)?;
+        }
+
+        Ok(())
     }
 
     // --- conversations ------------------------------------------------------
@@ -644,18 +720,16 @@ impl Cache {
         .map_err(sql_error)
     }
 
-    /// Исчерпал попытки: локально `failed`, из очереди убрать.
-    pub fn outbox_give_up(&self, client_id: &str) -> Result<(), AppError> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(sql_error)?;
-        tx.execute(
+    /// Исчерпал попытки: локально `failed`, но запись в outbox остаётся,
+    /// чтобы повтор после восстановления связи всё ещё был возможен.
+    pub fn outbox_mark_failed(&self, client_id: &str) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        conn.execute(
             "UPDATE messages SET state = 'failed' WHERE client_id = ?1",
             [client_id],
         )
         .map_err(sql_error)?;
-        tx.execute("DELETE FROM outbox WHERE client_id = ?1", [client_id])
-            .map_err(sql_error)?;
-        tx.commit().map_err(sql_error)
+        Ok(())
     }
 
     /// Убрать из очереди без записи в историю (ошибка запроса, не сети).
@@ -784,33 +858,127 @@ fn parse_kind(value: &str) -> ConversationKind {
     }
 }
 
-/// Идемпотентные миграции: старые базы не получают новые колонки через
-/// `CREATE TABLE IF NOT EXISTS`, поэтому добавляем их вручную.
+/// Текущая версия схемы кэша. Инкрементируется при новых миграциях.
+const SCHEMA_VERSION: i64 = 1;
+
+fn open_connection(path: &Path) -> Result<Connection, AppError> {
+    Connection::open(path)
+        .map_err(|err| AppError::storage(format!("Не удалось открыть кэш: {err}")))
+}
+
+fn prepare(conn: &Connection) -> Result<(), AppError> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|err| AppError::storage(err.to_string()))?;
+    conn.execute_batch(SCHEMA)
+        .map_err(|err| AppError::storage(format!("Не удалось создать схему кэша: {err}")))?;
+    migrate(conn)
+}
+
+/// Миграции в транзакции с контролем версии. Старые базы получают новые
+/// колонки; ошибка не глотается — вызывающий отложит базу и создаст новую.
 fn migrate(conn: &Connection) -> Result<(), AppError> {
-    // Ошибку «duplicate column name» (колонка уже есть) игнорируем.
-    let _ = conn.execute("ALTER TABLE messages ADD COLUMN attachment TEXT", []);
-    let _ = conn.execute("ALTER TABLE messages ADD COLUMN attachments TEXT", []);
-    let _ = conn.execute("ALTER TABLE messages ADD COLUMN reply_to_id TEXT", []);
-    let _ = conn.execute("ALTER TABLE messages ADD COLUMN reply_sender_name TEXT", []);
-    let _ = conn.execute("ALTER TABLE messages ADD COLUMN reply_excerpt TEXT", []);
-    let _ = conn.execute("ALTER TABLE messages ADD COLUMN reply_deleted INTEGER", []);
-    let _ = conn.execute(
-        "ALTER TABLE messages ADD COLUMN forwarded_from_name TEXT",
-        [],
-    );
-    let _ = conn.execute("ALTER TABLE messages ADD COLUMN forward_batch_id TEXT", []);
-    let _ = conn.execute(
-        "ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = conn.execute("ALTER TABLE outbox ADD COLUMN attachment_ids TEXT", []);
-    let _ = conn.execute("ALTER TABLE outbox ADD COLUMN reply_to_id TEXT", []);
-    let _ = conn.execute("ALTER TABLE outbox ADD COLUMN forward_ids TEXT", []);
-    let _ = conn.execute(
-        "ALTER TABLE conversations ADD COLUMN peer_username TEXT",
-        [],
-    );
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(sql_error)?;
+
+    if version > SCHEMA_VERSION {
+        return Err(AppError::storage(format!(
+            "Версия кэша {version} новее поддерживаемой {SCHEMA_VERSION}"
+        )));
+    }
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let tx = conn.unchecked_transaction().map_err(sql_error)?;
+
+    // Идемпотентно: колонка добавляется, только если её ещё нет.
+    add_column(&tx, "messages", "attachment", "attachment TEXT")?;
+    add_column(&tx, "messages", "attachments", "attachments TEXT")?;
+    add_column(&tx, "messages", "reply_to_id", "reply_to_id TEXT")?;
+    add_column(
+        &tx,
+        "messages",
+        "reply_sender_name",
+        "reply_sender_name TEXT",
+    )?;
+    add_column(&tx, "messages", "reply_excerpt", "reply_excerpt TEXT")?;
+    add_column(&tx, "messages", "reply_deleted", "reply_deleted INTEGER")?;
+    add_column(
+        &tx,
+        "messages",
+        "forwarded_from_name",
+        "forwarded_from_name TEXT",
+    )?;
+    add_column(&tx, "messages", "forward_batch_id", "forward_batch_id TEXT")?;
+    add_column(
+        &tx,
+        "messages",
+        "deleted",
+        "deleted INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column(&tx, "outbox", "attachment_ids", "attachment_ids TEXT")?;
+    add_column(&tx, "outbox", "reply_to_id", "reply_to_id TEXT")?;
+    add_column(&tx, "outbox", "forward_ids", "forward_ids TEXT")?;
+    add_column(&tx, "conversations", "peer_username", "peer_username TEXT")?;
+
+    tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+        .map_err(sql_error)?;
+    tx.commit().map_err(sql_error)
+}
+
+fn add_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), AppError> {
+    let mut statement = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(sql_error)?;
+    let exists = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(sql_error)?
+        .filter_map(Result::ok)
+        .any(|name| name == column);
+    drop(statement);
+
+    if !exists {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {definition}"), [])
+            .map_err(sql_error)?;
+    }
+
     Ok(())
+}
+
+/// Откладывает неподходящую базу рядом и убирает её WAL/SHM.
+fn quarantine(path: &Path) -> Result<(), AppError> {
+    if !path.exists() {
+        return Ok(());
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_secs())
+        .unwrap_or(0);
+    let mut target = path.to_path_buf();
+    target.set_file_name(format!("cache.db.corrupt-{stamp}"));
+
+    std::fs::rename(path, &target)
+        .map_err(|err| AppError::storage(format!("Не удалось отложить кэш: {err}")))?;
+
+    for suffix in ["-wal", "-shm"] {
+        let mut side = path.as_os_str().to_os_string();
+        side.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(side));
+    }
+
+    log::warn!("cache database moved to {}", target.display());
+    Ok(())
+}
+
+fn cursor_key(conversation_id: &str) -> String {
+    format!("cursor:{conversation_id}")
 }
 
 fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
@@ -1111,8 +1279,9 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].status, MessageStatus::Sending);
 
-        cache.outbox_give_up("k1").expect("give up");
-        assert!(cache.outbox_entries().expect("list").is_empty());
+        cache.outbox_mark_failed("k1").expect("mark failed");
+        // Запись остаётся в очереди: повтор после восстановления связи возможен.
+        assert_eq!(cache.outbox_entries().expect("list").len(), 1);
         let (items, _) = cache.load_messages("c1", None, None, 50).expect("page");
         assert_eq!(items[0].status, MessageStatus::Failed);
     }

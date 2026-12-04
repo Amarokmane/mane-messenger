@@ -5,6 +5,7 @@
 //! `stream:state`. Токен берётся из `mm_api::Client`, cookie собирается
 //! вручную: нативный клиент не шлёт `Origin` ([[CONTRACT|Контракт]] §4, §7).
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -38,6 +39,9 @@ const TICK: Duration = Duration::from_millis(200);
 const BACKOFF_SECS: [u64; 6] = [1, 2, 4, 8, 16, 30];
 /// Сколько id в одном кадре `delivered`: 500 × 29 байт < 64 КиБ.
 const DELIVERED_CHUNK: usize = 500;
+/// Пределы догона: не даём одной беседе занять весь реконнект.
+const CATCH_UP_MAX_PAGES: usize = 20;
+const CATCH_UP_BUDGET: Duration = Duration::from_secs(30);
 
 type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>, WsMessage>;
 
@@ -66,6 +70,8 @@ struct Ctx<'a> {
     http: &'a Http,
     state: &'a Arc<Mutex<String>>,
     me: Option<String>,
+    /// Уже обработанные id кадров `message.new`: защита от дублей.
+    seen: Mutex<HashSet<String>>,
 }
 
 /// Фоновый таск WebSocket.
@@ -201,6 +207,7 @@ async fn run(
         http: &http,
         state: &state,
         me: cache.user_id().unwrap_or(None),
+        seen: Mutex::new(HashSet::new()),
     };
 
     loop {
@@ -315,7 +322,7 @@ async fn session(
 
                         match action {
                             Action::Sync => {
-                                catch_up(&mut sink, ctx, last_seen.clone()).await?;
+                                catch_up(&mut sink, ctx).await?;
                                 flush_delivered(&mut sink, ctx).await?;
                                 flush_outbox(ctx).await;
                                 emit(
@@ -353,8 +360,6 @@ async fn session(
 }
 
 async fn handle_frame(ctx: &Ctx<'_>, text: &str) -> Result<Action, End> {
-    emit(ctx.app, "stream:event", text.to_string());
-
     let value: Value = match serde_json::from_str(text) {
         Ok(value) => value,
         Err(err) => {
@@ -362,6 +367,19 @@ async fn handle_frame(ctx: &Ctx<'_>, text: &str) -> Result<Action, End> {
             return Ok(Action::None);
         }
     };
+
+    // Дубли `message.new` не должны второй раз попадать в UI и кэш.
+    if value.get("t").and_then(Value::as_str) == Some("message.new")
+        && let Some(id) = value
+            .get("message")
+            .and_then(|raw| raw.get("id"))
+            .and_then(Value::as_str)
+        && !mark_seen(ctx, id)
+    {
+        return Ok(Action::None);
+    }
+
+    emit(ctx.app, "stream:event", text.to_string());
 
     match value.get("t").and_then(Value::as_str) {
         Some("hello") => Ok(Action::Sync),
@@ -373,6 +391,12 @@ async fn handle_frame(ctx: &Ctx<'_>, text: &str) -> Result<Action, End> {
             {
                 if let Err(err) = ctx.cache.upsert_message(&message) {
                     log::warn!("cache message.new: {err:?}");
+                }
+                if let Err(err) = ctx
+                    .cache
+                    .advance_conversation_cursor(&message.conversation_id, &message.id)
+                {
+                    log::warn!("cache cursor: {err:?}");
                 }
 
                 if is_peer_message(ctx, &message)
@@ -438,7 +462,10 @@ async fn handle_frame(ctx: &Ctx<'_>, text: &str) -> Result<Action, End> {
 }
 
 /// Догон после разрыва ([[SPEC-CLIENT|Клиент]] §7.5).
-async fn catch_up(sink: &mut WsSink, ctx: &Ctx<'_>, last_seen: Option<String>) -> Result<(), End> {
+///
+/// Курсор хранится отдельно для каждой беседы: глобальный `MAX(id)` терял
+/// сообщения бесед, чей последний id меньше чужого.
+async fn catch_up(sink: &mut WsSink, ctx: &Ctx<'_>) -> Result<(), End> {
     let conversations = match ctx.http.conversations_list(ctx.client).await {
         Ok(items) => items,
         Err(err) => {
@@ -452,18 +479,41 @@ async fn catch_up(sink: &mut WsSink, ctx: &Ctx<'_>, last_seen: Option<String>) -
     }
 
     let mut count = 0usize;
+    let deadline = Instant::now() + CATCH_UP_BUDGET;
 
     for conversation in &conversations {
-        let mut cursor = last_seen.clone();
+        if Instant::now() >= deadline {
+            log::warn!("catch-up budget exhausted, remaining conversations skipped");
+            break;
+        }
+
+        let mut cursor = ctx
+            .cache
+            .conversation_cursor(&conversation.id)
+            .unwrap_or(None);
         let initial = cursor.is_none();
+        let mut pages = 0usize;
 
         loop {
+            if pages >= CATCH_UP_MAX_PAGES || Instant::now() >= deadline {
+                log::warn!("catch-up {} limited by pages/time", conversation.id);
+                break;
+            }
+
             let page = match ctx
                 .http
                 .messages_page(ctx.client, &conversation.id, None, cursor.as_deref(), 100)
                 .await
             {
                 Ok(page) => page,
+                Err(err)
+                    if matches!(err.http_status, Some(403 | 404))
+                        || matches!(err.error.code.as_str(), "forbidden" | "not_found") =>
+                {
+                    // Доступ к конкретной беседе пропал — остальные догоняем.
+                    log::warn!("catch-up skip {}: {}", conversation.id, err.error.message);
+                    break;
+                }
                 Err(err) => {
                     log::warn!("catch-up page {}: {}", conversation.id, err.error.message);
                     return Err(End::Retry);
@@ -475,7 +525,9 @@ async fn catch_up(sink: &mut WsSink, ctx: &Ctx<'_>, last_seen: Option<String>) -
             }
 
             for message in &page.items {
-                if message.sender_id == conversation.peer.id
+                let fresh = mark_seen(ctx, &message.id);
+                if fresh
+                    && message.sender_id == conversation.peer.id
                     && let Err(err) =
                         ctx.cache
                             .queue_delivered(&message.id, &message.conversation_id, now_ms())
@@ -483,11 +535,13 @@ async fn catch_up(sink: &mut WsSink, ctx: &Ctx<'_>, last_seen: Option<String>) -
                     log::warn!("cache pending delivered: {err:?}");
                 }
 
-                emit(
-                    ctx.app,
-                    "stream:event",
-                    json!({ "t": "message.new", "message": message }).to_string(),
-                );
+                if fresh {
+                    emit(
+                        ctx.app,
+                        "stream:event",
+                        json!({ "t": "message.new", "message": message }).to_string(),
+                    );
+                }
             }
 
             if let Err(err) = ctx.cache.upsert_messages(&page.items) {
@@ -495,6 +549,15 @@ async fn catch_up(sink: &mut WsSink, ctx: &Ctx<'_>, last_seen: Option<String>) -
             }
 
             count += page.items.len();
+            pages += 1;
+
+            if let Some(next) = page.items.iter().map(|item| &item.id).max()
+                && let Err(err) = ctx
+                    .cache
+                    .advance_conversation_cursor(&conversation.id, next)
+            {
+                log::warn!("cache cursor: {err:?}");
+            }
             cursor = page.items.iter().map(|item| &item.id).max().cloned();
 
             // Без курсора догонять нечего: берём только последнюю страницу.
@@ -513,6 +576,20 @@ async fn catch_up(sink: &mut WsSink, ctx: &Ctx<'_>, last_seen: Option<String>) -
         count
     );
     Ok(())
+}
+
+/// Отмечает id как увиденный. `false` — кадр уже обрабатывали.
+fn mark_seen(ctx: &Ctx<'_>, id: &str) -> bool {
+    let mut seen = ctx
+        .seen
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    if seen.len() > 8192 {
+        seen.clear();
+    }
+
+    seen.insert(id.to_string())
 }
 
 /// Повторяет очередь отправки после восстановления соединения.
@@ -553,16 +630,17 @@ async fn flush_outbox(ctx: &Ctx<'_>) {
                     }),
                 );
             }
-            Err(err) if err.is_network() => {
-                // Сеть снова пропала: остальные попытки ждут следующего коннекта.
+            Err(err) if !err.is_client_rejection() => {
+                // Сеть/5xx/429/408: остальное ждёт следующего коннекта.
                 let attempts = ctx
                     .cache
                     .outbox_attempt_failed(&entry.client_id, &err.error.message)
                     .unwrap_or(MAX_SEND_ATTEMPTS);
 
                 if attempts >= MAX_SEND_ATTEMPTS {
-                    if let Err(err) = ctx.cache.outbox_give_up(&entry.client_id) {
-                        log::warn!("outbox give up: {err:?}");
+                    // Outbox не удаляем: повтор остаётся возможным.
+                    if let Err(err) = ctx.cache.outbox_mark_failed(&entry.client_id) {
+                        log::warn!("outbox mark failed: {err:?}");
                     }
                     emit(
                         ctx.app,
@@ -574,7 +652,7 @@ async fn flush_outbox(ctx: &Ctx<'_>) {
                 break;
             }
             Err(err) => {
-                // Ошибка запроса (не сети): повтор не поможет.
+                // Явная 4xx (кроме 408/429): повтор не поможет.
                 if let Err(err) = ctx.cache.outbox_drop(&entry.client_id) {
                     log::warn!("outbox drop: {err:?}");
                 }
@@ -677,14 +755,15 @@ fn map_connect_error(err: tokio_tungstenite::tungstenite::Error) -> End {
         if status == 403 {
             if let Some(body) = response.body()
                 && let Ok(envelope) = serde_json::from_slice::<mm_api::ErrorEnvelope>(body)
+                && crate::auth::is_account_blocked(&envelope.error.code)
             {
-                return match envelope.error.code.as_str() {
-                    "account_disabled" => End::Expired("account_disabled"),
-                    "account_deleted" => End::Expired("account_deleted"),
-                    _ => End::Expired("unauthenticated"),
-                };
+                return End::Expired(match envelope.error.code.as_str() {
+                    "account_disabled" => "account_disabled",
+                    _ => "account_deleted",
+                });
             }
-            return End::Expired("unauthenticated");
+            // 403 «нет прав» — не повод разлогинивать: пробуем снова.
+            return End::Retry;
         }
     }
 

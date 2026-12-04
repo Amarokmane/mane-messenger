@@ -423,6 +423,24 @@ async fn login_five_failures_then_too_many_attempts() {
 }
 
 #[tokio::test]
+async fn json_body_over_limit_is_rejected() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/auth/login",
+            Some(json!({ "email": "a".repeat(70 * 1024), "password": PASSWORD })),
+            None,
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(error_code(&body), "payload_too_large");
+}
+
+#[tokio::test]
 async fn login_me_and_logout() {
     let server = setup(RegistrationMode::Open, None).await;
     let (status, _) = register(&server, "a@b.c", PASSWORD, Some(INVITE)).await;
@@ -1476,6 +1494,51 @@ async fn ws_delivered_marks_message() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(delivered.is_some());
+}
+
+#[tokio::test]
+async fn ws_delivered_ignores_foreign_message() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_, a_cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let (_, _b_cookie) = new_user(&server, "b@b.c", None).await;
+    let (_, c_cookie) = new_user(&server, "c@b.c", None).await;
+    let conversation_id = open_conversation(&server, &a_cookie, "b@b.c").await;
+
+    let (status, body) = send_text(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &Ulid::new().to_string(),
+        "ping",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let message_id = body["message"]["id"]
+        .as_str()
+        .expect("message id")
+        .to_string();
+
+    let addr = ws_addr(&server).await;
+    let mut client = WsClient::connect(addr, &c_cookie).await;
+    let hello = client.recv_json().await;
+    assert_eq!(hello["t"], "hello");
+
+    // Чужой пользователь не состоит в беседе: кадр игнорируется, соединение
+    // остаётся живым.
+    client
+        .send_json(&json!({ "t": "delivered", "ids": [message_id] }))
+        .await;
+    client.send_json(&json!({ "t": "ping" })).await;
+    let pong = client.recv_json().await;
+    assert_eq!(pong["t"], "pong");
+
+    let delivered: Option<i64> =
+        sqlx::query_scalar("SELECT delivered_at FROM messages WHERE id = ?")
+            .bind(&message_id)
+            .fetch_one(&server.pool)
+            .await
+            .expect("delivered_at");
+    assert!(delivered.is_none());
 }
 
 async fn admin_cookie(server: &TestServer) -> (String, String) {
@@ -5231,4 +5294,32 @@ async fn push_subscribe_validates_input() {
         .await
         .expect("count");
     assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn push_subscribe_rejects_private_and_insecure_endpoints() {
+    let server = setup_push(true).await;
+    let (_, cookie) = new_user(&server, "push-ssrf@b.c", Some(INVITE)).await;
+
+    for endpoint in [
+        "https://127.0.0.1/sub",
+        "https://10.0.0.1/sub",
+        "https://192.168.1.1/sub",
+        "https://169.254.1.1/sub",
+        "https://[::1]/sub",
+        "https://localhost/sub",
+    ] {
+        let (status, _, body) = push_subscribe(&server, &cookie, &push_body(endpoint, "x")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint}: {body}");
+        assert_eq!(error_code(&body), "validation_failed", "{endpoint}");
+    }
+
+    // Публичный https проходит синтаксическую проверку без реальной отправки.
+    let (status, _, body) = push_subscribe(
+        &server,
+        &cookie,
+        &push_body("https://push.example.com/sub", "x"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 }

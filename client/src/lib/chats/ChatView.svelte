@@ -7,7 +7,7 @@
   import { layout } from '../layout.svelte';
   import type { DeleteScope } from '../transport';
   import { dayKey, formatDay, formatLastSeen, formatMonthYear } from '../time';
-  import type { Message } from '../types';
+  import type { Attachment, Message } from '../types';
   import Composer from './Composer.svelte';
   import ForwardDialog from './ForwardDialog.svelte';
   import MessageBubble from './MessageBubble.svelte';
@@ -60,8 +60,84 @@
   let highlightId = $state<string | null>(null);
   let highlightTimer: number | null = null;
 
+  let jumpNotice = $state('');
+  let jumpNoticeTimer: number | null = null;
+
+  let dropFiles = $state<File[]>([]);
+  let dropSignal = $state(0);
+  let pinnedBottom = true;
+
   let lastConversation = '';
   let lastMessageId = '';
+
+  const FOCUSABLE =
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+  /** Focus trap для диалогов: Tab по кругу, Escape закрывает, фокус возвращается. */
+  function focusTrap(node: HTMLElement, onClose: () => void) {
+    const previous =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    function onKeydown(event: KeyboardEvent): void {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+        return;
+      }
+
+      if (event.key !== 'Tab') return;
+
+      const items = Array.from(node.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
+        (element) => element.getClientRects().length > 0,
+      );
+      if (items.length === 0) {
+        event.preventDefault();
+        return;
+      }
+
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+
+      if (event.shiftKey && (active === first || !node.contains(active))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || !node.contains(active))) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+
+    node.addEventListener('keydown', onKeydown);
+    void tick().then(() => {
+      const initial =
+        node.querySelector<HTMLElement>('[data-autofocus]') ??
+        node.querySelector<HTMLElement>(FOCUSABLE);
+      initial?.focus();
+    });
+
+    return {
+      destroy() {
+        node.removeEventListener('keydown', onKeydown);
+        if (previous?.isConnected) previous.focus();
+        else document.querySelector<HTMLElement>('.composer textarea')?.focus();
+      },
+    };
+  }
+
+  function showJumpNotice(text: string): void {
+    jumpNotice = text;
+    if (jumpNoticeTimer !== null) window.clearTimeout(jumpNoticeTimer);
+    jumpNoticeTimer = window.setTimeout(() => {
+      jumpNotice = '';
+      jumpNoticeTimer = null;
+    }, 2400);
+  }
+
+  function isFailed(message: Message): boolean {
+    return message.status === 'failed' && message.id.startsWith('pending-');
+  }
 
   const groups = $derived.by<DayGroup[]>(() => {
     const result: DayGroup[] = [];
@@ -134,9 +210,25 @@
   }
 
   function openMessageMenu(messages: Message[], point: { x: number; y: number }): void {
-    const targets = messages.filter((message) => !message.id.startsWith('pending-'));
+    // Неотправленное сообщение оставляем доступным для «Повторить»/«Удалить».
+    const targets = messages.filter(
+      (message) => !message.id.startsWith('pending-') || isFailed(message),
+    );
     if (targets.length === 0) return;
     msgMenu = { messages: targets, x: point.x, y: point.y };
+  }
+
+  function retryFailed(message: Message): void {
+    if (!isFailed(message)) return;
+    msgMenu = null;
+    void chats.retryPending(message.id);
+  }
+
+  function discardFailed(message: Message): void {
+    if (!isFailed(message)) return;
+    chats.discardPending(message.id);
+    selectedIds = selectedIds.filter((id) => id !== message.id);
+    msgMenu = null;
   }
 
   function closeMessageMenu(): void {
@@ -154,6 +246,27 @@
     msgMenu = null;
     if (!text) return;
     void copyToClipboard(text);
+  }
+
+  /** true — сообщение действительно ушло; при сбое композер оставляет черновик. */
+  async function sendMessage(
+    text: string,
+    attachments: Attachment[],
+  ): Promise<boolean> {
+    const conversation = chats.active;
+    if (!conversation) return false;
+
+    const failedBefore = new Set(
+      conversation.messages
+        .filter((message) => message.status === 'failed')
+        .map((message) => message.id),
+    );
+
+    await chats.send(text, attachments);
+
+    return !conversation.messages.some(
+      (message) => message.status === 'failed' && !failedBefore.has(message.id),
+    );
   }
 
   function openForward(ids: string[]): void {
@@ -220,6 +333,17 @@
 
   function askDeleteMessage(messages: Message[], scope: DeleteScope): void {
     if (messages.length === 0) return;
+
+    // Неотправленное удаляется локально: на сервере его нет.
+    if (messages.every(isFailed)) {
+      for (const message of messages) chats.discardPending(message.id);
+      selectedIds = selectedIds.filter(
+        (id) => !messages.some((message) => message.id === id),
+      );
+      msgMenu = null;
+      return;
+    }
+
     deleteTarget = { messages, scope };
     msgMenu = null;
     deleteError = '';
@@ -238,9 +362,11 @@
     deleteError = '';
 
     try {
-      const ids = deleteTarget.messages.map((message) => message.id);
-      for (const id of ids) {
-        await chats.deleteMessage(id, deleteTarget.scope);
+      const messages = deleteTarget.messages;
+      const ids = messages.map((message) => message.id);
+      for (const message of messages) {
+        if (isFailed(message)) chats.discardPending(message.id);
+        else await chats.deleteMessage(message.id, deleteTarget.scope);
       }
       if (deleteTarget.scope === 'me') {
         selectedIds = selectedIds.filter((id) => !ids.includes(id));
@@ -260,14 +386,34 @@
     return value.replace(/["\\]/g, '\\$&');
   }
 
-  function jumpTo(id: string): void {
-    const root = scroller;
-    if (!root || !id) return;
+  async function jumpTo(id: string): Promise<void> {
+    const start = scroller;
+    if (!start || !id) return;
 
-    const target = root.querySelector<HTMLElement>(
+    let target = start.querySelector<HTMLElement>(
       `[data-message-id="${cssEscape(id)}"]`,
     );
-    if (!target) return;
+
+    if (!target) {
+      const conversationId = chats.activeId;
+      if (!conversationId) {
+        showJumpNotice('Сообщение не найдено');
+        return;
+      }
+
+      const found = await chats.ensureLoadedUntil(conversationId, id);
+      await tick();
+
+      if (chats.activeId !== conversationId) return;
+      target = scroller?.querySelector<HTMLElement>(
+        `[data-message-id="${cssEscape(id)}"]`,
+      ) ?? null;
+
+      if (!found || !target) {
+        showJumpNotice('Не удалось найти сообщение');
+        return;
+      }
+    }
 
     target.scrollIntoView({ block: 'center', behavior: 'smooth' });
     highlightId = id;
@@ -287,6 +433,7 @@
 
   function scrollToBottom(smooth = false): void {
     newCount = 0;
+    pinnedBottom = true;
     void tick().then(() => {
       const el = scroller;
       if (!el) return;
@@ -300,7 +447,8 @@
     const el = scroller;
     if (!el) return;
 
-    if (nearBottom()) newCount = 0;
+    pinnedBottom = nearBottom();
+    if (pinnedBottom) newCount = 0;
 
     const conversation = chats.active;
     if (!conversation) return;
@@ -308,12 +456,16 @@
     if (conversation.loadingOlder) return;
     if (el.scrollTop >= 80) return;
 
+    const conversationId = conversation.id;
     const prevHeight = el.scrollHeight;
     const prevTop = el.scrollTop;
     const added = await chats.loadOlder();
     if (!added) return;
 
     await tick();
+
+    // Пока грузилась история, пользователь мог открыть другой чат.
+    if (chats.activeId !== conversationId || scroller !== el) return;
     el.scrollTop = el.scrollHeight - prevHeight + prevTop;
   }
 
@@ -386,6 +538,9 @@
       msgMenu = null;
       forward = null;
       highlightId = null;
+      pinnedBottom = true;
+      jumpNotice = '';
+      chats.clearReply();
       exitSelection();
       scrollToBottom();
       void chats.open(conversation.id);
@@ -394,21 +549,61 @@
 
     if (id && id !== lastMessageId) {
       lastMessageId = id;
-      if (last.own || nearBottom()) scrollToBottom();
-      else newCount += 1;
+      if (last.own || nearBottom()) {
+        pinnedBottom = true;
+        scrollToBottom();
+      } else {
+        newCount += 1;
+      }
     }
   });
+
+  /** Картинка догрузилась и увеличила ленту: не уводим пользователя вверх. */
+  $effect(() => {
+    const el = scroller;
+    if (!el) return;
+
+    const onLoad = (event: Event): void => {
+      if (!(event.target instanceof HTMLImageElement)) return;
+      if (pinnedBottom) scrollToBottom();
+    };
+
+    el.addEventListener('load', onLoad, true);
+    return () => el.removeEventListener('load', onLoad, true);
+  });
+
+  function onChatDragOver(event: DragEvent): void {
+    if (!event.dataTransfer?.types.includes('Files')) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  }
+
+  function onChatDrop(event: DragEvent): void {
+    if (event.defaultPrevented) return;
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    if (files.length === 0) return;
+    event.preventDefault();
+    dropFiles = files;
+    dropSignal += 1;
+    focusSignal += 1;
+  }
 
   onDestroy(() => {
     chats.closeProfile();
     if (highlightTimer !== null) window.clearTimeout(highlightTimer);
+    if (jumpNoticeTimer !== null) window.clearTimeout(jumpNoticeTimer);
   });
 </script>
 
 <svelte:window onclick={onWindowClick} onkeydown={onWindowKeydown} />
 
 {#if chats.active}
-  <section class="chat" aria-label="Диалог с {chats.active.name}">
+  <section
+    class="chat"
+    aria-label="Диалог с {chats.active.name}"
+    ondragover={onChatDragOver}
+    ondrop={onChatDrop}
+  >
     <header class="chat-head">
       {#if layout.compact}
         <button
@@ -462,7 +657,15 @@
     {/if}
 
     <div class="thread">
-      <div class="messages scroll-area" bind:this={scroller} onscroll={() => void onScroll()}>
+      <div
+        class="messages scroll-area"
+        bind:this={scroller}
+        role="log"
+        aria-live="polite"
+        aria-relevant="additions"
+        aria-label="Сообщения"
+        onscroll={() => void onScroll()}
+      >
         {#if chats.active.loadingOlder}
           <div class="load-older">Загрузка…</div>
         {:else if chats.active.loading && chats.active.messages.length === 0}
@@ -488,6 +691,8 @@
                 onmenu={openMessageMenu}
                 onselect={toggleSelected}
                 onjump={jumpTo}
+                onretry={retryFailed}
+                ondiscard={discardFailed}
               />
             {:else}
               <MessageBubble
@@ -503,6 +708,8 @@
                 onmenu={openMessageMenu}
                 onselect={toggleSelected}
                 onjump={jumpTo}
+                onretry={retryFailed}
+                ondiscard={discardFailed}
               />
             {/if}
           {/each}
@@ -515,14 +722,21 @@
           {newCount} новых
         </button>
       {/if}
+
+      {#if jumpNotice}
+        <p class="jump-notice" role="status">{jumpNotice}</p>
+      {/if}
     </div>
 
     <Composer
-      onSend={(text, attachments) => chats.send(text, attachments)}
+      conversationId={chats.active.id}
+      onSend={sendMessage}
       onTyping={() => chats.notifyTyping()}
       reply={chats.reply}
       onCancelReply={() => chats.clearReply()}
       {focusSignal}
+      {dropFiles}
+      {dropSignal}
     />
 
     <aside
@@ -586,6 +800,9 @@
         x={msgMenu.x}
         y={msgMenu.y}
         messages={msgMenu.messages}
+        onclose={closeMessageMenu}
+        onretry={retryFailed}
+        ondiscard={discardFailed}
         onreply={replyToMessage}
         oncopy={() => copyMessages(msgMenu?.messages ?? [])}
         onforward={openForward}
@@ -608,7 +825,13 @@
 
     {#if deleteTarget}
       <div class="overlay">
-        <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="msg-delete-title">
+        <div
+          class="dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="msg-delete-title"
+          use:focusTrap={cancelDeleteMessage}
+        >
           <h2 id="msg-delete-title">
             {deleteTarget.scope === 'all' ? 'Удалить у всех?' : 'Удалить у себя?'}
           </h2>
@@ -627,6 +850,7 @@
             <button
               type="button"
               class="dialog-btn"
+              data-autofocus
               disabled={deleteBusy}
               onclick={cancelDeleteMessage}
             >
@@ -807,6 +1031,20 @@
 
   .jump:hover {
     background: var(--surface);
+  }
+
+  .jump-notice {
+    position: absolute;
+    left: 50%;
+    bottom: 12px;
+    margin: 0;
+    padding: 7px 12px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface-2);
+    color: var(--muted);
+    font-size: 12px;
+    transform: translateX(-50%);
   }
 
   .day {

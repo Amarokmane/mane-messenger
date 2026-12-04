@@ -24,7 +24,7 @@ use axum::{
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{Connection, FromRow, SqlitePool};
+use sqlx::{Connection, FromRow};
 use ulid::Ulid;
 
 use crate::{
@@ -1311,7 +1311,7 @@ async fn delete_blob(
         return Err(AppError::not_found(auth.request_id.clone()).into_response());
     }
 
-    delete_blob_rows(&state.pool, &sha)
+    delete_blob_rows(&state.config.db_path, &sha)
         .await
         .map_err(|err| internal_error(err, &auth.request_id, "admin blob delete"))?;
     state.storage.remove_blob_files(&sha).await;
@@ -1331,34 +1331,22 @@ async fn delete_blob(
 }
 
 /// Удаляет строки блоба и превью. `attachments` по контракту остаются, поэтому
-/// на время удаления отключается внешний ключ `attachments.blob_sha`: иначе
-/// SQLite не даст удалить строку, на которую ссылаются вложения.
-async fn delete_blob_rows(pool: &SqlitePool, sha: &str) -> Result<(), sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    // `PRAGMA foreign_keys` действует только вне транзакции.
-    sqlx::query("PRAGMA foreign_keys = OFF")
-        .execute(&mut *conn)
+/// используется отдельное соединение без внешних ключей: оно закрывается
+/// после операции и не возвращается в пул с выключенными FK.
+async fn delete_blob_rows(db_path: &std::path::Path, sha: &str) -> Result<(), sqlx::Error> {
+    let mut conn = crate::db::open_without_foreign_keys(db_path).await?;
+    let mut tx = conn.begin().await?;
+    sqlx::query("DELETE FROM thumbs WHERE sha256 = ?")
+        .bind(sha)
+        .execute(&mut *tx)
         .await?;
-    let result = async {
-        let mut tx = conn.begin().await?;
-        sqlx::query("DELETE FROM thumbs WHERE sha256 = ?")
-            .bind(sha)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM blobs WHERE sha256 = ?")
-            .bind(sha)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await
-    }
-    .await;
-    if let Err(err) = sqlx::query("PRAGMA foreign_keys = ON")
-        .execute(&mut *conn)
-        .await
-    {
-        tracing::error!(error = %err, "cannot re-enable foreign keys");
-    }
-    result
+    sqlx::query("DELETE FROM blobs WHERE sha256 = ?")
+        .bind(sha)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    conn.close().await?;
+    Ok(())
 }
 
 /// Строка незавершённой загрузки (Docs/CONTRACT.md §6, `admin_upload`).

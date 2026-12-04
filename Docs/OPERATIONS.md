@@ -57,7 +57,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: mm:0.2.0
+    image: mm:1.0.9
     container_name: mm
     restart: unless-stopped
     ports:
@@ -149,10 +149,10 @@ ENTRYPOINT ["/mm-server"]
 
 ```bash
 # на dev
-docker build -t mm:0.2.0 .
-docker save mm:0.2.0 | gzip > mm-0.2.0.tar.gz
+docker build -t mm:1.0.9 .
+docker save mm:1.0.9 | gzip > mm-1.0.9.tar.gz
 # на VPS
-gunzip -c mm-0.2.0.tar.gz | docker load
+gunzip -c mm-1.0.9.tar.gz | docker load
 ```
 
 ## 4. Переменные окружения
@@ -301,7 +301,7 @@ rm /tmp/restore-test.db
 # 1. бэкап
 sqlite3 /srv/mm/data/mm.db ".backup '/srv/mm/backups/pre-update-$(date +%F-%H%M).db'"
 # 2. образ
-gunzip -c mm-0.3.0.tar.gz | docker load
+gunzip -c mm-1.0.9.tar.gz | docker load
 # 3. миграции применяются при старте (sqlx::migrate!), только вперёд
 docker compose up -d
 # 4. готовность
@@ -314,7 +314,7 @@ docker compose logs --tail=50 mm
 
 ```bash
 docker compose down
-# image: mm:0.2.0 → mm:0.1.0
+# image: mm:1.0.9 → mm:1.0.8
 docker compose up -d
 ```
 
@@ -332,7 +332,7 @@ docker compose up -d
 
 1. **Закрепить адрес.** DHCP reservation в роутере: `192.168.1.10` за MAC сетевой карты. Иначе после перезагрузки проброс смотрит в пустоту.
 2. **Проброс на роутере:** внешний `443/tcp` → `192.168.1.10:443`. Больше ничего не пробрасывать: ни `8081`, ни `8080`, ни `3389`, ни `445`, ни диапазоны.
-3. **DNS.** DuckDNS: A-запись на `203.0.113.10`. IP статический — обновлятор не нужен, запись ставится один раз. Подойдёт и `5-141-84-62.sslip.io` без регистрации, но DuckDNS выглядит приличнее.
+3. **DNS.** DuckDNS: A-запись на `203.0.113.10`. IP статический — обновлятор не нужен, запись ставится один раз. Подойдёт и `203-0-113-10.sslip.io` без регистрации, но DuckDNS выглядит приличнее.
 4. **TLS.** Caddy с DNS-01 через DuckDNS (`caddy-dns/duckdns`), порт `80` не открывается и не нужен.
 5. **Compose:** `mm` публикуется только на loopback (`127.0.0.1:8081:8080`) для локального CLI; `caddy` — единственный, кто слушает `0.0.0.0:443`, и ходит в `mm:8080` по внутренней сети.
 6. **Брандмауэр Windows:** входящее правило только `443/tcp`, профиль Private. Docker Desktop публикует порты через WSL2, и правила брандмауэра на них распространяются не всегда — поэтому приложение и не публикуется наружу напрямую, наружу смотрит только Caddy.

@@ -1,7 +1,7 @@
 services:
   mm:
     build: .
-    image: mm:0.2.0
+    image: mm:1.0.9
     container_name: mm
     restart: unless-stopped
     ports:
@@ -15,7 +15,7 @@ services:
       MM_BIND: 0.0.0.0:8080
       MM_STATIC_DIR: /app/static
       MM_PUBLIC_URL: ${MM_PUBLIC_URL:-http://192.168.1.10:8081}
-      MM_INVITE: example-invite
+      MM_INVITE: ${MM_INVITE:?MM_INVITE is required}
       MM_LOG: info
       MM_LOG_FORMAT: pretty
       MM_COOKIE_SECURE: ${MM_COOKIE_SECURE:-false}

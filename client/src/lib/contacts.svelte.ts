@@ -28,6 +28,8 @@ class ContactsStore {
 
   private timer: number | null = null;
   private seq = 0;
+  /** Режим `@nick`: показываем только точное совпадение ника. */
+  private exactNick: string | null = null;
 
   show(): void {
     this.reset();
@@ -52,7 +54,10 @@ class ContactsStore {
     this.cancelSearch();
     this.seq += 1;
 
-    const query = value.trim().replace(/^@/, '');
+    const raw = value.trim();
+    const query = raw.replace(/^@/, '');
+    // `@nick` — точный ник без регистра, а не широкий поиск с первым результатом.
+    this.exactNick = raw.startsWith('@') && query.length >= 2 ? query : null;
 
     if (query.length < 2) {
       this.results = [];
@@ -63,7 +68,7 @@ class ContactsStore {
 
     this.timer = window.setTimeout(() => {
       this.timer = null;
-      void this.search(query);
+      void this.search(query, this.exactNick);
     }, SEARCH_DELAY);
   }
 
@@ -109,7 +114,7 @@ class ContactsStore {
     }
   }
 
-  private async search(query: string): Promise<void> {
+  private async search(query: string, exactNick: string | null = null): Promise<void> {
     this.seq += 1;
     const seq = this.seq;
     this.searching = true;
@@ -118,7 +123,15 @@ class ContactsStore {
     try {
       const items = await transport.searchUsers(query);
       if (seq !== this.seq) return;
-      this.results = items;
+
+      if (exactNick) {
+        const nick = exactNick.toLowerCase();
+        this.results = items.filter(
+          (user) => (user.username ?? '').toLowerCase() === nick,
+        );
+      } else {
+        this.results = items;
+      }
     } catch (error) {
       if (seq !== this.seq) return;
       this.results = [];
@@ -143,6 +156,7 @@ class ContactsStore {
     this.results = [];
     this.searching = false;
     this.searchError = null;
+    this.exactNick = null;
     this.code = '';
     this.resolving = false;
     this.codeError = null;

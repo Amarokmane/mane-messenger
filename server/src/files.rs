@@ -52,6 +52,8 @@ const UPLOAD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 pub(crate) const BLOB_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// GIF из Giphy живут сутки с момента отправки (требование владельца).
 pub(crate) const GIF_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+/// Размер батча очистки: не держим writer на большой выборке.
+const CLEANUP_BATCH: i64 = 100;
 /// Длинная сторона превью.
 const THUMB_SIDE: u32 = 320;
 /// Качество JPEG-превью.
@@ -1255,6 +1257,24 @@ pub fn spawn_cleanup(pool: SqlitePool, storage: Storage) {
                 Ok(_) => {}
                 Err(err) => tracing::warn!(error = %err, "file cleanup failed"),
             }
+            match crate::db::retention_cleanup(&pool, now_ms()).await {
+                Ok(counts)
+                    if counts.sessions > 0
+                        || counts.invites > 0
+                        || counts.contact_codes > 0
+                        || counts.audit > 0 =>
+                {
+                    tracing::info!(
+                        sessions = counts.sessions,
+                        invites = counts.invites,
+                        contact_codes = counts.contact_codes,
+                        audit = counts.audit,
+                        "expired records cleaned up"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => tracing::warn!(error = %err, "retention cleanup failed"),
+            }
         }
     });
 }
@@ -1263,73 +1283,90 @@ pub fn spawn_cleanup(pool: SqlitePool, storage: Storage) {
 async fn cleanup_once(pool: &SqlitePool, storage: &Storage) -> Result<(usize, usize), sqlx::Error> {
     let now = now_ms();
     let cutoff = now - BLOB_TTL_MS;
-    let expired: Vec<String> = sqlx::query_scalar(
-        "SELECT sha256 FROM blobs \
-         WHERE last_access_at < ? OR (expires_at IS NOT NULL AND expires_at <= ?)",
-    )
-    .bind(cutoff)
-    .bind(now)
-    .fetch_all(pool)
-    .await?;
 
     let mut blobs_removed = 0;
-    for sha in expired {
-        let mut removed = false;
-        if tokio::fs::remove_file(storage.blob_path(&sha))
-            .await
-            .is_ok()
-        {
-            removed = true;
+    loop {
+        let expired: Vec<String> = sqlx::query_scalar(
+            "SELECT sha256 FROM blobs \
+             WHERE last_access_at < ? OR (expires_at IS NOT NULL AND expires_at <= ?) \
+             LIMIT ?",
+        )
+        .bind(cutoff)
+        .bind(now)
+        .bind(CLEANUP_BATCH)
+        .fetch_all(pool)
+        .await?;
+        if expired.is_empty() {
+            break;
         }
-        if tokio::fs::remove_file(storage.thumb_path(&sha))
-            .await
-            .is_ok()
-        {
-            removed = true;
-        }
-        sqlx::query("DELETE FROM thumbs WHERE sha256 = ?")
-            .bind(&sha)
-            .execute(pool)
-            .await?;
 
-        let referenced: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE blob_sha = ?")
-                .bind(&sha)
-                .fetch_one(pool)
-                .await?;
-        if referenced == 0 {
-            sqlx::query("DELETE FROM blobs WHERE sha256 = ?")
+        for sha in expired {
+            let mut removed = false;
+            if tokio::fs::remove_file(storage.blob_path(&sha))
+                .await
+                .is_ok()
+            {
+                removed = true;
+            }
+            if tokio::fs::remove_file(storage.thumb_path(&sha))
+                .await
+                .is_ok()
+            {
+                removed = true;
+            }
+            sqlx::query("DELETE FROM thumbs WHERE sha256 = ?")
                 .bind(&sha)
                 .execute(pool)
                 .await?;
-        } else {
-            // Метаданные вложения остаются: файл уже удалён, отдача даст 410.
-            // Отметка времени сдвигается, а срок GIF сбрасывается, чтобы не
-            // сканировать один и тот же блоб каждые 15 минут.
-            sqlx::query("UPDATE blobs SET last_access_at = ?, expires_at = NULL WHERE sha256 = ?")
+
+            let referenced: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE blob_sha = ?")
+                    .bind(&sha)
+                    .fetch_one(pool)
+                    .await?;
+            if referenced == 0 {
+                sqlx::query("DELETE FROM blobs WHERE sha256 = ?")
+                    .bind(&sha)
+                    .execute(pool)
+                    .await?;
+            } else {
+                // Метаданные вложения остаются: файл уже удалён, отдача даст 410.
+                // Отметка времени сдвигается, а срок GIF сбрасывается, чтобы не
+                // сканировать один и тот же блоб каждые 15 минут.
+                sqlx::query(
+                    "UPDATE blobs SET last_access_at = ?, expires_at = NULL WHERE sha256 = ?",
+                )
                 .bind(now)
                 .bind(&sha)
                 .execute(pool)
                 .await?;
-        }
-        if removed {
-            blobs_removed += 1;
+            }
+            if removed {
+                blobs_removed += 1;
+            }
         }
     }
 
     let upload_cutoff = now - UPLOAD_TTL_MS;
-    let stale: Vec<String> = sqlx::query_scalar("SELECT id FROM uploads WHERE created_at < ?")
-        .bind(upload_cutoff)
-        .fetch_all(pool)
-        .await?;
     let mut uploads_removed = 0;
-    for id in stale {
-        let _ = tokio::fs::remove_file(storage.part_path(&id)).await;
-        sqlx::query("DELETE FROM uploads WHERE id = ?")
-            .bind(&id)
-            .execute(pool)
-            .await?;
-        uploads_removed += 1;
+    loop {
+        let stale: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM uploads WHERE created_at < ? LIMIT ?")
+                .bind(upload_cutoff)
+                .bind(CLEANUP_BATCH)
+                .fetch_all(pool)
+                .await?;
+        if stale.is_empty() {
+            break;
+        }
+        for id in stale {
+            let _ = tokio::fs::remove_file(storage.part_path(&id)).await;
+            sqlx::query("DELETE FROM uploads WHERE id = ?")
+                .bind(&id)
+                .execute(pool)
+                .await?;
+            uploads_removed += 1;
+        }
     }
 
     Ok((blobs_removed, uploads_removed))

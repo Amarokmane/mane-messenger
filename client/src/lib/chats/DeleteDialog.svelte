@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { chats } from '../chats.svelte';
 
   let cancelButton = $state<HTMLButtonElement | null>(null);
+  let dialog = $state<HTMLDivElement | null>(null);
 
   const conversation = $derived(chats.pendingDelete);
 
@@ -10,7 +12,56 @@
   }
 
   $effect(() => {
-    if (conversation) cancelButton?.focus();
+    const node = dialog;
+    if (!node) return;
+    const root: HTMLElement = node;
+
+    const previous =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    function onTrapKeydown(event: KeyboardEvent): void {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        chats.cancelDelete();
+        return;
+      }
+
+      if (event.key !== 'Tab') return;
+      const items = Array.from(
+        root.querySelectorAll<HTMLElement>('button:not([disabled])'),
+      );
+      if (items.length === 0) {
+        event.preventDefault();
+        return;
+      }
+
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+
+      if (event.shiftKey && (active === first || !root.contains(active))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || !root.contains(active))) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+
+    root.addEventListener('keydown', onTrapKeydown);
+
+    return () => {
+      root.removeEventListener('keydown', onTrapKeydown);
+      if (previous?.isConnected) previous.focus();
+      else document.querySelector<HTMLElement>('.composer textarea')?.focus();
+    };
+  });
+
+  $effect(() => {
+    if (conversation) {
+      void tick().then(() => cancelButton?.focus());
+    }
   });
 </script>
 
@@ -18,7 +69,13 @@
 
 {#if conversation}
   <div class="overlay">
-    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="delete-title">
+    <div
+      bind:this={dialog}
+      class="dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="delete-title"
+    >
       <h2 id="delete-title">Удалить переписку?</h2>
       <p class="dialog-text">
         Переписка исчезнет у вас на всех устройствах. У собеседника и в админке сообщения

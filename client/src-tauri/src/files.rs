@@ -16,6 +16,7 @@ use mm_api::{Attachment, Client, ErrorEnvelope, SESSION_COOKIE};
 use reqwest::StatusCode;
 use reqwest::header::COOKIE;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::auth::AppError;
@@ -149,7 +150,17 @@ pub async fn attachment_upload(
     name: String,
     mime: String,
 ) -> Result<model::Attachment, AppError> {
-    let meta = fs::metadata(&path)
+    // Только файлы из нативного drag&drop: UI не может подсунуть любой путь.
+    let canonical = std::fs::canonicalize(&path)
+        .map_err(|err| AppError::validation(format!("Не удалось открыть файл: {err}")))?;
+
+    if !state.is_dropped_path(&canonical) {
+        return Err(AppError::validation(
+            "Файл не добавлен перетаскиванием. Перетащите его в окно чата.",
+        ));
+    }
+
+    let meta = fs::metadata(&canonical)
         .map_err(|err| AppError::validation(format!("Не удалось открыть файл: {err}")))?;
 
     if !meta.is_file() {
@@ -165,7 +176,7 @@ pub async fn attachment_upload(
     }
 
     let name = if name.trim().is_empty() {
-        Path::new(&path)
+        canonical
             .file_name()
             .map(|value| value.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".to_string())
@@ -173,11 +184,14 @@ pub async fn attachment_upload(
         name
     };
 
-    let file = File::open(&path)
+    let file = File::open(&canonical)
         .map_err(|err| AppError::validation(format!("Не удалось открыть файл: {err}")))?;
 
     let client = state.client();
     let attachment = upload_stream(&app, &client, file, size, &mime, &name).await?;
+
+    // Повторно тот же путь без нового drop уже не разрешён.
+    state.forget_dropped_path(&canonical);
     Ok(attachment.into())
 }
 
@@ -227,6 +241,97 @@ fn part_path(dest: &Path) -> PathBuf {
     dest.with_file_name(format!("{name}.part-{}", ulid::Ulid::new()))
 }
 
+/// Убирает недокачанные `.part-*` из кэша (включая превью).
+pub fn cleanup_parts() {
+    let root = files_dir();
+
+    for dir in [root.clone(), root.join("thumbs")] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.contains(".part-")
+                && let Err(err) = fs::remove_file(entry.path())
+            {
+                log::warn!("cleanup part {}: {err}", entry.path().display());
+            }
+        }
+    }
+}
+
+/// Расширения, которые нельзя запускать из кэша вложений.
+fn dangerous_extension(path: &Path) -> bool {
+    const BLOCKED: &[&str] = &[
+        "exe", "lnk", "bat", "cmd", "ps1", "scr", "msi", "com", "js", "vbs", "hta", "reg",
+    ];
+
+    path.extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .is_some_and(|value| BLOCKED.contains(&value.as_str()))
+}
+
+/// PE-файл по сигнатуре: кэш хранит блобы без расширения, поэтому одной
+/// проверки имени недостаточно.
+fn looks_like_pe(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic).is_ok() && &magic == b"MZ"
+}
+
+/// Заменяет `dest` готовым `part`. Старый файл не трогаем до успешной записи.
+fn replace_file(part: &Path, dest: &Path) -> Result<(), AppError> {
+    if fs::rename(part, dest).is_ok() {
+        return Ok(());
+    }
+
+    if !dest.exists() {
+        let _ = fs::remove_file(part);
+        return Err(AppError::internal("Не удалось сохранить файл"));
+    }
+
+    // Windows не переименовывает поверх существующего: откладываем старый.
+    let backup = part.with_extension("old");
+    let _ = fs::remove_file(&backup);
+    fs::rename(dest, &backup)
+        .map_err(|err| AppError::internal(format!("Не удалось заменить файл: {err}")))?;
+
+    match fs::rename(part, dest) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::rename(&backup, dest);
+            let _ = fs::remove_file(part);
+            Err(AppError::internal(format!(
+                "Не удалось сохранить файл: {err}"
+            )))
+        }
+    }
+}
+
+/// Mark-of-the-Web для скачанного файла (Windows ADS).
+fn mark_of_the_web(path: &Path) -> Result<(), AppError> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut ads = path.as_os_str().to_os_string();
+        ads.push(":Zone.Identifier");
+        fs::write(PathBuf::from(ads), "[ZoneTransfer]\r\nZoneId=3\r\n")
+            .map_err(|err| AppError::internal(format!("Не удалось пометить файл: {err}")))?;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = path;
+
+    Ok(())
+}
+
 async fn response_error(status: StatusCode, response: reqwest::Response) -> AppError {
     let body = response.text().await.unwrap_or_default();
 
@@ -235,17 +340,19 @@ async fn response_error(status: StatusCode, response: reqwest::Response) -> AppE
             envelope.error.code,
             envelope.error.message,
             envelope.error.request_id,
-        );
+        )
+        .with_status(status.as_u16());
     }
 
     if status == StatusCode::GONE {
-        return AppError::new("blob_expired", "Файл больше не хранится на сервере");
+        return AppError::new("blob_expired", "Файл больше не хранится на сервере")
+            .with_status(status.as_u16());
     }
     if status == StatusCode::NOT_FOUND {
-        return AppError::new("not_found", "Файл не найден");
+        return AppError::new("not_found", "Файл не найден").with_status(status.as_u16());
     }
 
-    AppError::new("internal", format!("HTTP {}", status.as_u16()))
+    AppError::new("internal", format!("HTTP {}", status.as_u16())).with_status(status.as_u16())
 }
 
 /// Качает тело блоба или превью в `dest` через временный файл.
@@ -259,6 +366,7 @@ async fn download_to(
     sha: &str,
     dest: &Path,
     progress: bool,
+    mark_web: bool,
 ) -> Result<(), AppError> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
@@ -286,13 +394,21 @@ async fn download_to(
         return Err(response_error(response.status(), response).await);
     }
 
+    // Размер проверяем до чтения тела: огромный ответ не начинаем качать.
     let total = response.content_length().unwrap_or(0);
+    if total > FILE_LIMIT {
+        return Err(AppError::new("payload_too_large", "Файл больше 50 МБ"));
+    }
+
     let part = part_path(dest);
     let mut file = File::create(&part)
         .map_err(|err| AppError::internal(format!("Не удалось создать файл: {err}")))?;
 
     let mut response = response;
     let mut received = 0u64;
+    let mut hasher = Sha256::new();
+    // У превью (`thumbs`) sha относится к оригиналу, поэтому не сверяем.
+    let verify_sha = endpoint == "blobs";
 
     loop {
         let chunk = match response.chunk().await {
@@ -305,6 +421,12 @@ async fn download_to(
             }
         };
 
+        if received + chunk.len() as u64 > FILE_LIMIT {
+            drop(file);
+            let _ = fs::remove_file(&part);
+            return Err(AppError::new("payload_too_large", "Файл больше 50 МБ"));
+        }
+
         if let Err(err) = file.write_all(&chunk) {
             drop(file);
             let _ = fs::remove_file(&part);
@@ -313,6 +435,7 @@ async fn download_to(
             )));
         }
 
+        hasher.update(&chunk);
         received += chunk.len() as u64;
         if progress {
             let _ = app.emit(
@@ -330,15 +453,26 @@ async fn download_to(
         .map_err(|err| AppError::internal(format!("Не удалось записать файл: {err}")))?;
     drop(file);
 
-    if dest.exists() {
-        fs::remove_file(dest)
-            .map_err(|err| AppError::internal(format!("Не удалось заменить файл: {err}")))?;
+    if verify_sha {
+        let digest = hasher.finalize();
+        let actual = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+
+        if !actual.eq_ignore_ascii_case(sha) {
+            let _ = fs::remove_file(&part);
+            return Err(AppError::internal(
+                "Скачанный файл повреждён: sha256 не совпал",
+            ));
+        }
     }
 
-    fs::rename(&part, dest).map_err(|err| {
-        let _ = fs::remove_file(&part);
-        AppError::internal(format!("Не удалось сохранить файл: {err}"))
-    })?;
+    replace_file(&part, dest)?;
+
+    if mark_web {
+        mark_of_the_web(dest)?;
+    }
 
     if progress {
         let _ = app.emit(
@@ -362,7 +496,7 @@ async fn ensure_cached(app: &AppHandle, state: &AppState, sha: &str) -> Result<P
 
     let dest = cache_file(&root, sha)?;
     let client = state.client();
-    download_to(app, &client, "blobs", sha, &dest, true).await?;
+    download_to(app, &client, "blobs", sha, &dest, true, false).await?;
     Ok(dest)
 }
 
@@ -391,7 +525,7 @@ pub async fn attachment_thumb(
 
     let dest = cache_file(&root, &sha)?;
     let client = state.client();
-    download_to(&app, &client, "thumbs", &sha, &dest, false).await?;
+    download_to(&app, &client, "thumbs", &sha, &dest, false, false).await?;
     Ok(dest.to_string_lossy().into_owned())
 }
 
@@ -437,22 +571,14 @@ pub async fn attachment_open(
     sha: String,
 ) -> Result<(), AppError> {
     let path = ensure_cached(&app, state.inner(), &sha).await?;
-    open_path(&path)
-}
 
-/// `attachment_save_as`: копирует из кэша или качает сразу в `dest`.
-#[tauri::command]
-pub async fn attachment_save_as(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    sha: String,
-    dest: String,
-) -> Result<(), AppError> {
-    if dest.trim().is_empty() {
-        return Err(AppError::validation("Укажите путь для сохранения"));
+    if dangerous_extension(&path) || looks_like_pe(&path) {
+        return Err(AppError::validation(
+            "Исполняемые файлы нельзя открыть из чата",
+        ));
     }
 
-    save_to(&app, &state, &sha, PathBuf::from(dest)).await
+    open_path(&path)
 }
 
 /// `attachment_save_dialog`: системный диалог «Сохранить как», затем копирование.
@@ -483,21 +609,33 @@ async fn save_to(
     sha: &str,
     dest: PathBuf,
 ) -> Result<(), AppError> {
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| AppError::internal(format!("Не удалось создать каталог: {err}")))?;
+    }
+
     if let Some(cached) = cache_hit(&files_dir(), sha) {
-        if let Some(parent) = dest.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|err| AppError::internal(format!("Не удалось создать каталог: {err}")))?;
+        let part = part_path(&dest);
+        if let Err(err) = fs::copy(&cached, &part) {
+            let _ = fs::remove_file(&part);
+            return Err(AppError::internal(format!(
+                "Не удалось сохранить файл: {err}"
+            )));
         }
 
-        fs::copy(&cached, &dest)
-            .map_err(|err| AppError::internal(format!("Не удалось сохранить файл: {err}")))?;
+        if let Err(err) = replace_file(&part, &dest) {
+            let _ = fs::remove_file(&part);
+            return Err(err);
+        }
+
+        mark_of_the_web(&dest)?;
         return Ok(());
     }
 
     let client = state.client();
-    download_to(app, &client, "blobs", sha, &dest, true).await
+    download_to(app, &client, "blobs", sha, &dest, true, true).await
 }
 
 #[cfg(test)]

@@ -2,6 +2,8 @@
 //!
 //! HTTP делает только `mm_api::Client`; UI получает JSON через `invoke`.
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -25,6 +27,8 @@ pub struct AppState {
     cache: Option<Arc<Cache>>,
     http: Http,
     stream: StreamHandle,
+    /// Пути, пришедшие нативным drag&drop. Только их разрешено загружать.
+    dropped: Mutex<HashSet<PathBuf>>,
 }
 
 impl AppState {
@@ -43,7 +47,43 @@ impl AppState {
             cache,
             http: Http::new(),
             stream: StreamHandle::new(),
+            dropped: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Запоминает пути из нативного drag&drop (канонические).
+    pub fn allow_dropped_paths(&self, paths: Vec<PathBuf>) {
+        let mut dropped = self
+            .dropped
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Защита от бесконечного роста, если событий много, а файлы не грузят.
+        if dropped.len() > 256 {
+            dropped.clear();
+        }
+
+        for path in paths {
+            if let Ok(path) = std::fs::canonicalize(path) {
+                dropped.insert(path);
+            }
+        }
+    }
+
+    /// Проверяет, что путь пришёл нативным drag&drop.
+    pub fn is_dropped_path(&self, path: &Path) -> bool {
+        self.dropped
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(path)
+    }
+
+    /// Убирает путь из разрешённых после успешной отправки.
+    pub fn forget_dropped_path(&self, path: &Path) {
+        self.dropped
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(path);
     }
 
     pub(crate) fn client(&self) -> Arc<Client> {
@@ -102,6 +142,28 @@ impl AppState {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *client = Arc::new(Client::new(url));
+
+        // Чужой сервер не должен видеть кэш прошлого.
+        if let Some(cache) = &self.cache
+            && let Err(err) = cache.wipe()
+        {
+            log::warn!("cache wipe on server change: {}", err.error.message);
+        }
+    }
+
+    /// Аккуратное завершение: останавливает поток, сбрасывает WAL и закрывает
+    /// соединение до `app.exit(0)`.
+    pub fn shutdown(&self) {
+        self.stream.stop();
+
+        if let Some(cache) = &self.cache {
+            if let Err(err) = cache.checkpoint() {
+                log::warn!("cache checkpoint: {}", err.error.message);
+            }
+            if let Err(err) = cache.close() {
+                log::warn!("cache close: {}", err.error.message);
+            }
+        }
     }
 }
 
@@ -258,10 +320,17 @@ pub async fn auth_restore(state: State<'_, AppState>) -> Result<Option<User>, Ap
             Ok(None)
         }
         Err(err) => {
-            client.clear_token();
-            if err.status() == Some(403) {
+            // 403 «нет прав» не убивает сессию; выходим только по явным
+            // кодам блокировки аккаунта.
+            let blocked = err
+                .api_error()
+                .is_some_and(|error| auth::is_account_blocked(&error.code));
+
+            if blocked {
+                client.clear_token();
                 let _ = auth::delete_token();
             }
+
             Err(AppError::from(err))
         }
     }
@@ -280,6 +349,12 @@ pub async fn auth_logout(state: State<'_, AppState>) -> Result<(), AppError> {
 
     if let Err(err) = auth::delete_token() {
         log::warn!("keyring clear failed: {:?}", err);
+    }
+
+    if let Some(cache) = &state.cache
+        && let Err(err) = cache.wipe()
+    {
+        log::warn!("cache wipe on logout: {}", err.error.message);
     }
 
     Ok(())
@@ -607,6 +682,7 @@ pub async fn messages_page(
 }
 
 /// Отправка: сначала outbox, затем сеть. `client_id` не меняется при повторах.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn message_send(
     app: AppHandle,
@@ -616,6 +692,7 @@ pub async fn message_send(
     attachment_ids: Vec<String>,
     reply_to_id: Option<String>,
     forward_ids: Vec<String>,
+    client_id: Option<String>,
 ) -> Result<Vec<Message>, AppError> {
     if text.trim().is_empty() && attachment_ids.is_empty() && forward_ids.is_empty() {
         return Err(AppError::validation("Введите сообщение"));
@@ -627,7 +704,11 @@ pub async fn message_send(
 
     let cache = state.cache()?;
     let client = state.client();
-    let client_id = ulid::Ulid::new().to_string();
+    // Повтор из UI приходит с тем же client_id: сервер не создаст дубль.
+    let client_id = client_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| ulid::Ulid::new().to_string());
     let now = now_ms();
     let me = cache.user_id()?.unwrap_or_default();
 
@@ -665,13 +746,15 @@ pub async fn message_send(
             }
             Ok(messages)
         }
-        Err(err) if err.is_network() => {
+        Err(err) if !err.is_client_rejection() => {
             let attempts = cache
                 .outbox_attempt_failed(&client_id, &err.error.message)
                 .unwrap_or(MAX_SEND_ATTEMPTS);
 
             if attempts >= MAX_SEND_ATTEMPTS {
-                cache.outbox_give_up(&client_id)?;
+                // Не удаляем outbox: сообщение можно повторить, в т.ч.
+                // автоматически после восстановления связи.
+                cache.outbox_mark_failed(&client_id)?;
                 emit_outbox(&app, &client_id, "failed", None, Some(&err.error.code));
 
                 return Ok(vec![Message {

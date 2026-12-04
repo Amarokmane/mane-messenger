@@ -8,6 +8,7 @@
 //! Cookie `mm_session` берётся из `mm_api::Client::token()` при каждом
 //! запросе: токен живёт в ядре и в UI не попадает.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -601,6 +602,11 @@ impl Http {
             return None;
         }
 
+        // SSRF: private/loopback/link-local не скачиваем даже после DNS.
+        if !is_public_url(&parsed).await {
+            return None;
+        }
+
         let response = self
             .http
             .get(parsed)
@@ -622,9 +628,21 @@ impl Http {
             return None;
         }
 
-        let bytes = response.bytes().await.ok()?;
-        if bytes.len() > LINK_IMAGE_LIMIT {
+        // Лимит проверяем по заголовку до чтения тела, затем по факту.
+        if response
+            .content_length()
+            .is_some_and(|length| length > LINK_IMAGE_LIMIT as u64)
+        {
             return None;
+        }
+
+        let mut response = response;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if bytes.len() + chunk.len() > LINK_IMAGE_LIMIT {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
         }
 
         let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -734,7 +752,8 @@ fn decode_error(status: StatusCode, bytes: &[u8]) -> AppError {
             envelope.error.code,
             envelope.error.message,
             envelope.error.request_id,
-        );
+        )
+        .with_status(status.as_u16());
     }
 
     let code = match status.as_u16() {
@@ -748,7 +767,62 @@ fn decode_error(status: StatusCode, bytes: &[u8]) -> AppError {
         _ => "internal",
     };
 
-    AppError::api(code, format!("HTTP {}", status.as_u16()), None)
+    AppError::api(code, format!("HTTP {}", status.as_u16()), None).with_status(status.as_u16())
+}
+
+/// Разрешён ли адрес для скачивания картинки: только публичные IP.
+async fn is_public_url(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let port = url.port_or_known_default().unwrap_or(443);
+
+    let Ok(addresses) = tokio::net::lookup_host((host, port)).await else {
+        return false;
+    };
+
+    let mut any = false;
+    for address in addresses {
+        any = true;
+        if !is_public_ip(address.ip()) {
+            return false;
+        }
+    }
+
+    any
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                // 0.0.0.0/8, 100.64/10 (CGNAT), 192.0.0.0/24.
+                || octets[0] == 0
+                || (octets[0] == 100 && (64..128).contains(&octets[1]))
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+
+            let segments = v6.segments();
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // fc00::/7 (unique local) и fe80::/10 (link-local).
+                || segments[0] & 0xfe00 == 0xfc00
+                || segments[0] & 0xffc0 == 0xfe80)
+        }
+    }
 }
 
 /// ULID: 26 символов Crockford base32 в верхнем регистре.

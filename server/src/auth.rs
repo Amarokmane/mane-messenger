@@ -40,6 +40,12 @@ const SESSION_RENEW_AFTER_MS: i64 = 86_400_000;
 const RESET_TTL_MS: i64 = 900_000;
 const SESSION_TOKEN_BYTES: usize = 32;
 const MAX_USER_AGENT_CHARS: usize = 256;
+const MAX_EMAIL_CHARS: usize = 254;
+const MAX_PASSWORD_CHARS: usize = 128;
+/// `users.last_seen` пишется не чаще раза в минуту на сессию.
+const LAST_SEEN_THROTTLE_MS: i64 = 60_000;
+/// `sessions.expires_at` продлевается не чаще, чем раз в 10 минут.
+const SESSION_RENEW_THROTTLE_MS: i64 = 600_000;
 pub(crate) const DUMMY_PASSWORD: &str = "mm-dummy-password-not-a-real-account";
 
 /// Объект пользователя из контракта §6.
@@ -127,6 +133,7 @@ struct SessionRow {
     id: String,
     user_id: String,
     expires_at: i64,
+    last_seen_at: i64,
 }
 
 #[derive(FromRow)]
@@ -158,12 +165,13 @@ impl FromRequestParts<AppState> for AuthUser {
         };
         let token_hash = Sha256::digest(token.as_bytes()).to_vec();
 
-        let session: Option<SessionRow> =
-            sqlx::query_as("SELECT id, user_id, expires_at FROM sessions WHERE token_hash = ?")
-                .bind(&token_hash)
-                .fetch_optional(&state.pool)
-                .await
-                .map_err(|err| db_error(err, &request_id, "auth session lookup"))?;
+        let session: Option<SessionRow> = sqlx::query_as(
+            "SELECT id, user_id, expires_at, last_seen_at FROM sessions WHERE token_hash = ?",
+        )
+        .bind(&token_hash)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|err| db_error(err, &request_id, "auth session lookup"))?;
 
         let Some(session) = session else {
             return Err(AppError::unauthenticated(request_id));
@@ -194,25 +202,45 @@ impl FromRequestParts<AppState> for AuthUser {
             return Err(AppError::unauthenticated(request_id));
         }
 
+        // Sliding-сессия: продлеваем, только если прошло не меньше 10 минут
+        // с прошлого продления (обычно раз в сутки — при подходе к истечению).
+        let last_renewed_at = session.expires_at.saturating_sub(SESSION_TTL_MS);
         let renew_at = session.expires_at - (SESSION_TTL_MS - SESSION_RENEW_AFTER_MS);
-        if now >= renew_at {
-            if let Err(err) = sqlx::query("UPDATE sessions SET expires_at = ? WHERE id = ?")
-                .bind(now + SESSION_TTL_MS)
+        let should_renew =
+            now >= renew_at && now.saturating_sub(last_renewed_at) >= SESSION_RENEW_THROTTLE_MS;
+        let should_touch = now.saturating_sub(session.last_seen_at) >= LAST_SEEN_THROTTLE_MS;
+
+        if should_renew {
+            if let Err(err) =
+                sqlx::query("UPDATE sessions SET expires_at = ?, last_seen_at = ? WHERE id = ?")
+                    .bind(now + SESSION_TTL_MS)
+                    .bind(now)
+                    .bind(&session.id)
+                    .execute(&state.pool)
+                    .await
+            {
+                tracing::warn!(error = %err, "failed to renew session");
+            }
+        } else if should_touch {
+            if let Err(err) = sqlx::query("UPDATE sessions SET last_seen_at = ? WHERE id = ?")
+                .bind(now)
                 .bind(&session.id)
                 .execute(&state.pool)
                 .await
             {
-                tracing::warn!(error = %err, "failed to renew session");
+                tracing::warn!(error = %err, "failed to touch session");
             }
         }
 
-        if let Err(err) = sqlx::query("UPDATE users SET last_seen = ? WHERE id = ?")
-            .bind(now)
-            .bind(&user.id)
-            .execute(&state.pool)
-            .await
-        {
-            tracing::warn!(error = %err, "failed to update last_seen");
+        if should_renew || should_touch {
+            if let Err(err) = sqlx::query("UPDATE users SET last_seen = ? WHERE id = ?")
+                .bind(now)
+                .bind(&user.id)
+                .execute(&state.pool)
+                .await
+            {
+                tracing::warn!(error = %err, "failed to update last_seen");
+            }
         }
 
         let ip = client_ip(
@@ -294,6 +322,20 @@ async fn register_inner(
     request_id: &RequestId,
     request: RegisterRequest,
 ) -> Result<User, AppError> {
+    let email = normalize_email(&request.email);
+    let display_name = request.display_name.trim().to_string();
+    if email.chars().count() > MAX_EMAIL_CHARS
+        || request.password.chars().count() > MAX_PASSWORD_CHARS
+        || !valid_email(&email)
+        || !valid_password(&request.password)
+        || !valid_display_name(&display_name)
+    {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+
+    // Argon2 — до BEGIN IMMEDIATE: транзакция не должна ждать хеширование.
+    let pass_hash = hash_password(state, &request.password, request_id).await?;
+
     let mut conn = state
         .pool
         .acquire()
@@ -304,7 +346,17 @@ async fn register_inner(
         .await
         .map_err(|err| db_error(err, request_id, "register begin"))?;
 
-    match register_in_tx(&mut conn, state, request_id, request).await {
+    match register_in_tx(
+        &mut conn,
+        state,
+        request_id,
+        request,
+        email,
+        display_name,
+        pass_hash,
+    )
+    .await
+    {
         Ok(user) => {
             sqlx::query("COMMIT")
                 .execute(&mut *conn)
@@ -326,6 +378,9 @@ async fn register_in_tx(
     state: &AppState,
     request_id: &RequestId,
     request: RegisterRequest,
+    email: String,
+    display_name: String,
+    pass_hash: String,
 ) -> Result<User, AppError> {
     let now = now_ms();
     let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
@@ -333,7 +388,6 @@ async fn register_in_tx(
         .await
         .map_err(|err| db_error(err, request_id, "register count"))?;
 
-    let email = normalize_email(&request.email);
     let code = request.code.as_deref().unwrap_or_default();
 
     if users == 0 {
@@ -372,15 +426,6 @@ async fn register_in_tx(
         return Err(AppError::email_taken(request_id.clone()));
     }
 
-    let display_name = request.display_name.trim().to_string();
-    if !valid_email(&email)
-        || !valid_password(&request.password)
-        || !valid_display_name(&display_name)
-    {
-        return Err(AppError::validation_failed(request_id.clone()));
-    }
-
-    let pass_hash = hash_password(state, &request.password, request_id).await?;
     let role = if users == 0 { "admin" } else { "user" };
     let id = Ulid::new().to_string();
 
@@ -470,6 +515,13 @@ pub async fn login(
 
     if let Err(retry_after) = state.login_limiter.check(&key) {
         return Err(AppError::too_many_attempts(request_id, retry_after));
+    }
+
+    // Длинные email/пароль отсекаем до Argon2, чтобы не платить за хеширование.
+    if email.chars().count() > MAX_EMAIL_CHARS
+        || request.password.chars().count() > MAX_PASSWORD_CHARS
+    {
+        return Err(AppError::validation_failed(request_id));
     }
 
     let user: Option<User> = sqlx::query_as(
@@ -779,6 +831,11 @@ pub async fn reset_password(
         return Err(AppError::rate_limited(request_id, retry_after));
     }
 
+    if request.email.chars().count() > MAX_EMAIL_CHARS
+        || request.new_password.chars().count() > MAX_PASSWORD_CHARS
+    {
+        return Err(AppError::validation_failed(request_id));
+    }
     if !valid_password(&request.new_password) {
         return Err(AppError::validation_failed(request_id));
     }
@@ -1063,6 +1120,14 @@ fn attach_cookie(
 
 pub fn session_cookie_value(headers: &HeaderMap) -> Option<&str> {
     cookie_value(headers, SESSION_COOKIE)
+}
+
+/// Похож ли токен на сессионный: 32 байта base64url без паддинга.
+/// Нужен общему лимитеру, чтобы не заводить ключ по произвольной cookie.
+pub fn valid_session_token(token: &str) -> bool {
+    URL_SAFE_NO_PAD
+        .decode(token)
+        .is_ok_and(|bytes| bytes.len() == SESSION_TOKEN_BYTES)
 }
 
 fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {

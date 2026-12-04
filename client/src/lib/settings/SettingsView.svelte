@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import Toggle from '../Toggle.svelte';
   import { auth } from '../auth.svelte';
+  import { connection } from '../connection.svelte';
   import { hasTauriBridge } from '../ipc';
   import { layout } from '../layout.svelte';
   import { notifications } from '../notifications.svelte';
@@ -30,6 +31,16 @@
               : updates.state === 'error'
                 ? `Ошибка: ${updates.error ?? 'неизвестно'}`
                 : 'Не проверялось',
+  );
+
+  const connectionStatus = $derived(
+    connection.connecting
+      ? 'Синхронизация…'
+      : connection.state === 'offline'
+        ? 'Нет соединения'
+        : connection.state === 'reconnecting'
+          ? 'Переподключение…'
+          : 'Подключено',
   );
 
   let autostart = $state(false);
@@ -271,8 +282,13 @@
         <div class="row">
           <span class="label">Соединение</span>
           <span class="value status">
-            <span class="dot" aria-hidden="true"></span>
-            Подключено
+            <span
+              class="dot"
+              class:warn={connection.warning}
+              class:offline={connection.state === 'offline'}
+              aria-hidden="true"
+            ></span>
+            {connectionStatus}
           </span>
         </div>
       </div>
@@ -480,6 +496,14 @@
     height: 8px;
     border-radius: 999px;
     background: var(--success);
+  }
+
+  .dot.warn {
+    background: var(--warning);
+  }
+
+  .dot.offline {
+    background: var(--danger);
   }
 
   @media (max-width: 899px) {

@@ -29,7 +29,7 @@ docker compose up -d --build
 
 ```bash
 cd client
-npm install
+npm ci
 npm run desktop:dev
 ```
 

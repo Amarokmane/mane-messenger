@@ -92,6 +92,11 @@ export interface Message {
   sentAt: number;
   own: boolean;
   status?: MessageStatus;
+  /**
+   * Клиентский ULID отправки. По нему pending схлопывается с пришедшим
+   * `message.new`, даже если текст успели отредактировать или вложений несколько.
+   */
+  clientId?: string;
   /** Причина `failed` от сервера; у локальной ошибки — текст ошибки. */
   failReason?: string | null;
   /** Сообщение удалено «у всех»: вместо текста — «Сообщение удалено». */

@@ -97,7 +97,6 @@ export interface AttachmentTransport {
   attachmentPath(sha: string): Maybe<string | null>;
   attachmentDownload(sha: string): Promise<unknown>;
   attachmentOpen(sha: string): Maybe<unknown>;
-  attachmentSaveAs(sha: string, dest?: string | null): Maybe<unknown>;
   attachmentSave(sha: string, name: string): Maybe<unknown>;
   blobUrl(sha: string): Maybe<string | null>;
   thumbUrl(sha: string): Maybe<string | null>;
@@ -238,14 +237,8 @@ export async function downloadAttachment(sha: string): Promise<void> {
 export async function saveAttachment(
   sha: string,
   name?: string,
-  dest?: string | null,
 ): Promise<void> {
-  const api = requireApi();
-  if (dest) {
-    await api.attachmentSaveAs(sha, dest);
-    return;
-  }
-  await api.attachmentSave(sha, name ?? sha);
+  await requireApi().attachmentSave(sha, name ?? sha);
 }
 
 async function resolveUrl(
@@ -332,6 +325,7 @@ export async function sendWithAttachments(
   attachmentIds: string[] = [],
   replyToId: string | null = null,
   forwardIds: string[] = [],
+  clientId?: string,
 ): Promise<MessageDto[]> {
   // Вызываем метод на самом транспорте: WebTransport использует `this.request`,
   // при отрыве метода от объекта `this` становится undefined.
@@ -341,6 +335,7 @@ export async function sendWithAttachments(
     attachmentIds,
     replyToId,
     forwardIds,
+    clientId,
   );
   return sentList(raw);
 }

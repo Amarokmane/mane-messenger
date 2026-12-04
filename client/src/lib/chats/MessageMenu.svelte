@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import type { Message } from '../types';
   import { copyTextOf } from './message-meta';
 
@@ -11,6 +12,9 @@
     onforward,
     ondelete,
     onselect,
+    onretry,
+    ondiscard,
+    onclose,
   }: {
     x: number;
     y: number;
@@ -20,6 +24,9 @@
     onforward?: (ids: string[]) => void;
     ondelete?: (messages: Message[], scope: 'me' | 'all') => void;
     onselect?: (messages: Message[]) => void;
+    onretry?: (message: Message) => void;
+    ondiscard?: (message: Message) => void;
+    onclose?: () => void;
   } = $props();
 
   let menu = $state<HTMLDivElement | null>(null);
@@ -27,12 +34,23 @@
   let left = $state(0);
 
   const single = $derived(messages.length === 1 ? messages[0] : null);
+  const failed = $derived(single !== null && single.status === 'failed');
   const copyBody = $derived(copyTextOf(messages));
   const canCopy = $derived(copyBody.length > 0);
-  const canReply = $derived(single !== null && !single.deleted);
-  const canForward = $derived(messages.length > 0 && messages.length <= 20);
+  const canReply = $derived(
+    single !== null && !single.deleted && single.status !== 'failed',
+  );
+  const canForward = $derived(
+    messages.length > 0 &&
+      messages.length <= 20 &&
+      messages.every((message) => message.status !== 'failed'),
+  );
   const canDeleteAll = $derived(
-    messages.length > 0 && messages.every((message) => message.own && !message.deleted),
+    messages.length > 0 &&
+      messages.every(
+        (message) =>
+          message.own && !message.deleted && message.status !== 'failed',
+      ),
   );
 
   /** Прижимаем карточку к границам окна после измерения. */
@@ -49,9 +67,69 @@
     top = Math.max(gap, Math.min(y, window.innerHeight - rect.height - gap));
   });
 
+  /** Escape закрывает, Tab ходит по пунктам, фокус возвращается на «⋯». */
+  $effect(() => {
+    const node = menu;
+    if (!node) return;
+    const root: HTMLElement = node;
+
+    const previous =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    function onKeydown(event: KeyboardEvent): void {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onclose?.();
+        return;
+      }
+
+      if (event.key !== 'Tab') return;
+      const items = Array.from(
+        root.querySelectorAll<HTMLElement>('button:not([disabled])'),
+      );
+      if (items.length === 0) {
+        event.preventDefault();
+        return;
+      }
+
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+
+      if (event.shiftKey && (active === first || !root.contains(active))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || !root.contains(active))) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+
+    root.addEventListener('keydown', onKeydown);
+    void tick().then(() => {
+      root.querySelector<HTMLElement>('button:not([disabled])')?.focus();
+    });
+
+    return () => {
+      root.removeEventListener('keydown', onKeydown);
+      if (previous?.isConnected) previous.focus();
+    };
+  });
+
   function reply(): void {
     if (!single || !canReply) return;
     onreply?.(single);
+  }
+
+  function retry(): void {
+    if (!single || single.status !== 'failed') return;
+    onretry?.(single);
+  }
+
+  function discard(): void {
+    if (!single || single.status !== 'failed') return;
+    ondiscard?.(single);
   }
 
   function copy(): void {
@@ -83,43 +161,57 @@
   style:top="{top}px"
   style:left="{left}px"
 >
-  {#if single}
-    <button
-      type="button"
-      role="menuitem"
-      class="item"
-      disabled={!canReply}
-      onclick={reply}
-    >
-      Ответить
+  {#if failed}
+    <button type="button" role="menuitem" class="item" onclick={retry}>
+      Повторить отправку
     </button>
-  {/if}
-  <button type="button" role="menuitem" class="item" disabled={!canCopy} onclick={copy}>
-    Копировать
-  </button>
-  <button
-    type="button"
-    role="menuitem"
-    class="item"
-    disabled={!canForward}
-    onclick={forward}
-  >
-    Переслать
-  </button>
-  <button type="button" role="menuitem" class="item" onclick={() => remove('me')}>
-    Удалить у себя
-  </button>
-  {#if canDeleteAll}
     <button
       type="button"
       role="menuitem"
       class="item danger"
-      onclick={() => remove('all')}
+      onclick={discard}
     >
-      Удалить у всех
+      Удалить
     </button>
+  {:else}
+    {#if single}
+      <button
+        type="button"
+        role="menuitem"
+        class="item"
+        disabled={!canReply}
+        onclick={reply}
+      >
+        Ответить
+      </button>
+    {/if}
+    <button type="button" role="menuitem" class="item" disabled={!canCopy} onclick={copy}>
+      Копировать
+    </button>
+    <button
+      type="button"
+      role="menuitem"
+      class="item"
+      disabled={!canForward}
+      onclick={forward}
+    >
+      Переслать
+    </button>
+    <button type="button" role="menuitem" class="item" onclick={() => remove('me')}>
+      Удалить у себя
+    </button>
+    {#if canDeleteAll}
+      <button
+        type="button"
+        role="menuitem"
+        class="item danger"
+        onclick={() => remove('all')}
+      >
+        Удалить у всех
+      </button>
+    {/if}
+    <button type="button" role="menuitem" class="item" onclick={select}>Выделить</button>
   {/if}
-  <button type="button" role="menuitem" class="item" onclick={select}>Выделить</button>
 </div>
 
 <style>

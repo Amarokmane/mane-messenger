@@ -82,12 +82,42 @@ interface RequestOptions {
   body?: unknown;
   query?: Query;
   confirmPassword?: string;
+  /** Переопределяет таймаут запроса, мс: загрузка/скачивание файлов — дольше. */
+  timeoutMs?: number;
 }
 
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const PING_MS = 25_000;
 const DEAD_MS = 60_000;
 const MAX_BACKOFF_SEC = 30;
+/** Обычный запрос не должен висеть дольше 20 с: иначе UI «зависает» без ошибки. */
+const REQUEST_TIMEOUT_MS = 20_000;
+/** Загрузка/докачка файла может идти долго, но не бесконечно. */
+const FILE_TIMEOUT_MS = 120_000;
+
+/**
+ * `fetch` с таймаутом и понятной сетевой ошибкой. Код `local.network`
+ * сохранён: его уже понимают `toAppError` и баннер соединения.
+ */
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } catch {
+    if (controller.signal.aborted) {
+      throw new IpcError('local.network', 'Превышено время ожидания ответа сервера');
+    }
+    throw new IpcError('local.network', 'Нет связи с сервером');
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
 
 function isUlid(value: string): boolean {
   return /^[0-9A-HJKMNP-TV-Z]{26}$/i.test(value);
@@ -252,6 +282,8 @@ export class WebTransport implements Transport {
   private stateHandlers = new Set<(state: ConnectionState) => void>();
   /** mime загруженных в этой сессии вложений: id → mime, для выбора `kind`. */
   private attachmentMimes = new Map<string, string>();
+  /** Последний id сообщения из потока: уходит в `hello.last_seen_id` после реконнекта. */
+  private lastSeenId: string | null = null;
 
   // ── HTTP ────────────────────────────────────────────────────────────────
 
@@ -272,18 +304,16 @@ export class WebTransport implements Transport {
       headers['X-Confirm-Password'] = options.confirmPassword;
     }
 
-    let response: Response;
-
-    try {
-      response = await fetch(withQuery(path, options.query), {
+    const response = await fetchWithTimeout(
+      withQuery(path, options.query),
+      {
         method,
         credentials: 'include',
         headers,
         body: options.body === undefined ? undefined : JSON.stringify(options.body),
-      });
-    } catch {
-      throw new IpcError('local.network', 'Нет связи с сервером');
-    }
+      },
+      options.timeoutMs ?? REQUEST_TIMEOUT_MS,
+    );
 
     if (!response.ok) {
       throw toIpcError(response.status, await safeText(response));
@@ -507,6 +537,7 @@ export class WebTransport implements Transport {
     attachmentIds: string[] = [],
     replyToId?: string | null,
     forwardIds: string[] = [],
+    clientId?: string,
   ): Promise<MessageDto[]> {
     const kind = attachmentKind(
       attachmentIds.map((id) => this.attachmentMimes.get(id)),
@@ -516,7 +547,7 @@ export class WebTransport implements Transport {
       `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
       {
         body: {
-          client_id: newClientId(),
+          client_id: clientId ?? newClientId(),
           body,
           kind,
           attachment_ids: attachmentIds,
@@ -559,10 +590,9 @@ export class WebTransport implements Transport {
   }
 
   async uploadAvatar(bytes: Uint8Array, contentType: string): Promise<string | null> {
-    let response: Response;
-
-    try {
-      response = await fetch('/api/v1/me/avatar', {
+    const response = await fetchWithTimeout(
+      '/api/v1/me/avatar',
+      {
         method: 'POST',
         credentials: 'include',
         headers: {
@@ -570,10 +600,9 @@ export class WebTransport implements Transport {
           'Content-Type': contentType,
         },
         body: bytes as unknown as BodyInit,
-      });
-    } catch {
-      throw new IpcError('local.network', 'Нет связи с сервером');
-    }
+      },
+      FILE_TIMEOUT_MS,
+    );
 
     if (!response.ok) {
       throw toIpcError(response.status, await safeText(response));
@@ -604,7 +633,7 @@ export class WebTransport implements Transport {
     const begin = await this.request<{ upload_id: string; chunk_size?: number }>(
       'POST',
       '/api/v1/uploads',
-      { body: { size: file.size, mime, name: file.name } },
+      { body: { size: file.size, mime, name: file.name }, timeoutMs: FILE_TIMEOUT_MS },
     );
 
     const chunkSize =
@@ -617,12 +646,16 @@ export class WebTransport implements Transport {
       let sent = 0;
       for (let offset = 0; offset < file.size; offset += chunkSize) {
         const end = Math.min(offset + chunkSize, file.size);
-        const response = await fetch(`${uploadUrl}/${offset / chunkSize}`, {
-          method: 'PUT',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          body: file.slice(offset, end),
-        });
+        const response = await fetchWithTimeout(
+          `${uploadUrl}/${offset / chunkSize}`,
+          {
+            method: 'PUT',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: file.slice(offset, end),
+          },
+          FILE_TIMEOUT_MS,
+        );
 
         if (!response.ok) {
           throw toIpcError(response.status, await safeText(response));
@@ -641,6 +674,7 @@ export class WebTransport implements Transport {
       const raw = await this.request<{ attachment: AttachmentDto }>(
         'POST',
         `${uploadUrl}/complete`,
+        { timeoutMs: FILE_TIMEOUT_MS },
       );
       const attachment = withSha(unwrap<AttachmentDto>(raw, 'attachment'));
       this.attachmentMimes.set(attachment.id, attachment.mime);
@@ -786,10 +820,14 @@ export class WebTransport implements Transport {
   }
 
   private async resolveUsername(query: string): Promise<UserDto> {
-    const items = await this.searchUsers(query);
-    const first = items[0];
-    if (!first) throw new IpcError('not_found', 'Пользователь не найден');
-    return first;
+    // `@nick` — точный ник, а не «первый похожий»: иначе открывается чужой чат.
+    const nick = query.trim().replace(/^@/, '').toLowerCase();
+    if (!nick) throw new IpcError('not_found', 'Пользователь не найден');
+
+    const items = await this.searchUsers(nick);
+    const exact = items.find((user) => (user.username ?? '').toLowerCase() === nick);
+    if (!exact) throw new IpcError('not_found', 'Пользователь не найден');
+    return exact;
   }
 
   // ── admin ───────────────────────────────────────────────────────────────
@@ -971,6 +1009,7 @@ export class WebTransport implements Transport {
 
   async streamStop(): Promise<void> {
     this.started = false;
+    this.lastSeenId = null;
     this.clearReconnect();
     this.clearPing();
 
@@ -1035,7 +1074,8 @@ export class WebTransport implements Transport {
       this.attempt = 0;
       this.lastActivity = Date.now();
       this.setState('online');
-      this.send({ t: 'hello', last_seen_id: null });
+      // Не null: после обрыва сервер сможет дослать пропущенное с этой точки.
+      this.send({ t: 'hello', last_seen_id: this.lastSeenId });
       this.startPing();
     };
 
@@ -1057,6 +1097,13 @@ export class WebTransport implements Transport {
         return;
       }
       if (frame.t === 'pong') return;
+
+      if (frame.t === 'message.new') {
+        const message = (frame as { message?: { id?: unknown } }).message;
+        if (message && typeof message.id === 'string' && message.id) {
+          this.lastSeenId = message.id;
+        }
+      }
 
       for (const handler of this.eventHandlers) {
         handler(frame as unknown as StreamEvent);

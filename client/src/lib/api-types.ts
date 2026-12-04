@@ -201,7 +201,7 @@ export interface PushSubscriptionInput {
 }
 
 export type StreamEvent =
-  | { t: 'hello'; user_id: string; server_time: number }
+  | { t: 'hello'; user_id: string; server_time: number; last_seen_id?: string | null }
   | { t: 'message.new'; message: MessageDto }
   | { t: 'message.delivered'; conversation_id: string; ids: string[] }
   | { t: 'message.read'; conversation_id: string; up_to: string }

@@ -4,8 +4,11 @@
 //! Каталог кадров — Docs/SPEC-PROTOCOL.md §9.1.
 
 use std::{
-    collections::HashMap,
-    sync::Mutex,
+    collections::{HashMap, HashSet},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -23,7 +26,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tokio::{
-    sync::mpsc::UnboundedSender,
+    sync::mpsc::{self, Sender},
     time::{interval, MissedTickBehavior},
 };
 use ulid::Ulid;
@@ -40,12 +43,26 @@ const MAX_FRAME_BYTES: usize = 64 * 1024;
 const MAX_FRAMES_PER_SECOND: u32 = 20;
 const ULID_LEN: usize = 26;
 const LOCAL_ORIGIN: &str = "http://localhost:8081";
+/// Очередь исходящих кадров одного соединения. Переполнение — медленный
+/// клиент, соединение закрывается.
+const OUTBOUND_QUEUE: usize = 256;
+/// Сколько соединений допускается на пользователя и всего.
+const MAX_CONNECTIONS_PER_USER: usize = 5;
+const MAX_CONNECTIONS: usize = 512;
+/// Предел ids в кадре `delivered`.
+const MAX_DELIVERED_IDS: usize = 100;
 
 /// Соединения пользователя. У одного аккаунта в MVP одно устройство,
 /// но храним вектор: переподключение не должно терять предыдущее.
+/// Идентификатор соединения нужен, чтобы при переполнении очереди убрать
+/// именно его и закрыть сокет.
+type ConnectionId = u64;
+type Clients = HashMap<String, Vec<(ConnectionId, Sender<String>)>>;
+
 #[derive(Default)]
 pub struct Hub {
-    clients: Mutex<HashMap<String, Vec<UnboundedSender<String>>>>,
+    clients: Mutex<Clients>,
+    next_id: AtomicU64,
 }
 
 impl Hub {
@@ -53,27 +70,39 @@ impl Hub {
         Self::default()
     }
 
-    pub fn register(&self, user_id: &str, tx: UnboundedSender<String>) {
+    /// Регистрирует соединение; `None` — превышен лимит на пользователя
+    /// или общий лимит соединений.
+    pub fn register(&self, user_id: &str, tx: Sender<String>) -> Option<u64> {
         let mut clients = self.clients.lock().expect("hub mutex");
-        clients.entry(user_id.to_string()).or_default().push(tx);
+        let total = clients.values().map(Vec::len).sum::<usize>();
+        if total >= MAX_CONNECTIONS {
+            return None;
+        }
+        let list = clients.entry(user_id.to_string()).or_default();
+        if list.len() >= MAX_CONNECTIONS_PER_USER {
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        list.push((id, tx));
+        Some(id)
     }
 
-    pub fn unregister(&self, user_id: &str, tx: &UnboundedSender<String>) {
+    pub fn unregister(&self, user_id: &str, connection_id: u64) {
         let mut clients = self.clients.lock().expect("hub mutex");
         if let Some(list) = clients.get_mut(user_id) {
-            list.retain(|other| !other.same_channel(tx));
+            list.retain(|(id, _)| *id != connection_id);
             if list.is_empty() {
                 clients.remove(user_id);
             }
         }
     }
 
-    /// Отправить кадр всем соединениям пользователя. Мёртвые соединения
-    /// удаляются на месте: `send` вернёт ошибку, если получатель закрыт.
+    /// Отправить кадр всем соединениям пользователя. Мёртвое или медленное
+    /// соединение (очередь переполнена) удаляется: его сокет закроется.
     pub fn send_to(&self, user_id: &str, frame: &str) {
         let mut clients = self.clients.lock().expect("hub mutex");
         if let Some(list) = clients.get_mut(user_id) {
-            list.retain(|tx| tx.send(frame.to_string()).is_ok());
+            list.retain(|(_, tx)| tx.try_send(frame.to_string()).is_ok());
             if list.is_empty() {
                 clients.remove(user_id);
             }
@@ -144,8 +173,13 @@ fn check_origin(
 }
 
 async fn handle_socket(state: AppState, user_id: String, socket: WebSocket) {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    state.hub.register(&user_id, tx.clone());
+    let (tx, mut rx) = mpsc::channel::<String>(OUTBOUND_QUEUE);
+    let Some(connection_id) = state.hub.register(&user_id, tx) else {
+        // Лимит соединений: сокет уже апгрейжен, вежливо закрываем.
+        let (mut sink, _) = socket.split();
+        close_with(&mut sink, 1008, "too many connections").await;
+        return;
+    };
 
     let (mut sink, mut stream) = socket.split();
 
@@ -156,7 +190,7 @@ async fn handle_socket(state: AppState, user_id: String, socket: WebSocket) {
     })
     .to_string();
     if sink.send(Message::Text(hello.into())).await.is_err() {
-        state.hub.unregister(&user_id, &tx);
+        state.hub.unregister(&user_id, connection_id);
         return;
     }
 
@@ -234,7 +268,7 @@ async fn handle_socket(state: AppState, user_id: String, socket: WebSocket) {
         }
     }
 
-    state.hub.unregister(&user_id, &tx);
+    state.hub.unregister(&user_id, connection_id);
     if !state.hub.is_online(&user_id) {
         let offline = presence_frame(&user_id, false);
         for peer in conversation_peers(&state.pool, &user_id).await {
@@ -297,37 +331,69 @@ async fn close_with(
 
 async fn handle_delivered(state: &AppState, user_id: &str, ids: &[String]) {
     let now = now_ms();
-    let mut events: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut seen = HashSet::new();
+    let candidates: Vec<&str> = ids
+        .iter()
+        .take(MAX_DELIVERED_IDS)
+        .filter(|id| is_ulid(id))
+        .map(String::as_str)
+        .filter(|id| seen.insert(*id))
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
 
-    for id in ids {
-        if !is_ulid(id) {
-            continue;
-        }
-        let row: Result<Option<(String, String)>, _> = sqlx::query_as(
-            "SELECT conversation_id, sender_id FROM messages \
-             WHERE id = ? AND sender_id <> ? AND delivered_at IS NULL",
-        )
-        .bind(id)
+    // Один SELECT: только сообщения, где пользователь — член беседы.
+    let placeholders = vec!["?"; candidates.len()].join(",");
+    let select = format!(
+        "SELECT m.id, m.conversation_id, m.sender_id FROM messages m \
+         WHERE m.id IN ({placeholders}) AND m.sender_id <> ? AND m.delivered_at IS NULL \
+           AND EXISTS (SELECT 1 FROM conversation_members cm \
+                       WHERE cm.conversation_id = m.conversation_id AND cm.user_id = ?)"
+    );
+    let mut query = sqlx::query_as::<_, (String, String, String)>(&select);
+    for id in &candidates {
+        query = query.bind(id);
+    }
+    let rows = match query
         .bind(user_id)
-        .fetch_optional(&state.pool)
-        .await;
-        let Ok(Some((conversation_id, sender_id))) = row else {
-            continue;
-        };
-        let updated = sqlx::query(
-            "UPDATE messages SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL",
-        )
-        .bind(now)
-        .bind(id)
-        .execute(&state.pool)
-        .await;
-        if updated.is_err() {
-            continue;
+        .bind(user_id)
+        .fetch_all(&state.pool)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(error = %err, "delivered lookup failed");
+            return;
         }
+    };
+    if rows.is_empty() {
+        return;
+    }
+
+    // Один UPDATE на весь батч; членство проверяется ещё раз на случай гонки.
+    let update_placeholders = vec!["?"; rows.len()].join(",");
+    let update = format!(
+        "UPDATE messages SET delivered_at = ? WHERE id IN ({update_placeholders}) \
+         AND delivered_at IS NULL \
+         AND EXISTS (SELECT 1 FROM conversation_members cm \
+                     WHERE cm.conversation_id = messages.conversation_id AND cm.user_id = ?)"
+    );
+    let mut update = sqlx::query(&update).bind(now);
+    for (id, _, _) in &rows {
+        update = update.bind(id);
+    }
+    if let Err(err) = update.bind(user_id).execute(&state.pool).await {
+        tracing::warn!(error = %err, "delivered update failed");
+        return;
+    }
+
+    let mut events: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for (id, conversation_id, sender_id) in rows {
         events
             .entry((sender_id, conversation_id))
             .or_default()
-            .push(id.clone());
+            .push(id);
     }
 
     for ((sender_id, conversation_id), ids) in events {
