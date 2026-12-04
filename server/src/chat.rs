@@ -15,7 +15,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use rand::{thread_rng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Mutex, OnceLock},
@@ -386,9 +386,7 @@ async fn create_conversation(
         return Err(AppError::validation_failed(request_id.clone()));
     }
 
-    let direct_key = direct_key(&auth.user.id, &peer_id);
     let now = now_ms();
-    let new_id = new_ulid();
 
     let mut tx = state
         .pool
@@ -396,52 +394,12 @@ async fn create_conversation(
         .await
         .map_err(|err| db_error(err, request_id, "conversation begin"))?;
 
-    let inserted = sqlx::query(
-        "INSERT INTO conversations (id, kind, direct_key, created_at, updated_at) \
-         VALUES (?, 'direct', ?, ?, ?)",
-    )
-    .bind(&new_id)
-    .bind(&direct_key)
-    .bind(now)
-    .bind(now)
-    .execute(&mut *tx)
-    .await;
+    let (conversation_id, created) =
+        ensure_direct_conversation(&mut tx, &auth.user.id, &peer_id, now, request_id).await?;
 
-    let (conversation_id, created) = match inserted {
-        Ok(_) => {
-            for member in [&auth.user.id, &peer_id] {
-                sqlx::query(
-                    "INSERT OR IGNORE INTO conversation_members (conversation_id, user_id) \
-                     VALUES (?, ?)",
-                )
-                .bind(&new_id)
-                .bind(member)
-                .execute(&mut *tx)
-                .await
-                .map_err(|err| db_error(err, request_id, "conversation member insert"))?;
-            }
-            tx.commit()
-                .await
-                .map_err(|err| db_error(err, request_id, "conversation commit"))?;
-            (new_id, true)
-        }
-        Err(err) if is_unique_violation(&err) => {
-            tx.rollback()
-                .await
-                .map_err(|err| db_error(err, request_id, "conversation rollback"))?;
-            let existing: Option<String> =
-                sqlx::query_scalar("SELECT id FROM conversations WHERE direct_key = ?")
-                    .bind(&direct_key)
-                    .fetch_optional(&state.pool)
-                    .await
-                    .map_err(|err| db_error(err, request_id, "conversation existing"))?;
-            let Some(existing) = existing else {
-                return Err(AppError::internal(request_id.clone()));
-            };
-            (existing, false)
-        }
-        Err(err) => return Err(db_error(err, request_id, "conversation insert")),
-    };
+    tx.commit()
+        .await
+        .map_err(|err| db_error(err, request_id, "conversation commit"))?;
 
     let row: Option<ConversationRow> = sqlx::query_as(&format!(
         "{CONVERSATION_SELECT} WHERE c.id = ? AND EXISTS (SELECT 1 FROM conversation_members me \
@@ -1933,6 +1891,59 @@ async fn find_by_client_id(
         .fetch_optional(pool)
         .await
         .map_err(|err| db_error(err, request_id, "message by client id"))
+}
+
+/// Находит или создаёт direct-беседу пары в текущем соединении.
+///
+/// Возвращает `(id, created)`. `ON CONFLICT` не даёт гонке двух запросов
+/// создать вторую беседу; состав участников задаётся только при вставке.
+pub(crate) async fn ensure_direct_conversation(
+    conn: &mut SqliteConnection,
+    a: &str,
+    b: &str,
+    now: i64,
+    request_id: &RequestId,
+) -> Result<(String, bool), AppError> {
+    let key = direct_key(a, b);
+    let new_id = new_ulid();
+
+    let inserted = sqlx::query(
+        "INSERT INTO conversations (id, kind, direct_key, created_at, updated_at) \
+         VALUES (?, 'direct', ?, ?, ?) ON CONFLICT(direct_key) DO NOTHING",
+    )
+    .bind(&new_id)
+    .bind(&key)
+    .bind(now)
+    .bind(now)
+    .execute(&mut *conn)
+    .await
+    .map_err(|err| db_error(err, request_id, "conversation insert"))?;
+
+    if inserted.rows_affected() == 1 {
+        for member in [a, b] {
+            sqlx::query(
+                "INSERT OR IGNORE INTO conversation_members (conversation_id, user_id) \
+                 VALUES (?, ?)",
+            )
+            .bind(&new_id)
+            .bind(member)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| db_error(err, request_id, "conversation member insert"))?;
+        }
+        return Ok((new_id, true));
+    }
+
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT id FROM conversations WHERE direct_key = ?")
+            .bind(&key)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|err| db_error(err, request_id, "conversation existing"))?;
+
+    existing
+        .map(|id| (id, false))
+        .ok_or_else(|| AppError::internal(request_id.clone()))
 }
 
 fn direct_key(a: &str, b: &str) -> String {

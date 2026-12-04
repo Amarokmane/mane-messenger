@@ -1,13 +1,24 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import Avatar from '../Avatar.svelte';
   import { auth } from '../auth.svelte';
   import { errorText } from '../ipc';
+  import type { InviteInfo } from '../types';
+
+  /** Карточка пригласившего: `/invite/<code>` подставляет её над формой. */
+  let {
+    invite = null,
+    initialCode = null,
+  }: { invite?: InviteInfo | null; initialCode?: string | null } = $props();
 
   let email = $state('');
   let displayName = $state('');
   let password = $state('');
   let confirm = $state('');
-  let code = $state('');
+  let code = $state(initialCode ?? '');
+  const inviterInitials = $derived(
+    (invite?.inviter?.display_name ?? '?').trim().slice(0, 2).toUpperCase() || '?',
+  );
 
   let localErrors = $state<{
     email?: string;
@@ -19,10 +30,11 @@
 
   const config = $derived(auth.config);
   const codeVisible = $derived(
-    !!config &&
-      (config.signup_code_required ||
-        config.bootstrap_required ||
-        config.registration === 'invite'),
+    !!invite ||
+      (!!config &&
+        (config.signup_code_required ||
+          config.bootstrap_required ||
+          config.registration === 'invite')),
   );
   const loading = $derived(
     auth.configLoading || (!auth.config && !auth.configError),
@@ -148,6 +160,19 @@
         <p class="auth-sub">Создание аккаунта</p>
       </div>
 
+      {#if invite?.inviter}
+        <div class="invite-card">
+          <Avatar initials={inviterInitials} src={invite.inviter.avatar_url} size={52} />
+          <div class="invite-who">
+            <span class="invite-label">Вас пригласил</span>
+            <span class="invite-name">{invite.inviter.display_name}</span>
+            {#if invite.inviter.username}
+              <span class="invite-nick">@{invite.inviter.username}</span>
+            {/if}
+          </div>
+        </div>
+      {/if}
+
       <label class="auth-field">
         <span class="auth-label">Email</span>
         <input
@@ -219,7 +244,7 @@
         {/if}
       </label>
 
-      {#if codeVisible}
+      {#if codeVisible && !invite}
         <label class="auth-field">
           <span class="auth-label">Код</span>
           <input
@@ -238,8 +263,8 @@
         </label>
       {/if}
 
-      {#if !codeVisible && codeError}
-        <p class="auth-error">{codeError}</p>
+      {#if (!codeVisible || invite) && codeError}
+        <p class="auth-error" role="alert">{codeError}</p>
       {/if}
 
       {#if generalError}
@@ -261,3 +286,43 @@
     </form>
   </div>
 {/if}
+
+<style>
+  .invite-card {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-2);
+  }
+
+  .invite-who {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .invite-label {
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .invite-name {
+    overflow: hidden;
+    color: var(--text);
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .invite-nick {
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+</style>

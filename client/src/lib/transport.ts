@@ -30,7 +30,14 @@ import type {
   ResetToken,
 } from './admin/types';
 import { hasTauriBridge, invoke } from './ipc';
-import type { AuthConfig, AuthSession, SettingsView, User } from './types';
+import type {
+  AuthConfig,
+  AuthSession,
+  CreatedInvite,
+  InviteInfo,
+  SettingsView,
+  User,
+} from './types';
 import { WebTransport } from './web-transport';
 
 /**
@@ -165,6 +172,10 @@ export interface Transport {
   searchUsers(query: string): Promise<UserDto[]>;
   createContactCode(): Promise<ContactCode>;
   resolveContactCode(code: string): Promise<UserDto>;
+
+  // invites (M8)
+  createInvite(): Promise<CreatedInvite>;
+  inviteInfo(code: string): Promise<InviteInfo>;
 
   // admin
   adminUsers(query: string, before: string | null, limit: number): Promise<AdminUsersResponse>;
@@ -624,6 +635,15 @@ class TauriTransport implements Transport {
       code,
     });
     return unwrap<UserDto>(raw, 'user');
+  }
+
+  async createInvite(): Promise<CreatedInvite> {
+    const raw = await invoke<CreatedInvite | { invite: CreatedInvite }>('invite_create');
+    return unwrap<CreatedInvite>(raw, 'invite');
+  }
+
+  inviteInfo(code: string): Promise<InviteInfo> {
+    return invoke<InviteInfo>('invite_info', { code });
   }
 
   adminUsers(query: string, before: string | null, limit: number): Promise<AdminUsersResponse> {

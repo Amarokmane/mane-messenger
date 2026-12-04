@@ -13,6 +13,44 @@
   /** Автозапуск существует только в десктопном приложении. */
   const isDesktop = hasTauriBridge();
 
+  /** Секции аккордеона: одновременно раскрыта максимум одна. */
+  type SectionId = 'appearance' | 'notifications' | 'account' | 'updates' | 'about';
+
+  const SECTION_KEY = 'mane.settings.section';
+  const SECTION_IDS: readonly SectionId[] = [
+    'appearance',
+    'notifications',
+    'account',
+    'updates',
+    'about',
+  ];
+
+  function isSectionId(value: unknown): value is SectionId {
+    return typeof value === 'string' && (SECTION_IDS as readonly string[]).includes(value);
+  }
+
+  /** По умолчанию все секции свёрнуты; валидный сохранённый раздел раскрываем. */
+  function readSection(): SectionId | null {
+    try {
+      const value = localStorage.getItem(SECTION_KEY);
+      return isSectionId(value) ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  let openSection = $state<SectionId | null>(readSection());
+
+  function toggleSection(id: SectionId): void {
+    openSection = openSection === id ? null : id;
+    try {
+      if (openSection) localStorage.setItem(SECTION_KEY, openSection);
+      else localStorage.removeItem(SECTION_KEY);
+    } catch {
+      // localStorage может быть недоступен — аккордеон продолжает работать.
+    }
+  }
+
   const updateStatus = $derived(
     updates.state === 'checking'
       ? 'Проверяем…'
@@ -114,182 +152,246 @@
     </header>
 
     <section class="section">
-      <h2 class="section-label">Внешний вид</h2>
-      <AppearanceSettings />
-    </section>
-
-    {#if isDesktop}
-      <section class="section">
-        <h2 class="section-label">Запуск</h2>
-        <div class="rows">
-          <div class="row">
-            <span class="label">Запускать при входе в Windows</span>
-            <Toggle
-              checked={autostart}
-              label="Запускать при входе в Windows"
-              disabled={autostartBusy}
-              onchange={(value) => void setAutostart(value)}
-            />
-          </div>
-          {#if autostartError}
-            <p class="hint warn">Автозапуск недоступен: {autostartError}</p>
-          {/if}
-        </div>
-      </section>
-    {/if}
-
-    <section class="section">
-      <h2 class="section-label">Уведомления</h2>
-      {#if isDesktop}
-        <div class="rows">
-          <div class="row">
-            <span class="label">Показывать уведомления</span>
-            <Toggle
-              checked={notifications.enabled}
-              label="Показывать уведомления"
-              disabled={notifications.permission === 'unsupported'}
-              onchange={(value) => void notifications.setEnabled(value)}
-            />
-          </div>
-          {#if notifications.enabled && notifications.permission === 'denied'}
-            <p class="hint warn">
-              Разрешите уведомления в настройках системы или браузера
-            </p>
-          {:else if notifications.permission === 'unsupported'}
-            <p class="hint">Уведомления недоступны в этом окружении</p>
-          {/if}
-          <p class="hint">Уведомления показывает система — звук и баннеры настраиваются в параметрах Windows</p>
-          <div class="row">
-            <span class="label" class:dim={!notifications.enabled}>Звук уведомлений</span>
-            <Toggle
-              checked={notifications.sound}
-              label="Звук уведомлений"
-              disabled={!notifications.enabled}
-              onchange={(value) => notifications.setSound(value)}
-            />
-          </div>
-        </div>
-      {:else}
-        <PushSettings />
-      {/if}
-    </section>
-
-    <section class="section">
-      <h2 class="section-label">Аккаунт</h2>
-      <div class="rows">
-        <div class="row">
-          <div class="text">
-            <span class="label" title={auth.user?.display_name}>{auth.user?.display_name}</span>
-            <span class="sub" title={auth.user?.email}>{auth.user?.email}</span>
-          </div>
-          <button type="button" class="logout" onclick={() => void auth.logout()}>
-            Выйти из аккаунта
-          </button>
-        </div>
+      <h2 class="section-head">
+        <button
+          type="button"
+          class="section-label section-toggle"
+          aria-expanded={openSection === 'appearance'}
+          aria-controls="settings-appearance"
+          onclick={() => toggleSection('appearance')}
+        >
+          <span>Внешний вид</span>
+          <svg class="chevron" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M4 6l4 4 4-4" />
+          </svg>
+        </button>
+      </h2>
+      <div
+        id="settings-appearance"
+        class="section-body"
+        hidden={openSection !== 'appearance'}
+      >
+        <AppearanceSettings />
       </div>
     </section>
 
     <section class="section">
-      <h2 class="section-label">Обновления</h2>
-      <div class="rows">
-        <div class="row">
-          <span class="label">Версия</span>
-          <span class="value num">{updates.version} · {updates.build}</span>
-        </div>
-
+      <h2 class="section-head">
+        <button
+          type="button"
+          class="section-label section-toggle"
+          aria-expanded={openSection === 'notifications'}
+          aria-controls="settings-notifications"
+          onclick={() => toggleSection('notifications')}
+        >
+          <span>Уведомления</span>
+          <svg class="chevron" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M4 6l4 4 4-4" />
+          </svg>
+        </button>
+      </h2>
+      <div
+        id="settings-notifications"
+        class="section-body"
+        hidden={openSection !== 'notifications'}
+      >
         {#if isDesktop}
-          <div class="row">
-            <span class="label">Проверять обновления автоматически</span>
-            <Toggle
-              checked={updates.autoCheck}
-              label="Проверять обновления автоматически"
-              onchange={(value) => updates.setAutoCheck(value)}
-            />
-          </div>
-          <div class="row">
-            <span class="label">Обновления</span>
-            <div class="update-side">
-              <span
-                class="update-status"
-                class:error={updates.state === 'error' ||
-                  (updates.state === 'ready' && updates.error !== null)}
-              >
-                {updateStatus}
-              </span>
-              {#if updates.state === 'available'}
-                <button
-                  type="button"
-                  class="test-btn primary"
-                  onclick={() => void updates.install()}
-                >
-                  Обновить
-                </button>
-              {:else if updates.state === 'ready'}
-                <button
-                  type="button"
-                  class="test-btn primary"
-                  onclick={() => void updates.relaunch()}
-                >
-                  Перезапустить
-                </button>
-              {:else if updates.state !== 'downloading'}
-                <button
-                  type="button"
-                  class="test-btn"
-                  disabled={updates.state === 'checking'}
-                  onclick={() => void updates.check()}
-                >
-                  Проверить обновления
-                </button>
-              {/if}
+          <div class="rows">
+            <div class="row">
+              <span class="label">Показывать уведомления</span>
+              <Toggle
+                checked={notifications.enabled}
+                label="Показывать уведомления"
+                disabled={notifications.permission === 'unsupported'}
+                onchange={(value) => void notifications.setEnabled(value)}
+              />
+            </div>
+            {#if notifications.enabled && notifications.permission === 'denied'}
+              <p class="hint warn">
+                Разрешите уведомления в настройках системы или браузера
+              </p>
+            {:else if notifications.permission === 'unsupported'}
+              <p class="hint">Уведомления недоступны в этом окружении</p>
+            {/if}
+            <p class="hint">Уведомления показывает система — звук и баннеры настраиваются в параметрах Windows</p>
+            <div class="row">
+              <span class="label" class:dim={!notifications.enabled}>Звук уведомлений</span>
+              <Toggle
+                checked={notifications.sound}
+                label="Звук уведомлений"
+                disabled={!notifications.enabled}
+                onchange={(value) => notifications.setSound(value)}
+              />
             </div>
           </div>
-          {#if updates.state === 'downloading'}
-            <div
-              class="progress"
-              role="progressbar"
-              aria-label="Скачивание обновления"
-              aria-valuemin="0"
-              aria-valuemax="100"
-              aria-valuenow={updates.progress}
-            >
-              <span class="progress-fill" style:width="{updates.progress}%"></span>
-            </div>
-          {/if}
-          {#if updates.state === 'available' && updates.notes}
-            <p class="hint notes">{updates.notes}</p>
-          {/if}
         {:else}
-          <div class="row">
-            <span class="label">Обновления</span>
-            <span class="value">Обновления доступны в приложении</span>
-          </div>
+          <PushSettings />
         {/if}
       </div>
     </section>
 
     <section class="section">
-      <h2 class="section-label">О приложении</h2>
-      <div class="rows">
-        <button type="button" class="row version-row" tabindex="-1" onclick={onVersionClick}>
-          <span class="label">Версия</span>
-          <span class="value num">{__APP_VERSION__}</span>
+      <h2 class="section-head">
+        <button
+          type="button"
+          class="section-label section-toggle"
+          aria-expanded={openSection === 'account'}
+          aria-controls="settings-account"
+          onclick={() => toggleSection('account')}
+        >
+          <span>Аккаунт</span>
+          <svg class="chevron" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M4 6l4 4 4-4" />
+          </svg>
         </button>
-        <div class="row">
-          <span class="label">Сборка</span>
-          <span class="value num">{__APP_BUILD__}</span>
+      </h2>
+      <div id="settings-account" class="section-body" hidden={openSection !== 'account'}>
+        <div class="rows">
+          <div class="row">
+            <div class="text">
+              <span class="label" title={auth.user?.display_name}>{auth.user?.display_name}</span>
+              <span class="sub" title={auth.user?.email}>{auth.user?.email}</span>
+            </div>
+            <button type="button" class="logout" onclick={() => void auth.logout()}>
+              Выйти из аккаунта
+            </button>
+          </div>
         </div>
-        <div class="row">
-          <span class="label">Соединение</span>
-          <span class="value status">
-            <span
-              class="dot"
-              class:warn={connection.warning}
-              class:offline={connection.state === 'offline'}
-              aria-hidden="true"
-            ></span>
-            {connectionStatus}
-          </span>
+      </div>
+    </section>
+
+    <section class="section">
+      <h2 class="section-head">
+        <button
+          type="button"
+          class="section-label section-toggle"
+          aria-expanded={openSection === 'updates'}
+          aria-controls="settings-updates"
+          onclick={() => toggleSection('updates')}
+        >
+          <span>Обновления</span>
+          <svg class="chevron" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M4 6l4 4 4-4" />
+          </svg>
+        </button>
+      </h2>
+      <div id="settings-updates" class="section-body" hidden={openSection !== 'updates'}>
+        <div class="rows">
+          {#if isDesktop}
+            <div class="row">
+              <span class="label">Обновления</span>
+              <div class="update-side">
+                <span
+                  class="update-status"
+                  class:error={updates.state === 'error' ||
+                    (updates.state === 'ready' && updates.error !== null)}
+                >
+                  {updateStatus}
+                </span>
+                {#if updates.state === 'available'}
+                  <button
+                    type="button"
+                    class="test-btn primary"
+                    onclick={() => void updates.install()}
+                  >
+                    Обновить
+                  </button>
+                {:else if updates.state === 'ready'}
+                  <button
+                    type="button"
+                    class="test-btn primary"
+                    onclick={() => void updates.relaunch()}
+                  >
+                    Перезапустить
+                  </button>
+                {:else if updates.state !== 'downloading'}
+                  <button
+                    type="button"
+                    class="test-btn"
+                    disabled={updates.state === 'checking'}
+                    onclick={() => void updates.check()}
+                  >
+                    Проверить обновления
+                  </button>
+                {/if}
+              </div>
+            </div>
+            {#if updates.state === 'downloading'}
+              <div
+                class="progress"
+                role="progressbar"
+                aria-label="Скачивание обновления"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-valuenow={updates.progress}
+              >
+                <span class="progress-fill" style:width="{updates.progress}%"></span>
+              </div>
+            {/if}
+            {#if updates.state === 'available' && updates.notes}
+              <p class="hint notes">{updates.notes}</p>
+            {/if}
+          {:else}
+            <div class="row">
+              <span class="label">Обновления</span>
+              <span class="value">Обновления доступны в приложении</span>
+            </div>
+          {/if}
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <h2 class="section-head">
+        <button
+          type="button"
+          class="section-label section-toggle"
+          aria-expanded={openSection === 'about'}
+          aria-controls="settings-about"
+          onclick={() => toggleSection('about')}
+        >
+          <span>О приложении</span>
+          <svg class="chevron" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M4 6l4 4 4-4" />
+          </svg>
+        </button>
+      </h2>
+      <div id="settings-about" class="section-body" hidden={openSection !== 'about'}>
+        <div class="rows">
+          {#if isDesktop}
+            <div class="row">
+              <span class="label">Запускать при входе в Windows</span>
+              <Toggle
+                checked={autostart}
+                label="Запускать при входе в Windows"
+                disabled={autostartBusy}
+                onchange={(value) => void setAutostart(value)}
+              />
+            </div>
+            {#if autostartError}
+              <p class="hint warn">Автозапуск недоступен: {autostartError}</p>
+            {/if}
+          {/if}
+          <button type="button" class="row version-row" tabindex="-1" onclick={onVersionClick}>
+            <span class="label">Версия</span>
+            <span class="value num">{__APP_VERSION__}</span>
+          </button>
+          <div class="row">
+            <span class="label">Сборка</span>
+            <span class="value num">{__APP_BUILD__}</span>
+          </div>
+          <div class="row">
+            <span class="label">Соединение</span>
+            <span class="value status">
+              <span
+                class="dot"
+                class:warn={connection.warning}
+                class:offline={connection.state === 'offline'}
+                aria-hidden="true"
+              ></span>
+              {connectionStatus}
+            </span>
+          </div>
         </div>
       </div>
     </section>
@@ -340,7 +442,69 @@
   }
 
   .section-label {
-    margin: 0 0 4px;
+    margin: 0;
+  }
+
+  .section-head {
+    margin: 0;
+  }
+
+  .section-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+    padding: 2px 0;
+    border: 0;
+    border-radius: var(--radius);
+    background: none;
+    color: var(--muted);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    line-height: 1.2;
+    text-align: left;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition: color var(--t) var(--ease);
+  }
+
+  .section-toggle:hover {
+    color: var(--text);
+  }
+
+  .section-toggle:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+  }
+
+  .chevron {
+    flex: none;
+    width: 14px;
+    height: 14px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transition: transform var(--t) var(--ease);
+  }
+
+  .section-toggle[aria-expanded='true'] .chevron {
+    transform: rotate(180deg);
+  }
+
+  .section-body {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid
+      color-mix(in srgb, var(--border) 80%, var(--surface));
+  }
+
+  .section-body[hidden] {
+    display: none;
   }
 
   .row {

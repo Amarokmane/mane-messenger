@@ -9,6 +9,7 @@
   import { transport } from '../transport';
   import { formatDate, formatTime } from '../time';
   import type { AppErrorBody, AuthSession, ContactCodeView } from '../types';
+  import InviteDialog from './InviteDialog.svelte';
 
   const user = $derived(auth.user);
   const initials = $derived(initialsOf(user?.display_name ?? ''));
@@ -18,6 +19,7 @@
     user?.last_seen ? `${formatDate(user.last_seen)}, ${formatTime(user.last_seen)}` : '—',
   );
 
+  let inviteOpen = $state(false);
   let share = $state<ContactCodeView | null>(null);
   let shareBusy = $state(false);
   let shareError = $state<AppErrorBody | null>(null);
@@ -478,6 +480,9 @@
           <button type="button" class="btn" disabled={shareBusy} onclick={() => void shareCode()}>
             {shareBusy ? 'Готовим код…' : 'Поделиться кодом'}
           </button>
+          <button type="button" class="btn" onclick={() => (inviteOpen = true)}>
+            Пригласить друга
+          </button>
           <button type="button" class="btn danger" onclick={() => void auth.logout()}>
             Выйти
           </button>
@@ -751,6 +756,10 @@
       {/if}
     </section>
   </div>
+
+  {#if inviteOpen}
+    <InviteDialog onclose={() => (inviteOpen = false)} />
+  {/if}
 
   {#if toast}
     <div class="toast" role="status">{toast}</div>

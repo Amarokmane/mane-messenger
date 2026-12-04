@@ -1050,11 +1050,16 @@ mod tests {
     }
 
     async fn register(server: &TestServer, email: &str) -> (String, String) {
+        // Первый аккаунт — bootstrap по MM_INVITE, дальше режим `open` без кода.
+        let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+            .fetch_one(&server.pool)
+            .await
+            .expect("user count");
         let body = json!({
             "email": email,
             "password": PASSWORD,
             "display_name": "Test",
-            "code": INVITE,
+            "code": if users == 0 { Some(INVITE) } else { None },
         });
         let (status, _, bytes) = send(
             &server.app,

@@ -13,8 +13,8 @@ use tauri::{AppHandle, Emitter, State};
 use crate::api::{GifDto, Http, LinkPreviewDto, PushConfig};
 use crate::auth::{self, AppError};
 use crate::model::{
-    ContactCode, Conversation, Items, Message, MessagePage, MessageStatus, Session, StreamState,
-    UserPublic,
+    ContactCode, Conversation, CreatedInvite, InviteInfo, Items, Message, MessagePage,
+    MessageStatus, Session, StreamState, UserPublic,
 };
 use crate::settings::{self, Settings, SettingsView};
 use crate::store::{Cache, MAX_SEND_ATTEMPTS, now_ms};
@@ -920,6 +920,23 @@ pub async fn contact_code_resolve(
 ) -> Result<UserPublic, AppError> {
     let client = state.client();
     state.http().contact_code_resolve(&client, &code).await
+}
+
+/// Создаёт приглашение по ссылке на 7 дней (M8).
+#[tauri::command]
+pub async fn invite_create(state: State<'_, AppState>) -> Result<CreatedInvite, AppError> {
+    let client = state.client();
+    state.http().invite_create(&client).await
+}
+
+/// Публичная карточка приглашения по коду (M8).
+#[tauri::command]
+pub async fn invite_info(
+    state: State<'_, AppState>,
+    code: String,
+) -> Result<InviteInfo, AppError> {
+    let client = state.client();
+    state.http().invite_info(&client, &code).await
 }
 
 /// Запускает WebSocket-поток.

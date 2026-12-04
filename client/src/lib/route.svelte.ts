@@ -1,6 +1,7 @@
 export type AdminSection = 'users' | 'sessions' | 'files' | 'stats' | 'audit';
 
 const ADMIN_PREFIX = '/admin';
+const INVITE_PREFIX = '/invite/';
 const SECTIONS: AdminSection[] = ['users', 'sessions', 'files', 'stats', 'audit'];
 
 function currentPath(): string {
@@ -18,6 +19,13 @@ class RouteStore {
   /** `/admin` и всё, что под ним. */
   get isAdmin(): boolean {
     return this.path === ADMIN_PREFIX || this.path.startsWith(`${ADMIN_PREFIX}/`);
+  }
+
+  /** Код из `/invite/<code>`; `null` — это не маршрут приглашения. */
+  get inviteCode(): string | null {
+    if (!this.path.startsWith(INVITE_PREFIX)) return null;
+    const code = this.path.slice(INVITE_PREFIX.length).replace(/^\/+|\/+$/g, '');
+    return code.length > 0 ? code : null;
   }
 
   /** Раздел панели из пути; неизвестный хвост — «Пользователи». */

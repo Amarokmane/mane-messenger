@@ -2137,7 +2137,7 @@ async fn delete_for_all_marks_deleted_for_both_and_admin_sees_text() {
 async fn delete_for_all_foreign_is_forbidden_and_non_member_is_404() {
     let server = setup(RegistrationMode::Open, None).await;
     let (_admin_cookie, _admin_id) = admin_cookie(&server).await;
-    let (_, a_cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let (_, a_cookie) = new_user(&server, "a@b.c", None).await;
     let (_, b_cookie) = new_user(&server, "b@b.c", None).await;
     let (_, c_cookie) = new_user(&server, "c@b.c", None).await;
     let conversation_id = open_conversation(&server, &a_cookie, "b@b.c").await;
@@ -2428,7 +2428,7 @@ async fn hide_foreign_conversation_is_404() {
 async fn admin_sees_conversation_hidden_by_user() {
     let server = setup(RegistrationMode::Open, None).await;
     let (admin_cookie, _admin_id) = admin_cookie(&server).await;
-    let (_, a_cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let (_, a_cookie) = new_user(&server, "a@b.c", None).await;
     let (b_id, b_cookie) = new_user(&server, "b@b.c", None).await;
     let conversation_id = open_conversation(&server, &a_cookie, "b@b.c").await;
 
@@ -3329,7 +3329,7 @@ fn thumb_file(server: &TestServer, sha: &str) -> std::path::PathBuf {
 async fn admin_blob_list_includes_attachments_and_expiry() {
     let server = setup(RegistrationMode::Open, None).await;
     let (admin, _admin_id) = admin_cookie(&server).await;
-    let (_a_id, a_cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let (_a_id, a_cookie) = new_user(&server, "a@b.c", None).await;
     let (_b_id, _b_cookie) = new_user(&server, "b@b.c", None).await;
     let conversation_id = open_conversation(&server, &a_cookie, "b@b.c").await;
 
@@ -3417,7 +3417,7 @@ async fn admin_blob_list_includes_attachments_and_expiry() {
 async fn admin_delete_blob_expires_attachment_and_removes_files() {
     let server = setup(RegistrationMode::Open, None).await;
     let (admin, _admin_id) = admin_cookie(&server).await;
-    let (_a_id, a_cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let (_a_id, a_cookie) = new_user(&server, "a@b.c", None).await;
     let (_b_id, _b_cookie) = new_user(&server, "b@b.c", None).await;
     let conversation_id = open_conversation(&server, &a_cookie, "b@b.c").await;
 
@@ -3578,7 +3578,7 @@ async fn admin_file_endpoints_require_admin_and_confirm() {
 async fn admin_lists_and_cancels_pending_upload() {
     let server = setup(RegistrationMode::Open, None).await;
     let (admin, _admin_id) = admin_cookie(&server).await;
-    let (a_id, a_cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let (a_id, a_cookie) = new_user(&server, "a@b.c", None).await;
 
     let (status, created) =
         create_upload(&server, &a_cookie, 10, "text/plain", "pending.txt").await;
@@ -3656,7 +3656,7 @@ async fn admin_lists_and_cancels_pending_upload() {
 async fn admin_cancels_foreign_upload_and_owner_complete_is_404() {
     let server = setup(RegistrationMode::Open, None).await;
     let (admin, _admin_id) = admin_cookie(&server).await;
-    let (_a_id, a_cookie) = new_user(&server, "a@b.c", Some(INVITE)).await;
+    let (_a_id, a_cookie) = new_user(&server, "a@b.c", None).await;
     let (_b_id, b_cookie) = new_user(&server, "b@b.c", None).await;
 
     let (status, created) = create_upload(&server, &a_cookie, 4, "text/plain", "mine.txt").await;
@@ -5145,7 +5145,7 @@ async fn push_config_disabled_and_mutations_unavailable() {
 async fn push_subscribe_upserts_and_unsubscribe_is_scoped() {
     let server = setup_push(true).await;
     let (user_a, cookie_a) = new_user(&server, "push-a@b.c", Some(INVITE)).await;
-    let (user_b, cookie_b) = new_user(&server, "push-b@b.c", Some(INVITE)).await;
+    let (user_b, cookie_b) = new_user(&server, "push-b@b.c", None).await;
 
     let (status, _, body) = send(
         &server.app,
@@ -5322,4 +5322,220 @@ async fn push_subscribe_rejects_private_and_insecure_endpoints() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+// --- M8: приглашения по ссылке ---
+
+async fn create_invite(server: &TestServer, cookie: &str) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        &server.app,
+        request(Method::POST, "/api/v1/invites", None, Some(cookie), true),
+    )
+    .await;
+    (status, body)
+}
+
+async fn invite_lookup(server: &TestServer, code: &str) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            &format!("/api/v1/invites/{code}"),
+            None,
+            None,
+            false,
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+#[tokio::test]
+async fn invite_create_requires_auth_and_returns_public_url() {
+    let server = setup(RegistrationMode::Open, None).await;
+
+    let (status, _, body) = send(
+        &server.app,
+        request(Method::POST, "/api/v1/invites", None, None, true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(error_code(&body), "unauthenticated");
+
+    let (user_id, cookie) = new_user(&server, "invite-owner@b.c", Some(INVITE)).await;
+    let (status, body) = create_invite(&server, &cookie).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let code = body["invite"]["code"].as_str().expect("invite code");
+    assert_eq!(code.len(), 12);
+    assert_eq!(
+        body["invite"]["url"],
+        format!("http://localhost:8081/invite/{code}")
+    );
+    let expires_at = body["invite"]["expires_at"].as_i64().expect("expires_at");
+
+    let row: (Option<String>, Option<i64>) =
+        sqlx::query_as("SELECT created_by, expires_at FROM invites WHERE code = ?")
+            .bind(code)
+            .fetch_one(&server.pool)
+            .await
+            .expect("invite row");
+    assert_eq!(row.0.as_deref(), Some(user_id.as_str()));
+    assert_eq!(row.1, Some(expires_at));
+}
+
+#[tokio::test]
+async fn invite_lookup_returns_public_inviter_without_email() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (user_id, cookie) = new_user(&server, "inviter@b.c", Some(INVITE)).await;
+
+    sqlx::query("UPDATE users SET username = 'inviter_nick' WHERE id = ?")
+        .bind(&user_id)
+        .execute(&server.pool)
+        .await
+        .expect("set username");
+
+    let (_, body) = create_invite(&server, &cookie).await;
+    let code = body["invite"]["code"].as_str().expect("invite code");
+
+    let (status, body) = invite_lookup(&server, &code.to_lowercase()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["valid"], true);
+    assert_eq!(body["used"], false);
+    assert!(body["expires_at"].as_i64().is_some());
+
+    let inviter = body["inviter"].as_object().expect("inviter card");
+    assert_eq!(inviter["id"], user_id.as_str());
+    assert_eq!(inviter["display_name"], "Test");
+    assert_eq!(inviter["username"], "inviter_nick");
+    assert!(inviter.contains_key("avatar_url"));
+    assert!(!inviter.contains_key("email"));
+}
+
+#[tokio::test]
+async fn invite_lookup_marks_used_and_expired_as_invalid() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (user_id, cookie) = new_user(&server, "used-invite@b.c", Some(INVITE)).await;
+
+    let (_, body) = create_invite(&server, &cookie).await;
+    let used_code = body["invite"]["code"].as_str().expect("code").to_string();
+    sqlx::query("UPDATE invites SET used_by = ?, used_at = 1 WHERE code = ?")
+        .bind(&user_id)
+        .bind(&used_code)
+        .execute(&server.pool)
+        .await
+        .expect("mark used");
+
+    let (status, body) = invite_lookup(&server, &used_code).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["valid"], false);
+    assert_eq!(body["used"], true);
+    assert_eq!(body["inviter"]["id"], user_id.as_str());
+    assert!(body["inviter"].get("email").is_none());
+
+    let (_, body) = create_invite(&server, &cookie).await;
+    let expired_code = body["invite"]["code"].as_str().expect("code").to_string();
+    // CHECK требует `expires_at > created_at`, поэтому сдвигаем обе даты в прошлое.
+    sqlx::query("UPDATE invites SET created_at = 1, expires_at = 2 WHERE code = ?")
+        .bind(&expired_code)
+        .execute(&server.pool)
+        .await
+        .expect("expire invite");
+
+    let (status, body) = invite_lookup(&server, &expired_code).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["valid"], false);
+    assert_eq!(body["used"], false);
+
+    let (status, body) = invite_lookup(&server, "ZZZZZZZZZZZZ").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(error_code(&body), "invalid_invite");
+}
+
+#[tokio::test]
+async fn invite_registration_in_open_mode_redeems_and_creates_direct_chat() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (inviter_id, inviter_cookie) = new_user(&server, "owner@b.c", Some(INVITE)).await;
+
+    let (status, body) = create_invite(&server, &inviter_cookie).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let code = body["invite"]["code"].as_str().expect("code").to_string();
+
+    let (status, body) = register(&server, "friend@b.c", PASSWORD, Some(&code)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let friend_id = body["user"]["id"].as_str().expect("friend id").to_string();
+
+    let used_by: Option<String> = sqlx::query_scalar("SELECT used_by FROM invites WHERE code = ?")
+        .bind(&code)
+        .fetch_one(&server.pool)
+        .await
+        .expect("used_by");
+    assert_eq!(used_by.as_deref(), Some(friend_id.as_str()));
+
+    let direct_key = if inviter_id <= friend_id {
+        format!("{inviter_id}:{friend_id}")
+    } else {
+        format!("{friend_id}:{inviter_id}")
+    };
+    let conversation_id: String =
+        sqlx::query_scalar("SELECT id FROM conversations WHERE direct_key = ?")
+            .bind(&direct_key)
+            .fetch_one(&server.pool)
+            .await
+            .expect("direct conversation");
+
+    let (status, cookie) = login(&server, "friend@b.c", PASSWORD).await;
+    assert_eq!(status, StatusCode::OK);
+    let friend_cookie = cookie.expect("friend cookie");
+
+    for (cookie, label) in [(&inviter_cookie, "inviter"), (&friend_cookie, "friend")] {
+        let (status, _, body) = send(
+            &server.app,
+            request(
+                Method::GET,
+                "/api/v1/conversations",
+                None,
+                Some(cookie),
+                false,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{label}: {body}");
+        let ids: Vec<&str> = body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec![conversation_id.as_str()], "{label}");
+    }
+
+    // Одноразовость: тот же код второй раз не проходит и пользователя не создаёт.
+    let (status, body) = register(&server, "second@b.c", PASSWORD, Some(&code)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "invalid_invite");
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE email = 'second@b.c'")
+        .fetch_one(&server.pool)
+        .await
+        .expect("second user count");
+    assert_eq!(users, 0);
+}
+
+#[tokio::test]
+async fn invite_registration_rejects_unknown_code_in_open_mode() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let _ = new_user(&server, "open-owner@b.c", Some(INVITE)).await;
+
+    let (status, body) = register(&server, "stranger@b.c", PASSWORD, Some("ZZZZZZZZZZZZ")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "invalid_invite");
+}
+
+#[tokio::test]
+async fn open_registration_without_code_still_works() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let _ = new_user(&server, "first@b.c", Some(INVITE)).await;
+
+    let (status, body) = register(&server, "plain@b.c", PASSWORD, None).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 }

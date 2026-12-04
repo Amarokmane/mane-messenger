@@ -41,6 +41,38 @@ pub struct User {
     pub avatar_url: Option<String>,
 }
 
+/// Публичная карточка пригласившего (M8): без email.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteInviter {
+    pub id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
+/// `GET /api/v1/invites/{code}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteInfo {
+    pub valid: bool,
+    #[serde(default)]
+    pub used: bool,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub inviter: Option<InviteInviter>,
+}
+
+/// `POST /api/v1/invites`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedInvite {
+    pub code: String,
+    pub url: String,
+    pub expires_at: i64,
+}
+
 /// Публичные поля пользователя: поиск и коды контактов.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserPublic {

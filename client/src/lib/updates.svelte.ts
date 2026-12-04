@@ -17,9 +17,9 @@ const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const RELAUNCH_DELAY_MS = 800;
 
 interface StoredPrefs {
-  autoCheck: boolean;
+  /** Время последней проверки (мс). */
   lastCheck: number;
-  /** Версия формата: старые записи не содержали её и отключали автопроверку. */
+  /** Версия формата: устаревшее поле автопроверки в старых записях игнорируется. */
   v?: number;
 }
 
@@ -27,21 +27,15 @@ interface StoredPrefs {
 const PREFS_VERSION = 2;
 
 function readPrefs(): StoredPrefs {
-  const fallback: StoredPrefs = { autoCheck: true, lastCheck: 0, v: PREFS_VERSION };
+  const fallback: StoredPrefs = { lastCheck: 0, v: PREFS_VERSION };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return fallback;
     const value: unknown = JSON.parse(raw);
-    // Старый формат — просто флаг автопроверки: считаем включённой,
-    // пользователь сможет выключить заново.
-    if (typeof value === 'boolean') return fallback;
+    // Старый формат читаем только ради `lastCheck`, остальное игнорируем.
     if (!value || typeof value !== 'object') return fallback;
     const prefs = value as Partial<StoredPrefs>;
-    // Миграция: формат без версии писался с `autoCheck: false` по умолчанию,
-    // поэтому приложение ни разу не проверяло обновления. Сбрасываем один раз.
-    const migrated = prefs.v !== PREFS_VERSION;
     return {
-      autoCheck: migrated ? true : prefs.autoCheck !== false,
       lastCheck: typeof prefs.lastCheck === 'number' ? prefs.lastCheck : 0,
       v: PREFS_VERSION,
     };
@@ -88,7 +82,6 @@ class UpdatesStore {
   notes = $state<string | null>(null);
   progress = $state(0);
   error = $state<string | null>(null);
-  autoCheck = $state(true);
   lastCheck = $state(0);
 
   private pending: Update | null = null;
@@ -96,13 +89,7 @@ class UpdatesStore {
 
   constructor() {
     const prefs = readPrefs();
-    this.autoCheck = prefs.autoCheck;
     this.lastCheck = prefs.lastCheck;
-  }
-
-  setAutoCheck(value: boolean): void {
-    this.autoCheck = value;
-    this.persist();
   }
 
   /**
@@ -217,9 +204,9 @@ class UpdatesStore {
     }
   }
 
-  /** Тихая проверка при старте: только если включена и прошли сутки. */
-  async autoCheckIfDue(): Promise<void> {
-    if (!hasTauriBridge() || !this.autoCheck) return;
+  /** Тихая проверка: не чаще раза в сутки. */
+  async checkIfDue(): Promise<void> {
+    if (!hasTauriBridge() || import.meta.env.DEV) return;
     if (Date.now() - this.lastCheck < CHECK_INTERVAL_MS) return;
     await this.check(true);
   }
@@ -230,8 +217,7 @@ class UpdatesStore {
    * `dev` пропускаем, чтобы не перезапускать рабочий стенд из-под HMR.
    */
   async autoUpdateOnStart(): Promise<void> {
-    if (!hasTauriBridge() || !this.autoCheck) return;
-    if (import.meta.env.DEV) return;
+    if (!hasTauriBridge() || import.meta.env.DEV) return;
 
     const state = await this.check(true);
     if (state === 'available') await this.install();
@@ -239,12 +225,12 @@ class UpdatesStore {
 
   /**
    * Фоновая проверка для долго живущего окна: раз в 6 часов, но не чаще
-   * суток (ограничение внутри `autoCheckIfDue`). Установка — по кнопке.
+   * суток (ограничение внутри `checkIfDue`). Установка — по кнопке.
    */
   startPeriodicCheck(): () => void {
-    if (!hasTauriBridge()) return () => {};
+    if (!hasTauriBridge() || import.meta.env.DEV) return () => {};
     const timer = setInterval(() => {
-      void this.autoCheckIfDue();
+      void this.checkIfDue();
     }, CHECK_INTERVAL_MS / 4);
     return () => clearInterval(timer);
   }
@@ -263,7 +249,6 @@ class UpdatesStore {
   private persist(): void {
     try {
       const prefs: StoredPrefs = {
-        autoCheck: this.autoCheck,
         lastCheck: this.lastCheck,
         v: PREFS_VERSION,
       };

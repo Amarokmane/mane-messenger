@@ -29,7 +29,7 @@ use crate::{
     auth, backgrounds, chat,
     config::Config,
     error::{AppError, RequestId},
-    files, gifs, links, push,
+    files, gifs, invites, links, push,
     ratelimit::RateLimiter,
     users,
     ws::{self, Hub},
@@ -57,6 +57,8 @@ pub struct AppState {
     pub login_limiter: Arc<RateLimiter>,
     pub register_limiter: Arc<RateLimiter>,
     pub reset_limiter: Arc<RateLimiter>,
+    /// Публичный lookup приглашений по IP.
+    pub invite_limiter: Arc<RateLimiter>,
     pub general_limiter: Arc<RateLimiter>,
     pub hub: Arc<Hub>,
     /// Кольцо истории метрик хоста для `admin/metrics`.
@@ -109,6 +111,7 @@ impl AppState {
             login_limiter: Arc::new(RateLimiter::new(5, Duration::from_secs(15 * 60))),
             register_limiter: Arc::new(RateLimiter::new(5, Duration::from_secs(60 * 60))),
             reset_limiter: Arc::new(RateLimiter::new(5, Duration::from_secs(60 * 60))),
+            invite_limiter: Arc::new(RateLimiter::new(60, Duration::from_secs(60))),
             general_limiter: Arc::new(RateLimiter::new(300, Duration::from_secs(60))),
             hub: Arc::new(Hub::new()),
             metrics: Arc::new(crate::metrics::MetricsHistory::new()),
@@ -256,6 +259,7 @@ fn router_with_state(state: AppState) -> Router {
         .route("/api/v1/auth/sessions", get(auth::sessions))
         .route("/api/v1/auth/sessions/{id}", delete(auth::delete_session))
         .merge(chat::routes())
+        .merge(invites::routes())
         .merge(users::routes())
         .merge(backgrounds::routes())
         .merge(gifs::routes())

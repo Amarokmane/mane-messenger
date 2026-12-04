@@ -146,6 +146,26 @@ impl AppError {
         )
     }
 
+    /// Неизвестный код: 404, но с уже существующим кодом ошибки `invalid_invite`.
+    pub fn invite_missing(request_id: RequestId) -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "invalid_invite",
+            "invalid invite code",
+            request_id,
+        )
+    }
+
+    /// Лимит активных приглашений: код ошибки остаётся `validation_failed`.
+    pub fn invite_limit(request_id: RequestId) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            "invite limit reached",
+            request_id,
+        )
+    }
+
     pub fn invalid_token(request_id: RequestId) -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,

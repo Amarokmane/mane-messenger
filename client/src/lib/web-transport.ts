@@ -36,7 +36,14 @@ import type {
   Transport,
   UploadProgressHandler,
 } from './transport';
-import type { AuthConfig, AuthSession, SettingsView, User } from './types';
+import type {
+  AuthConfig,
+  AuthSession,
+  CreatedInvite,
+  InviteInfo,
+  SettingsView,
+  User,
+} from './types';
 
 /**
  * Браузерный транспорт: тот же origin, cookie-сессия, HTTP + WebSocket.
@@ -817,6 +824,18 @@ export class WebTransport implements Transport {
       `/api/v1/contact-codes/${encodeURIComponent(value)}/resolve`,
     );
     return toUserDto(unwrap<ServerPeer>(raw, 'user'));
+  }
+
+  async createInvite(): Promise<CreatedInvite> {
+    const raw = await this.request<CreatedInvite | { invite: CreatedInvite }>(
+      'POST',
+      '/api/v1/invites',
+    );
+    return unwrap<CreatedInvite>(raw, 'invite');
+  }
+
+  inviteInfo(code: string): Promise<InviteInfo> {
+    return this.request<InviteInfo>('GET', `/api/v1/invites/${encodeURIComponent(code.trim())}`);
   }
 
   private async resolveUsername(query: string): Promise<UserDto> {

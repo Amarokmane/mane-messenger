@@ -21,7 +21,6 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{Connection, FromRow};
@@ -34,16 +33,13 @@ use crate::{
     error::{AppError, RequestId},
     files::{valid_sha, BLOB_TTL_MS},
     http::{ApiJson, AppState},
+    invites::{new_invite_code, INVITE_TTL_MS},
 };
 
 /// Предел страницы по умолчанию.
 const DEFAULT_LIMIT: i64 = 50;
 /// Максимальный предел страницы.
 const MAX_LIMIT: i64 = 100;
-/// Длина кода инвайта.
-const INVITE_CODE_LEN: usize = 12;
-/// Срок жизни инвайта: 7 дней.
-const INVITE_TTL_MS: i64 = 604_800_000;
 /// Срок жизни токена сброса: 15 минут.
 const RESET_TTL_MS: i64 = 900_000;
 /// Окно истории метрик по умолчанию: 5 минут.
@@ -51,8 +47,6 @@ const DEFAULT_METRICS_MINUTES: i64 = 5;
 /// Максимальное окно истории метрик: 30 минут.
 const MAX_METRICS_MINUTES: i64 = 30;
 /// Энтропия токена сброса.
-/// Алфавит инвайта: Crockford-подобный без I, O, 0, 1.
-const INVITE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 /// Заголовок подтверждения пароля.
 const CONFIRM_HEADER: &str = "x-confirm-password";
 
@@ -759,16 +753,6 @@ async fn create_invite(
     .await;
 
     Ok((StatusCode::CREATED, Json(json!({ "invite": invite }))).into_response())
-}
-
-fn new_invite_code() -> String {
-    let mut rng = OsRng;
-    (0..INVITE_CODE_LEN)
-        .map(|_| {
-            let index = (rng.next_u32() as usize) % INVITE_ALPHABET.len();
-            char::from(INVITE_ALPHABET[index])
-        })
-        .collect()
 }
 
 /// `GET /api/v1/admin/stats`

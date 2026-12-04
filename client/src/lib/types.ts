@@ -210,3 +210,26 @@ export interface ContactCodeView {
   code: string;
   expires_at: number;
 }
+
+/** Публичная карточка пригласившего (M8): без email и служебных полей. */
+export interface InviteInviter {
+  id: string;
+  display_name: string;
+  username: string | null;
+  avatar_url: string | null;
+}
+
+/** `GET /api/v1/invites/{code}`. */
+export interface InviteInfo {
+  valid: boolean;
+  used: boolean;
+  expires_at: number | null;
+  inviter: InviteInviter | null;
+}
+
+/** `POST /api/v1/invites`. */
+export interface CreatedInvite {
+  code: string;
+  url: string;
+  expires_at: number;
+}

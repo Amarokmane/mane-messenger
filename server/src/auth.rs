@@ -28,7 +28,7 @@ use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use ulid::Ulid;
 
 use crate::{
-    audit,
+    audit, chat,
     config::{Config, RegistrationMode},
     error::{AppError, RequestId},
     http::{ApiJson, AppState, ClientAddr},
@@ -388,32 +388,54 @@ async fn register_in_tx(
         .await
         .map_err(|err| db_error(err, request_id, "register count"))?;
 
-    let code = request.code.as_deref().unwrap_or_default();
+    let code = request
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    // Погашенный код и пригласивший нужны после вставки пользователя.
+    let mut redeemed_code: Option<String> = None;
+    let mut inviter_id: Option<String> = None;
 
     if users == 0 {
-        if !code_matches(&state.config.invite, code) {
+        if !code_matches(&state.config.invite, code.unwrap_or_default()) {
             return Err(AppError::invalid_invite(request_id.clone()));
         }
     } else {
         if let Some(expected) = state.config.signup_code.as_deref() {
-            if !code_matches(expected, code) {
+            if !code_matches(expected, code.unwrap_or_default()) {
                 return Err(AppError::invalid_signup_code(request_id.clone()));
             }
         }
-        if state.config.registration == RegistrationMode::Invite {
-            let invite = normalize_code(code);
-            let valid: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM invites WHERE code = ? AND used_by IS NULL \
-                 AND (expires_at IS NULL OR expires_at > ?)",
+
+        // В режиме `open` код необязателен, но переданный код обязан быть
+        // валидным: молча игнорировать опечатку нельзя. Если задан
+        // `MM_SIGNUP_CODE`, поле `code` принадлежит ему и инвайт не ищем.
+        let invite_code_expected = state.config.registration == RegistrationMode::Invite
+            || (state.config.signup_code.is_none() && code.is_some());
+        if invite_code_expected {
+            let Some(normalized) = code.map(normalize_code) else {
+                return Err(AppError::invalid_invite(request_id.clone()));
+            };
+            let inviter: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT i.created_by FROM invites i \
+                 LEFT JOIN users u ON u.id = i.created_by \
+                 WHERE i.code = ? AND i.used_by IS NULL \
+                   AND (i.expires_at IS NULL OR i.expires_at > ?) \
+                   AND (i.created_by IS NULL OR (u.deleted_at IS NULL AND u.disabled = 0))",
             )
-            .bind(&invite)
+            .bind(&normalized)
             .bind(now)
             .fetch_optional(&mut *conn)
             .await
             .map_err(|err| db_error(err, request_id, "register invite lookup"))?;
-            if valid.is_none() {
+
+            let Some(inviter) = inviter else {
                 return Err(AppError::invalid_invite(request_id.clone()));
-            }
+            };
+            redeemed_code = Some(normalized);
+            inviter_id = inviter;
         }
     }
 
@@ -453,7 +475,7 @@ async fn register_in_tx(
     }
 
     if users == 0 {
-        let invite = normalize_code(code);
+        let invite = normalize_code(code.unwrap_or_default());
         if let Err(err) = sqlx::query(
             "UPDATE invites SET used_by = ?, used_at = ? \
              WHERE code = ? AND used_by IS NULL",
@@ -468,21 +490,28 @@ async fn register_in_tx(
         }
     }
 
-    if users > 0 && state.config.registration == RegistrationMode::Invite {
-        let invite = normalize_code(code);
+    if let Some(redeemed) = redeemed_code.as_deref() {
         let updated = sqlx::query(
             "UPDATE invites SET used_by = ?, used_at = ? \
              WHERE code = ? AND used_by IS NULL AND (expires_at IS NULL OR expires_at > ?)",
         )
         .bind(&id)
         .bind(now)
-        .bind(&invite)
+        .bind(redeemed)
         .bind(now)
         .execute(&mut *conn)
         .await
         .map_err(|err| db_error(err, request_id, "register invite update"))?;
         if updated.rows_affected() != 1 {
             return Err(AppError::invalid_invite(request_id.clone()));
+        }
+
+        // Direct-беседа создаётся в той же транзакции: после COMMIT она
+        // уже видна обоим участникам в `GET /conversations`.
+        if let Some(inviter_id) = inviter_id.as_deref() {
+            if inviter_id != id {
+                chat::ensure_direct_conversation(conn, inviter_id, &id, now, request_id).await?;
+            }
         }
     }
 
@@ -1171,7 +1200,7 @@ fn normalize_email(raw: &str) -> String {
     raw.trim().to_lowercase()
 }
 
-fn normalize_code(raw: &str) -> String {
+pub(crate) fn normalize_code(raw: &str) -> String {
     raw.trim()
         .to_ascii_uppercase()
         .chars()

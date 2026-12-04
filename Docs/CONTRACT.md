@@ -12,7 +12,7 @@ updated: 2026-12-02
 Единственный источник числовых и именованных значений. Все документы в `Docs/` обязаны совпадать с этим файлом.
 Расхождение — ошибка в документе, а не в контракте. Изменение контракта — только через [[DECISIONS|DECISIONS]].
 
-**Версия контракта:** 4 (2026-12-03). Что изменилось в v4: удаление сообщений `scope=me|all` без стирания из БД, таблица `message_hidden`, просмотр переписки пользователя в админке, инвайты убраны из интерфейса (эндпоинты остаются для режима `invite`), файлы и медиа (`blobs`, `thumbs`, `attachments`, `uploads`), паддинг сообщений до 4 КБ, `attachment` в объекте сообщения, серверное удаление беседы (`conversation_hidden`), `last_seen` и публичный ник в профиле, админские `blobs` и `uploads` для ручной чистки.
+**Версия контракта:** 5 (2026-12-04). Что изменилось в v5: пользовательские приглашения по ссылке (`POST /api/v1/invites`, публичный `GET /api/v1/invites/{code}`), регистрация по коду в режиме `open` гасит инвайт и создаёт direct-беседу с пригласившим. В v4: удаление сообщений `scope=me|all` без стирания из БД, таблица `message_hidden`, просмотр переписки пользователя в админке, файлы и медиа (`blobs`, `thumbs`, `attachments`, `uploads`), паддинг сообщений до 4 КБ, `attachment` в объекте сообщения, серверное удаление беседы (`conversation_hidden`), `last_seen` и публичный ник в профиле, админские `blobs` и `uploads` для ручной чистки.
 
 Что изменилось в v3: самостоятельная регистрация вместо обязательного инвайта, режимы `MM_REGISTRATION` и `MM_SIGNUP_CODE`, состояние `failed` и поле `status` у сообщения, кадр `message.failed`, CLI-клиент `mm-cli` и общий крейт `mm-api`, эндпоинт `GET /auth/config`, bootstrap-инвайт для первого аккаунта, свои сессии и смена своего пароля в профиле, токен `--warning`.
 
@@ -118,6 +118,8 @@ CORS не включается нигде: браузер ходит тольк�
 | DELETE | `/api/v1/admin/users/{id}` | `{confirm_email}` → 204 |
 | GET | `/api/v1/admin/sessions` | → `{items}` |
 | DELETE | `/api/v1/admin/sessions/{id}` | → 204 |
+| GET | `/api/v1/invites/{code}` | публичный; → 200 `{valid,used,expires_at,inviter}`; лимит по IP |
+| POST | `/api/v1/invites` | → 201 `{invite:{code,url,expires_at}}`; лимит 10 активных |
 | GET | `/api/v1/admin/invites` | → `{items}` |
 | POST | `/api/v1/admin/invites` | → 201 `{invite}` |
 | GET | `/api/v1/admin/stats` | → 200 `{stats}` |
@@ -265,6 +267,9 @@ attachment   { "id":"01J...", "name":"photo.jpg", "mime":"image/jpeg", "size":18
                "blob_sha":"…", "thumb":"/api/v1/thumbs/…"|null, "expired":false }
 invite       { "code":"ABCDEFGHJKLM", "created_by":"01J...", "created_at":1735700000000,
                "expires_at":1735786400000, "used_by":null, "used_at":null }
+invite_card  { "valid":true, "used":false, "expires_at":1735786400000,
+               "inviter":{ "id":"01J...", "display_name":"Amarok",
+                           "username":"amarok", "avatar_url":null } | null }
 session      { "id":"01J...", "user_id":"01J...", "ua":"Tauri/2", "ip":"203.0.113.5",
                "created_at":1735700000000, "expires_at":1738292000000, "current":false }
 stats        { "uptime_sec":3600, "db_size_bytes":1258291, "ws_connections":2,

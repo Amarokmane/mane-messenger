@@ -20,8 +20,8 @@ use serde_json::{Value, json};
 
 use crate::auth::AppError;
 use crate::model::{
-    Attachment, ContactCode, Conversation, Items, Message, MessagePage, PublicUserEnvelope,
-    Session, UserPublic,
+    Attachment, ContactCode, Conversation, CreatedInvite, InviteInfo, Items, Message, MessagePage,
+    PublicUserEnvelope, Session, UserPublic,
 };
 
 /// Таймаут одного запроса: UI не должен ждать дольше.
@@ -437,6 +437,36 @@ impl Http {
         let mut user = envelope.user;
         user.avatar_url = absolute_avatar(client.base_url(), user.avatar_url.take());
         Ok(user)
+    }
+
+    /// Создаёт приглашение по ссылке (M8). Ответ сервера — `{invite}`.
+    pub async fn invite_create(&self, client: &Client) -> Result<CreatedInvite, AppError> {
+        #[derive(Deserialize)]
+        struct Envelope {
+            invite: CreatedInvite,
+        }
+
+        let envelope: Envelope = self.post_json(client, "/api/v1/invites", None).await?;
+        Ok(envelope.invite)
+    }
+
+    /// Публичная карточка пригласившего; аватар делаем абсолютным для webview.
+    pub async fn invite_info(
+        &self,
+        client: &Client,
+        code: &str,
+    ) -> Result<InviteInfo, AppError> {
+        let code = code.trim();
+        if code.is_empty() {
+            return Err(AppError::validation("Введите код приглашения"));
+        }
+
+        let path = format!("/api/v1/invites/{}", encode_segment(code));
+        let mut info: InviteInfo = self.get_json(client, &path, &[]).await?;
+        if let Some(inviter) = info.inviter.as_mut() {
+            inviter.avatar_url = absolute_avatar(client.base_url(), inviter.avatar_url.take());
+        }
+        Ok(info)
     }
 }
 

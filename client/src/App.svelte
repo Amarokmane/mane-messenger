@@ -14,6 +14,7 @@
   import ResetPassword from './lib/auth/ResetPassword.svelte';
   import ChatsView from './lib/chats/ChatsView.svelte';
   import { chats } from './lib/chats.svelte';
+  import InviteView from './lib/invite/InviteView.svelte';
   import { initFocusRefresh } from './lib/lifecycle';
   import { initViewport, layout } from './lib/layout.svelte';
   import { notifications } from './lib/notifications.svelte';
@@ -175,6 +176,8 @@
       <div class="auth-skeleton-block" style:height="40px"></div>
     </div>
   </div>
+{:else if route.inviteCode}
+  <InviteView />
 {:else if auth.state === 'guest'}
   {#if auth.view === 'login'}
     <Login />

@@ -76,6 +76,8 @@ pub fn run() {
             commands::users_search,
             commands::contact_code_create,
             commands::contact_code_resolve,
+            commands::invite_create,
+            commands::invite_info,
             commands::stream_start,
             commands::stream_stop,
             commands::stream_typing,
