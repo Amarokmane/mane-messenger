@@ -627,3 +627,30 @@ icacls "$env:APPDATA\Messenger\cli-session.json" /inheritance:r /grant:r "$($env
 ## 17. Открытые вопросы
 
 Нет. Бэкапы не шифруются ([[DECISIONS|ADR-025]]), `.msi` не подписан ([[DECISIONS|ADR-026]]). Оба решения пересматриваются при появлении третьей стороны.
+
+## 18. Место на диске при разработке
+
+`cargo build/check` и `tauri build` создают десятки гигабайт артефактов.
+Само приложение столько не весит: установщик ~7 МБ.
+
+Что занимает место:
+
+| Путь | Что | Можно удалять |
+|---|---|---|
+| `client/target` | сборка Tauri (debug/release, бандлы) | да, пересоберётся |
+| `target` | сборка сервера и тестов | да, пересоберётся |
+| `client/src-tauri/target` | проверки крейта | да |
+| `client/node_modules` | npm-зависимости | да, `npm ci` |
+| `client/dist` | собранный веб | да, `npm run build` |
+
+Безопасная очистка:
+
+```powershell
+# закрыть запущенные app.exe и остановить сборки
+cargo clean                      # корневой target
+cargo clean --manifest-path client/src-tauri/Cargo.toml
+Remove-Item client/target -Recurse -Force   # Tauri-артефакты
+```
+
+Не удалять: `data/` (локальная БД), `.env`, `Docs/`.
+После очистки первая сборка будет дольше обычного.
