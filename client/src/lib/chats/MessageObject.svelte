@@ -1,5 +1,6 @@
 <script lang="ts">
   import Avatar from '../Avatar.svelte';
+  import MapView from './MapView.svelte';
   import { chats } from '../chats.svelte';
   import { toAppError } from '../ipc';
   import { transport } from '../transport';
@@ -220,6 +221,9 @@
     {#if geo.label}
       <p class="card-title">{geo.label}</p>
     {/if}
+    <div class="geo-map">
+      <MapView lat={geo.lat} lon={geo.lon} height="170px" />
+    </div>
     <p class="card-meta mono">{geo.lat.toFixed(5)}, {geo.lon.toFixed(5)}</p>
     <button type="button" class="card-action" onclick={() => void openMap(geo)}>
       Открыть в картах
@@ -329,6 +333,11 @@
     border: 1px solid color-mix(in srgb, var(--text) 12%, transparent);
     border-radius: var(--radius-card);
     background: color-mix(in srgb, var(--text) 4%, transparent);
+  }
+
+  .geo-map {
+    width: 100%;
+    margin: 2px 0;
   }
 
   .card-head {

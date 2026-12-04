@@ -5,7 +5,7 @@
 
 services:
   mm:
-    image: mm:1.0.13
+    image: mm:1.0.14
     container_name: mm
     restart: unless-stopped
     ports:
@@ -13,7 +13,6 @@ services:
       - "127.0.0.1:8081:8080"
     volumes:
       - ./data:/data
-      - ./static:/app/static:ro
     environment:
       MM_DB: /data/mm.db
       MM_BIND: 0.0.0.0:8080

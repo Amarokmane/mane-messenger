@@ -1,5 +1,6 @@
 <script lang="ts">
   import Avatar from '../Avatar.svelte';
+  import MapView from './MapView.svelte';
   import type {
     ContactPayload,
     EventPayload,
@@ -51,8 +52,8 @@
 
   // ── geo ──────────────────────────────────────────────────────────────────
 
-  let lat = $state('');
-  let lon = $state('');
+  let lat = $state('55.750000');
+  let lon = $state('37.610000');
   let label = $state('');
   let locating = $state(false);
 
@@ -270,18 +271,23 @@
       </div>
     {:else if kind === 'geo'}
       <div class="body">
-        <button type="button" class="geo-button" disabled={locating} onclick={useGeolocation}>
-          {locating ? 'Определяем…' : 'Моё местоположение'}
-        </button>
-        <div class="grid">
-          <label class="field">
-            <span>Широта</span>
-            <input bind:value={lat} inputmode="decimal" placeholder="55.750000" />
-          </label>
-          <label class="field">
-            <span>Долгота</span>
-            <input bind:value={lon} inputmode="decimal" placeholder="37.610000" />
-          </label>
+        <div class="geo-map">
+          <MapView
+            lat={Number(lat)}
+            lon={Number(lon)}
+            interactive
+            height="300px"
+            onpick={(nextLat, nextLon) => {
+              lat = nextLat.toFixed(6);
+              lon = nextLon.toFixed(6);
+            }}
+          />
+        </div>
+        <div class="geo-row">
+          <span class="geo-coords mono">{lat}, {lon}</span>
+          <button type="button" class="geo-button" disabled={locating} onclick={useGeolocation}>
+            {locating ? 'Определяем…' : 'Моё местоположение'}
+          </button>
         </div>
         <label class="field">
           <span>Подпись</span>
@@ -532,6 +538,23 @@
   .geo-button {
     border-style: solid;
     background: color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+
+  .geo-map {
+    width: 100%;
+  }
+
+  .geo-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .geo-coords {
+    font-size: 12px;
+    color: var(--muted);
   }
 
   .contacts {

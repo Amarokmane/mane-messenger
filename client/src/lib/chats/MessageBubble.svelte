@@ -14,6 +14,13 @@
   import { formatTime } from '../time';
   import type { Message } from '../types';
 
+  /** Объекты M9 рисуются карточкой; их сырой JSON в тексте показывать нельзя. */
+  const CARD_KINDS = new Set<string>(['event', 'geo', 'poll', 'contact']);
+
+  function isCard(kind: string | undefined): boolean {
+    return kind !== undefined && CARD_KINDS.has(kind);
+  }
+
   let {
     message,
     batch = [],
@@ -292,12 +299,12 @@
                   <AttachmentAlbum attachments={album} />
                 </div>
               {/if}
-              {#if item.kind === 'event' || item.kind === 'geo' || item.kind === 'poll' || item.kind === 'contact'}
+              {#if isCard(item.kind)}
                 <MessageObject message={item} />
               {:else if item.kind === 'other'}
                 <p class="text unsupported">Неподдерживаемое сообщение</p>
               {/if}
-              {#if item.text && item.kind !== 'other'}
+              {#if item.text && item.kind !== 'other' && !isCard(item.kind)}
                 <p class="text">
                   {#each linkify(item.text) as segment, index (index)}{#if segment.kind === 'link'}<a class="link" href={segment.url} target="_blank" rel="noopener noreferrer" onclick={(event) => onLinkClick(event, segment.url)}>{segment.text}</a>{:else if segment.kind === 'mention'}<span class="mention">{segment.text}</span>{:else}{segment.text}{/if}{/each}
                 </p>
@@ -349,12 +356,12 @@
             <AttachmentAlbum attachments={albumOf(primary)} />
           </div>
         {/if}
-        {#if primary.kind === 'event' || primary.kind === 'geo' || primary.kind === 'poll' || primary.kind === 'contact'}
+        {#if isCard(primary.kind)}
           <MessageObject message={primary} />
         {:else if primary.kind === 'other'}
           <p class="text unsupported">Неподдерживаемое сообщение</p>
         {/if}
-        {#if primary.text && primary.kind !== 'other'}
+        {#if primary.text && primary.kind !== 'other' && !isCard(primary.kind)}
           <p class="text">
             {#each linkify(primary.text) as segment, index (index)}{#if segment.kind === 'link'}<a class="link" href={segment.url} target="_blank" rel="noopener noreferrer" onclick={(event) => onLinkClick(event, segment.url)}>{segment.text}</a>{:else if segment.kind === 'mention'}<span class="mention">{segment.text}</span>{:else}{segment.text}{/if}{/each}
           </p>
