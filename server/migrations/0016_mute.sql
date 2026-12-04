@@ -1,0 +1,1 @@
+ALTER TABLE conversation_members ADD COLUMN muted INTEGER NOT NULL DEFAULT 0;

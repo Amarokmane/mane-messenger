@@ -64,6 +64,7 @@ pub fn run() {
             commands::conversations_list,
             commands::conversation_open,
             commands::conversation_get,
+            commands::conversation_mute,
             commands::group_create,
             commands::group_members,
             commands::group_member_add,

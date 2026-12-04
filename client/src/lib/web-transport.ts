@@ -82,6 +82,7 @@ interface ServerConversation {
   members_count?: number;
   last_message?: MessageDto | null;
   unread?: number;
+  muted?: boolean;
   updated_at: number;
 }
 
@@ -203,6 +204,7 @@ function toConversationDto(raw: ServerConversation): ConversationDto {
     members_count: raw.members_count ?? (kind === 'direct' ? 2 : 0),
     last_message: raw.last_message ?? null,
     unread: raw.unread ?? 0,
+    muted: raw.muted === true,
     updated_at: raw.updated_at,
   };
 }
@@ -609,6 +611,18 @@ export class WebTransport implements Transport {
       `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
       { body: { title } },
     );
+  }
+
+  async setConversationMute(
+    conversationId: string,
+    muted: boolean,
+  ): Promise<ConversationDto> {
+    await this.request<void>(
+      'PATCH',
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/mute`,
+      { body: { muted } },
+    );
+    return this.getConversation(conversationId);
   }
 
   async uploadGroupAvatar(

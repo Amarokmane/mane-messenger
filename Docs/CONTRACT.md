@@ -12,7 +12,7 @@ updated: 2026-12-04
 Единственный источник числовых и именованных значений. Все документы в `Docs/` обязаны совпадать с этим файлом.
 Расхождение — ошибка в документе, а не в контракте. Изменение контракта — только через [[DECISIONS|DECISIONS]].
 
-**Версия контракта:** 10 (2026-12-04). Что изменилось в v10: серверный поиск по сообщениям (M16) — `GET /api/v1/messages/search`, FTS5-индекс `messages_fts` (contentless, триггеры на insert/delete/update), фразовый запрос 2–100 символов, фильтр по беседе, пагинация `before`, ответ `{items:[{id,conversation_id,sent_at,sender_id,sender_name,snippet}],has_more}`. В v9: приём приглашений существующим пользователем и групповые ссылки (M15) — `POST /api/v1/invites/{code}/accept` → 200 `{conversation_id}`, `POST /api/v1/conversations/{id}/invites` (7 дней, до 10 активных, только `owner`/`admin`), поле `conversation` в публичной карточке, `invites.conversation_id`, регистрация по групповому коду сразу добавляет в группу; direct-коды остались одноразовыми. В v8: аватар группы (M14) — `PUT`/`DELETE`/`GET /api/v1/conversations/{id}/avatar`, поле `avatar_url` у группы в DTO беседы с версией `?v=<avatar_updated_at>`, допустимые типы PNG/JPEG/WebP, только owner/admin. В v7: сообщения-объекты M9 (`kind` из `event|geo|poll|contact`, JSON-payload в `body`, `payload`/`poll`/`excerpt` в DTO, `POST /api/v1/messages/{id}/vote`, таблица `poll_votes`, WS `message.poll`). В v6: групповые чаты (`POST /api/v1/groups`, участники и роли `owner`/`admin`/`member`, переименование, системные сообщения `kind='system'`, непрочитанные по `conversation_members.last_read_id`, поле `sender` у сообщения, событие WS `conversation.updated`). В v5: пользовательские приглашения по ссылке (`POST /api/v1/invites`, публичный `GET /api/v1/invites/{code}`), регистрация по коду в режиме `open` гасит инвайт и создаёт direct-беседу с пригласившим. В v4: удаление сообщений `scope=me|all` без стирания из БД, таблица `message_hidden`, просмотр переписки пользователя в админке, файлы и медиа (`blobs`, `thumbs`, `attachments`, `uploads`), паддинг сообщений до 4 КБ, `attachment` в объекте сообщения, серверное удаление беседы (`conversation_hidden`), `last_seen` и публичный ник в профиле, админские `blobs` и `uploads` для ручной чистки.
+**Версия контракта:** 11 (2026-12-04). Что изменилось в v11: mute и упоминания (M17) — `PATCH /api/v1/conversations/{id}/mute`, поле `muted` в DTO беседы, поле `mentions` в DTO сообщения, push замьюченным участникам только при упоминании. В v10: серверный поиск по сообщениям (M16) — `GET /api/v1/messages/search`, FTS5-индекс `messages_fts` (contentless, триггеры на insert/delete/update), фразовый запрос 2–100 символов, фильтр по беседе, пагинация `before`, ответ `{items:[{id,conversation_id,sent_at,sender_id,sender_name,snippet}],has_more}`. В v9: приём приглашений существующим пользователем и групповые ссылки (M15) — `POST /api/v1/invites/{code}/accept` → 200 `{conversation_id}`, `POST /api/v1/conversations/{id}/invites` (7 дней, до 10 активных, только `owner`/`admin`), поле `conversation` в публичной карточке, `invites.conversation_id`, регистрация по групповому коду сразу добавляет в группу; direct-коды остались одноразовыми. В v8: аватар группы (M14) — `PUT`/`DELETE`/`GET /api/v1/conversations/{id}/avatar`, поле `avatar_url` у группы в DTO беседы с версией `?v=<avatar_updated_at>`, допустимые типы PNG/JPEG/WebP, только owner/admin. В v7: сообщения-объекты M9 (`kind` из `event|geo|poll|contact`, JSON-payload в `body`, `payload`/`poll`/`excerpt` в DTO, `POST /api/v1/messages/{id}/vote`, таблица `poll_votes`, WS `message.poll`). В v6: групповые чаты (`POST /api/v1/groups`, участники и роли `owner`/`admin`/`member`, переименование, системные сообщения `kind='system'`, непрочитанные по `conversation_members.last_read_id`, поле `sender` у сообщения, событие WS `conversation.updated`). В v5: пользовательские приглашения по ссылке (`POST /api/v1/invites`, публичный `GET /api/v1/invites/{code}`), регистрация по коду в режиме `open` гасит инвайт и создаёт direct-беседу с пригласившим. В v4: удаление сообщений `scope=me|all` без стирания из БД, таблица `message_hidden`, просмотр переписки пользователя в админке, файлы и медиа (`blobs`, `thumbs`, `attachments`, `uploads`), паддинг сообщений до 4 КБ, `attachment` в объекте сообщения, серверное удаление беседы (`conversation_hidden`), `last_seen` и публичный ник в профиле, админские `blobs` и `uploads` для ручной чистки.
 
 Что изменилось в v3: самостоятельная регистрация вместо обязательного инвайта, режимы `MM_REGISTRATION` и `MM_SIGNUP_CODE`, состояние `failed` и поле `status` у сообщения, кадр `message.failed`, CLI-клиент `mm-cli` и общий крейт `mm-api`, эндпоинт `GET /auth/config`, bootstrap-инвайт для первого аккаунта, свои сессии и смена своего пароля в профиле, токен `--warning`.
 
@@ -99,6 +99,7 @@ CORS не включается нигде: браузер ходит тольк�
 | GET | `/api/v1/messages/search` | `?q=<2–100>&conversation_id?&before?&limit=20` → `{items:[{id,conversation_id,sent_at,sender_id,sender_name,snippet}],has_more}` |
 | POST | `/api/v1/conversations/{id}/messages` | `{client_id,body?,kind?,payload?,attachment_ids?,reply_to_id?,forward_ids?}` → 201 новое / 200 повтор `{message,messages}` |
 | POST | `/api/v1/conversations/{id}/read` | `{up_to:<ulid>}` → 204 |
+| PATCH | `/api/v1/conversations/{id}/mute` | `{muted:true\|false}` → 204, только участник, меняет свою строку |
 | DELETE | `/api/v1/messages/{id}` | `{scope:"me"\|"all"}` → 204 |
 | POST | `/api/v1/messages/{id}/vote` | `{options:[0,2]}` или `{option_index:0}` → 200 `{poll}` |
 | POST | `/api/v1/uploads` | `{size,mime,name}` → 201 `{upload_id,chunk_size}` |
@@ -279,6 +280,7 @@ push payload      { "title":"Аня", "body":"привет", "conversation_id":"
 - `POST /api/v1/push/unsubscribe` — удаляет подписку текущего пользователя по endpoint; чужой endpoint не трогается (204 в любом случае).
 - `POST /api/v1/push/test` — отправляет payload `{"title":"Mane Messenger","body":"Уведомления работают","tag":"test"}` на все свои подписки; невалидные (404/410) удаляются.
 - Отправка при новом сообщении: получателям беседы, у которых нет активного WS-соединения. Payload — автор и превью (текст, «Фото», «Видео», «Вложение», «Событие», «Геоточка», «Опрос», «Контакт», «Переслано»); `tag` = `conv:<id>` — несколько сообщений схлопываются в одно уведомление. Ошибки 404/410 удаляют подписку; после 5 подряд ошибок — тоже.
+- Mute: участник с `conversation_members.muted=1` не получает push, кроме случая, когда его упомянули (`@username` в тексте группы). Упоминание важнее mute: `title` = «<автор> упомянул вас», `body` = превью. Упомянутые id отдаются в `message.mentions`.
 - Шифрование — RFC 8291 (`aes128gcm`), авторизация — RFC 8292 (VAPID, ES256, `sub` из `MM_VAPID_SUBJECT`). Ключи VAPID генерируются командой `mm-server vapid` и хранятся только в `.env`.
 - Service worker `sw.js` показывает уведомление, только если нет видимого окна клиента; клик открывает/фокусирует приложение на беседе.
 - Web Push только в веб-клиенте и PWA; в desktop уведомления нативные.
@@ -310,7 +312,7 @@ conversation { "id":"01J...", "kind":"direct"|"group", "peer":user_public|null,
                "avatar_url":"/api/v1/conversations/01J.../avatar?v=1735700000000"|null,
                "role":"owner"|"admin"|"member",
                "members_count":2, "last_message":message|null,
-               "unread":0, "updated_at":1735700000000 }
+               "unread":0, "muted":false, "updated_at":1735700000000 }
 message      { "id":"01J...", "conversation_id":"01J...", "sender_id":"01J...",
                "sender":user_public|null,
                "kind":"text"|"image"|"video"|"file"|"system"|"event"|"geo"|"poll"|"contact",
@@ -321,7 +323,7 @@ message      { "id":"01J...", "conversation_id":"01J...", "sender_id":"01J...",
                "failed_at":null, "fail_reason":null,
                "attachment":attachment|null, "attachments":[attachment],
                "reply_to":reply|null, "forwarded_from":user_public|null,
-               "forward_batch_id":"01J..."|null }
+               "forward_batch_id":"01J..."|null, "mentions":["01J..."] }
 poll         { "votes":[3,1], "total":4, "my_vote":[0] }
 group_member { "user":{ "id":"01J...", "display_name":"Аня", "username":"anya"|null,
                         "avatar_url":"/api/v1/users/01J.../avatar"|null },
@@ -459,6 +461,7 @@ conversations(id TEXT PK, kind TEXT NOT NULL DEFAULT 'direct', direct_key TEXT U
 conversation_members(conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
                      user_id TEXT NOT NULL REFERENCES users(id),
                      last_read_id TEXT, role TEXT NOT NULL DEFAULT 'member',
+                     muted INTEGER NOT NULL DEFAULT 0,
                      PRIMARY KEY(conversation_id, user_id))
 messages(id TEXT PK, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
          sender_id TEXT NOT NULL REFERENCES users(id), kind TEXT NOT NULL,

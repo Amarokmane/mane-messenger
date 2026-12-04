@@ -201,6 +201,8 @@ export interface Message {
   forwardedFrom?: ForwardedAuthor | null;
   /** Общий ULID пачки пересылки; null — не пересылка. */
   forwardBatchId?: string | null;
+  /** M17: id упомянутых участников группы. */
+  mentions?: string[];
 }
 
 /** Контракт v10: попадание поиска по сообщениям (`GET /messages/search`). */
@@ -253,6 +255,8 @@ export interface Conversation {
   initials: string;
   preview: string;
   unread: number;
+  /** M17: уведомления по беседе выключены текущим пользователем. */
+  muted: boolean;
   online: boolean;
   /** Unix-время последнего входа, мс; null — сервер не знает. */
   lastSeen: number | null;

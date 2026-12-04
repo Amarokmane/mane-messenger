@@ -7541,3 +7541,143 @@ async fn search_rejects_short_query() {
         assert_eq!(error_code(&body), "validation_failed");
     }
 }
+
+// --- M17: mute и упоминания ---
+
+async fn set_mute(
+    server: &TestServer,
+    cookie: &str,
+    conversation_id: &str,
+    muted: bool,
+) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::PATCH,
+            &format!("/api/v1/conversations/{conversation_id}/mute"),
+            Some(json!({ "muted": muted })),
+            Some(cookie),
+            true,
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+#[tokio::test]
+async fn mute_is_per_member_and_visible_in_conversation() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "ma@b.c", Some(INVITE)).await;
+    let (_b_id, b_cookie) = new_user(&server, "mb@b.c", None).await;
+    let (_c_id, c_cookie) = new_user(&server, "mc@b.c", None).await;
+    let conversation_id = open_conversation(&server, &a_cookie, "mb@b.c").await;
+
+    let (status, body) = set_mute(&server, &a_cookie, &conversation_id, true).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let (status, body) = group_conversation(&server, &a_cookie, &conversation_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["conversation"]["muted"], true);
+
+    let (status, body) = conversations(&server, &a_cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let item = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["id"] == conversation_id)
+        .expect("conversation");
+    assert_eq!(item["muted"], true);
+
+    let (status, body) = group_conversation(&server, &b_cookie, &conversation_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["conversation"]["muted"], false);
+
+    // Чужой не может менять чужую беседу.
+    let (status, body) = set_mute(&server, &c_cookie, &conversation_id, true).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let (status, body) = set_mute(&server, &b_cookie, &conversation_id, true).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = group_conversation(&server, &b_cookie, &conversation_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["conversation"]["muted"], true);
+}
+
+#[tokio::test]
+async fn mute_works_in_groups_and_can_be_cleared() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "mga@b.c", Some(INVITE)).await;
+    let (b_id, b_cookie) = new_user(&server, "mgb@b.c", None).await;
+    let (status, body) = create_group(&server, &a_cookie, "Тихая", &[&b_id]).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let conversation_id = body["conversation"]["id"]
+        .as_str()
+        .expect("group id")
+        .to_string();
+
+    let (status, body) = set_mute(&server, &b_cookie, &conversation_id, true).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = group_conversation(&server, &b_cookie, &conversation_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["conversation"]["muted"], true);
+    let (status, body) = group_conversation(&server, &a_cookie, &conversation_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["conversation"]["muted"], false);
+
+    let (status, body) = set_mute(&server, &b_cookie, &conversation_id, false).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = group_conversation(&server, &b_cookie, &conversation_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["conversation"]["muted"], false);
+}
+
+#[tokio::test]
+async fn group_text_message_reports_only_member_mentions() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "na@b.c", Some(INVITE)).await;
+    let (b_id, b_cookie) = new_user(&server, "nb@b.c", None).await;
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::PATCH,
+            "/api/v1/me",
+            Some(json!({ "username": "bob_nick" })),
+            Some(&b_cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = create_group(&server, &a_cookie, "Ники", &[&b_id]).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let conversation_id = body["conversation"]["id"]
+        .as_str()
+        .expect("group id")
+        .to_string();
+
+    let (status, body) = send_text(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &Ulid::new().to_string(),
+        "@BOB_NICK, mail@example.com, https://example.com/@bob_nick и @nobody",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["message"]["mentions"], json!([b_id]));
+
+    // В direct упоминаний нет даже при совпадении ника.
+    let direct_id = open_conversation(&server, &a_cookie, "nb@b.c").await;
+    let (status, body) = send_text(
+        &server,
+        &a_cookie,
+        &direct_id,
+        &Ulid::new().to_string(),
+        "привет @bob_nick",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["message"]["mentions"], json!([]));
+}

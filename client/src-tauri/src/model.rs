@@ -416,6 +416,9 @@ pub struct Message {
     /// M9: агрегат голосов у опроса.
     #[serde(default)]
     pub poll: Option<PollState>,
+    /// M17: id упомянутых участников группы; пусто у direct.
+    #[serde(default)]
+    pub mentions: Vec<String>,
 }
 
 /// Роль участника группы.
@@ -461,6 +464,9 @@ pub struct Conversation {
     pub last_message: Option<Message>,
     #[serde(default)]
     pub unread: u32,
+    /// M17: уведомления по беседе выключены.
+    #[serde(default)]
+    pub muted: bool,
     pub updated_at: i64,
 }
 

@@ -835,6 +835,14 @@
 
       <div class="profile-actions">
         <button type="button" class="action primary" onclick={writeMessage}>Написать</button>
+        <button
+          type="button"
+          class="action"
+          aria-pressed={chats.active.muted}
+          onclick={() => chats.active && chats.toggleMute(chats.active.id)}
+        >
+          {chats.active.muted ? 'Включить звук' : 'Без звука'}
+        </button>
         <button type="button" class="action" onclick={archiveConversation}>
           {chats.active.archived ? 'Вернуть из архива' : 'В архив'}
         </button>

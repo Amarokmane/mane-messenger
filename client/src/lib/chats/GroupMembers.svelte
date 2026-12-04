@@ -329,6 +329,17 @@
     {/if}
   </div>
 
+  <div class="mute-block">
+    <button
+      type="button"
+      class="action"
+      aria-pressed={conversation.muted}
+      onclick={() => void chats.toggleMute(conversation.id)}
+    >
+      {conversation.muted ? 'Включить звук' : 'Без звука'}
+    </button>
+  </div>
+
   {#if error}
     <p class="panel-error" role="alert">{error}</p>
   {/if}
@@ -527,6 +538,13 @@
     letter-spacing: -0.01em;
     line-height: 1.3;
     overflow-wrap: anywhere;
+  }
+
+  .mute-block {
+    display: flex;
+    flex: none;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border);
   }
 
   .members-count {

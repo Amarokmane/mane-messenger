@@ -125,6 +125,8 @@ export interface MessageDto {
   forwarded_from?: UserDto | null;
   /** Контракт §5: общий ULID пачки пересылки; null — не пересылка. */
   forward_batch_id?: string | null;
+  /** M17: id упомянутых участников группы; пусто у direct и без `@ник`. */
+  mentions?: string[];
 }
 
 export interface ConversationDto {
@@ -141,6 +143,8 @@ export interface ConversationDto {
   members_count: number;
   last_message: MessageDto | null;
   unread: number;
+  /** M17: Web Push и клиентские уведомления выключены. */
+  muted?: boolean;
   updated_at: number;
 }
 

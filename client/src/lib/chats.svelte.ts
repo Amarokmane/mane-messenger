@@ -204,6 +204,7 @@ function toMessage(message: MessageDto, myId: string): Message {
         }
       : null,
     forwardBatchId: message.forward_batch_id ?? null,
+    mentions: Array.isArray(message.mentions) ? message.mentions : [],
   } as Message;
 }
 
@@ -355,6 +356,7 @@ function toConversation(dto: ConversationDto, myId: string): Conversation {
     initials: initialsOf(name),
     preview: last ? previewOf(last, group, myId) : '',
     unread: dto.unread,
+    muted: dto.muted === true,
     online: group ? false : peer?.online === true,
     lastSeen: group ? null : (peer?.last_seen ?? null),
     folderId: null,
@@ -1264,6 +1266,7 @@ class ChatsStore {
     conversation.peerEmail = peer?.email ?? null;
     conversation.avatarUrl = group ? (dto.avatar_url ?? null) : (peer?.avatar_url ?? null);
     conversation.username = group ? null : (peer?.username ?? null);
+    conversation.muted = dto.muted === true;
     conversation.online = group ? false : peer?.online === true;
     conversation.lastSeen = group ? null : (peer?.last_seen ?? null);
     conversation.name = name;
@@ -1388,6 +1391,9 @@ class ChatsStore {
   /** Тост о чужом сообщении; клик открывает беседу. */
   private notifyIncoming(conversation: Conversation, dto: MessageDto): void {
     const id = conversation.id;
+    // M17: mute гасит тост, но упоминание важнее — его показываем всегда.
+    const mentioned = Array.isArray(dto.mentions) && dto.mentions.includes(this.myId());
+    if (conversation.muted && !mentioned) return;
 
     notifications.notify({
       key: dto.id,
@@ -1745,6 +1751,14 @@ class ChatsStore {
     this.membersOpen = false;
   }
 
+  /** Участники для попапа упоминаний: грузим один раз при первом `@`. */
+  async ensureMembers(id: string): Promise<void> {
+    const conversation = this.find(id);
+    if (!conversation || conversation.kind !== 'group' || this.activeId !== id) return;
+    if (this.members.length > 0 || this.membersLoading) return;
+    await this.loadMembers(id);
+  }
+
   async loadMembers(id: string): Promise<void> {
     const conversation = this.find(id);
     if (!conversation || conversation.kind !== 'group') return;
@@ -1837,6 +1851,28 @@ class ChatsStore {
     await transport.deleteGroupAvatar(conversation.id);
     const dto = await transport.getConversation(conversation.id);
     this.mergeOne(dto);
+  }
+
+  /** M17: уведомления по беседе. Сервер присылает беседу после PATCH. */
+  async setMuted(conversationId: string, muted: boolean): Promise<void> {
+    const conversation = this.find(conversationId);
+    if (!conversation) return;
+
+    const previous = conversation.muted;
+    conversation.muted = muted;
+    try {
+      const dto = await transport.setConversationMute(conversationId, muted);
+      this.mergeOne(dto);
+    } catch (error) {
+      conversation.muted = previous;
+      connection.noteError(error);
+    }
+  }
+
+  async toggleMute(conversationId: string): Promise<void> {
+    const conversation = this.find(conversationId);
+    if (!conversation) return;
+    await this.setMuted(conversationId, !conversation.muted);
   }
 
   /** `conversation.updated`: перезапрашиваем беседу и участников открытой группы. */

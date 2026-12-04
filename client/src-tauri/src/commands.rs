@@ -635,6 +635,28 @@ pub async fn conversation_get(
     Ok(conversation)
 }
 
+/// M17: mute беседы для текущего пользователя; возвращает свежий DTO.
+#[tauri::command]
+pub async fn conversation_mute(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    muted: bool,
+) -> Result<Conversation, AppError> {
+    let client = state.client();
+    let conversation = state
+        .http()
+        .conversation_mute(&client, &conversation_id, muted)
+        .await?;
+
+    if let Ok(cache) = state.cache()
+        && let Err(err) = cache.upsert_conversation(&conversation)
+    {
+        log::warn!("cache conversation: {}", err.error.message);
+    }
+
+    Ok(conversation)
+}
+
 /// Создание группы: создатель получает роль `owner` (контракт §6).
 #[tauri::command]
 pub async fn group_create(
@@ -1005,6 +1027,7 @@ pub async fn message_send(
                     deleted: false,
                     payload: parsed_payload.clone(),
                     poll: None,
+                    mentions: Vec::new(),
                 }]);
             }
 
@@ -1030,6 +1053,7 @@ pub async fn message_send(
                 deleted: false,
                 payload: parsed_payload,
                 poll: None,
+                mentions: Vec::new(),
             }])
         }
         Err(err) => {
@@ -1306,7 +1330,9 @@ pub fn prepare_update_restart() -> Result<bool, AppError> {
         let script = r#"$ErrorActionPreference = 'SilentlyContinue'
 $waitedPid = __PID__
 $exe = '__EXE__'
-while (Get-Process -Id $waitedPid -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 400 }
+$exitDeadline = (Get-Date).AddMinutes(2)
+while ((Get-Process -Id $waitedPid -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $exitDeadline)) { Start-Sleep -Milliseconds 400 }
+if (Get-Process -Id $waitedPid -ErrorAction SilentlyContinue) { exit 0 }
 Start-Sleep -Seconds 4
 $deadline = (Get-Date).AddMinutes(6)
 while ((Get-Date) -lt $deadline) {

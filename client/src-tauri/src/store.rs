@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     role          TEXT NOT NULL DEFAULT 'member',
     members_count INTEGER NOT NULL DEFAULT 0,
     updated_at    INTEGER NOT NULL,
-    unread        INTEGER NOT NULL DEFAULT 0
+    unread        INTEGER NOT NULL DEFAULT 0,
+    muted         INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -311,8 +312,8 @@ impl Cache {
             tx.execute(
                 "INSERT INTO conversations
                      (id, kind, peer_id, peer_email, peer_name, peer_username, title, role,
-                      members_count, updated_at, unread)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                      members_count, updated_at, unread, muted)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(id) DO UPDATE SET
                      kind = excluded.kind,
                      peer_id = excluded.peer_id,
@@ -323,7 +324,8 @@ impl Cache {
                      role = excluded.role,
                      members_count = excluded.members_count,
                      updated_at = excluded.updated_at,
-                     unread = excluded.unread",
+                     unread = excluded.unread,
+                     muted = excluded.muted",
                 params![
                     item.id,
                     kind_str(item.kind),
@@ -336,6 +338,7 @@ impl Cache {
                     i64::from(item.members_count),
                     item.updated_at,
                     i64::from(item.unread),
+                    i64::from(item.muted),
                 ],
             )
             .map_err(sql_error)?;
@@ -363,8 +366,8 @@ impl Cache {
         conn.execute(
             "INSERT INTO conversations
                  (id, kind, peer_id, peer_email, peer_name, peer_username, title, role,
-                  members_count, updated_at, unread)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                  members_count, updated_at, unread, muted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                  kind = excluded.kind,
                  peer_id = excluded.peer_id,
@@ -375,7 +378,8 @@ impl Cache {
                  role = excluded.role,
                  members_count = excluded.members_count,
                  updated_at = excluded.updated_at,
-                 unread = excluded.unread",
+                 unread = excluded.unread,
+                 muted = excluded.muted",
             params![
                 item.id,
                 kind_str(item.kind),
@@ -388,6 +392,7 @@ impl Cache {
                 i64::from(item.members_count),
                 item.updated_at,
                 i64::from(item.unread),
+                i64::from(item.muted),
             ],
         )
         .map_err(sql_error)?;
@@ -400,7 +405,7 @@ impl Cache {
         let mut statement = conn
             .prepare(
                 "SELECT id, kind, peer_id, peer_email, peer_name, peer_username, updated_at, unread,
-                        title, role, members_count
+                        title, role, members_count, muted
                  FROM conversations ORDER BY updated_at DESC",
             )
             .map_err(sql_error)?;
@@ -910,7 +915,7 @@ fn parse_group_role(value: &str) -> GroupRole {
 }
 
 /// Текущая версия схемы кэша. Инкрементируется при новых миграциях.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 fn open_connection(path: &Path) -> Result<Connection, AppError> {
     Connection::open(path)
@@ -991,6 +996,13 @@ fn migrate(conn: &Connection) -> Result<(), AppError> {
     add_column(&tx, "messages", "poll", "poll TEXT")?;
     add_column(&tx, "outbox", "kind", "kind TEXT NOT NULL DEFAULT 'text'")?;
     add_column(&tx, "outbox", "payload", "payload TEXT")?;
+    // v4: M17 — mute беседы в кэше.
+    add_column(
+        &tx,
+        "conversations",
+        "muted",
+        "muted INTEGER NOT NULL DEFAULT 0",
+    )?;
 
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
         .map_err(sql_error)?;
@@ -1085,6 +1097,7 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         members_count: row.get::<_, i64>(10)?.clamp(0, i64::from(u32::MAX)) as u32,
         last_message: None,
         unread: row.get::<_, i64>(7)?.clamp(0, i64::from(u32::MAX)) as u32,
+        muted: row.get::<_, i64>(11)? != 0,
         updated_at: row.get(6)?,
     })
 }
@@ -1174,6 +1187,7 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         poll: row
             .get::<_, Option<String>>(23)?
             .and_then(|raw| serde_json::from_str(&raw).ok()),
+        mentions: Vec::new(),
     })
 }
 
@@ -1320,6 +1334,7 @@ mod tests {
             members_count: 2,
             last_message: None,
             unread: 0,
+            muted: false,
             updated_at: 1,
         }
     }
@@ -1347,6 +1362,7 @@ mod tests {
             deleted: false,
             payload: None,
             poll: None,
+            mentions: Vec::new(),
         }
     }
 

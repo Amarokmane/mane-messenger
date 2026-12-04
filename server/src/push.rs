@@ -6,6 +6,7 @@
 //! не нужен.
 
 use std::{
+    collections::HashSet,
     net::IpAddr,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -118,13 +119,22 @@ pub fn preview(kind: &str, body: &str, forwarded: bool) -> String {
     }
 }
 
-/// Получатели, у которых нет активного WS-соединения.
-pub(crate) fn offline_recipients<I, F>(members: I, is_online: F) -> Vec<String>
+/// Кому отправлять push: офлайн-участники, но замьюченные — только если их
+/// упомянули. Упоминание важнее mute (M17).
+pub(crate) fn push_recipients<I, F>(
+    members: I,
+    mentioned: &HashSet<String>,
+    is_online: F,
+) -> Vec<String>
 where
-    I: IntoIterator<Item = String>,
+    I: IntoIterator<Item = (String, bool)>,
     F: Fn(&str) -> bool,
 {
-    members.into_iter().filter(|id| !is_online(id)).collect()
+    members
+        .into_iter()
+        .filter(|(id, muted)| (!*muted || mentioned.contains(id)) && !is_online(id))
+        .map(|(id, _)| id)
+        .collect()
 }
 
 /// Служба отправки: подпись VAPID. HTTP-клиент создаётся на отправку с
@@ -357,13 +367,14 @@ pub async fn notify_conversation(
     title: String,
     body: String,
     message_id: String,
+    mentions: Vec<String>,
 ) {
     let Some(push) = state.push.as_ref() else {
         return;
     };
 
-    let members: Vec<String> = match sqlx::query_scalar(
-        "SELECT cm.user_id FROM conversation_members cm \
+    let members: Vec<(String, bool)> = match sqlx::query_as(
+        "SELECT cm.user_id, cm.muted FROM conversation_members cm \
          JOIN users u ON u.id = cm.user_id \
          WHERE cm.conversation_id = ? AND cm.user_id <> ? \
            AND u.deleted_at IS NULL AND u.disabled = 0",
@@ -380,9 +391,18 @@ pub async fn notify_conversation(
         }
     };
 
-    let recipients = offline_recipients(members, |id| state.hub.is_online(id));
-    let payload = PushPayload::message(title, body, conversation_id, message_id);
+    let mentioned: HashSet<String> = mentions.into_iter().collect();
+    let recipients = push_recipients(members, &mentioned, |id| state.hub.is_online(id));
     for user_id in recipients {
+        let mut payload = PushPayload::message(
+            title.clone(),
+            body.clone(),
+            conversation_id.clone(),
+            message_id.clone(),
+        );
+        if mentioned.contains(&user_id) {
+            payload.title = format!("{title} упомянул вас");
+        }
         match load_subscriptions(&state.pool, &user_id).await {
             Ok(subs) => deliver(&state.pool, push, subs, &payload).await,
             Err(err) => warn!(error = %err, "push subscriptions query failed"),
@@ -716,9 +736,16 @@ mod tests {
     }
 
     #[test]
-    fn offline_recipients_skip_online_users() {
-        let members = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        let selected = offline_recipients(members, |id| id == "b");
+    fn muted_recipients_skip_online_and_unmentioned() {
+        let members = vec![
+            ("a".to_string(), false),
+            ("b".to_string(), true),
+            ("c".to_string(), true),
+            ("d".to_string(), false),
+        ];
+        let mentioned = HashSet::from(["c".to_string()]);
+        let selected = push_recipients(members, &mentioned, |id| id == "d");
+        // a — не замьючен; b — замьючен и не упомянут; c — упомянут; d — онлайн.
         assert_eq!(selected, vec!["a".to_string(), "c".to_string()]);
     }
 

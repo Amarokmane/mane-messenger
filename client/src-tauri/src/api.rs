@@ -394,6 +394,22 @@ impl Http {
         Ok(conversation)
     }
 
+    /// `PATCH /api/v1/conversations/{id}/mute`, затем свежая беседа.
+    pub async fn conversation_mute(
+        &self,
+        client: &Client,
+        conversation_id: &str,
+        muted: bool,
+    ) -> Result<Conversation, AppError> {
+        let path = format!(
+            "/api/v1/conversations/{}/mute",
+            encode_segment(conversation_id)
+        );
+        self.patch_empty(client, &path, Some(json!({ "muted": muted })))
+            .await?;
+        self.conversation_get(client, conversation_id).await
+    }
+
     pub async fn group_members(
         &self,
         client: &Client,

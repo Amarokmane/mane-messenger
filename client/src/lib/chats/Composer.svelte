@@ -72,6 +72,39 @@
   let plusOpen = $state(false);
   let objectKind = $state<ObjectKind | null>(null);
 
+  /** M17: попап упоминаний над полем ввода. */
+  let mentionPop = $state<HTMLDivElement | null>(null);
+  let mentionOpen = $state(false);
+  let mentionStart = $state(0);
+  let mentionQuery = $state('');
+  let mentionIndex = $state(0);
+
+  const isGroup = $derived(
+    chats.active?.id === conversationId && chats.active.kind === 'group',
+  );
+
+  const mentionCandidates = $derived.by(() => {
+    if (!isGroup) return [];
+    const query = mentionQuery.toLowerCase();
+    return chats.members
+      .filter(
+        (member) =>
+          member.username !== null &&
+          member.username.length > 0 &&
+          member.username.toLowerCase().includes(query),
+      )
+      .sort((a, b) => {
+        const aStarts = a.username?.toLowerCase().startsWith(query) ? 0 : 1;
+        const bStarts = b.username?.toLowerCase().startsWith(query) ? 0 : 1;
+        return aStarts - bStarts || a.name.localeCompare(b.name);
+      })
+      .slice(0, 8);
+  });
+
+  const activeMentionIndex = $derived(
+    Math.min(mentionIndex, Math.max(0, mentionCandidates.length - 1)),
+  );
+
   /** Известные собеседники для карточки контакта. */
   const contactChoices = $derived.by<ContactChoice[]>(() => {
     const seen = new Set<string>();
@@ -255,14 +288,29 @@
   }
 
   function onWindowPointer(event: PointerEvent): void {
-    if (!pickerOpen) return;
     const target = event.target as Node | null;
     if (!target) return;
+
+    if (
+      mentionOpen &&
+      !mentionPop?.contains(target) &&
+      !field?.contains(target)
+    ) {
+      closeMentions();
+    }
+
+    if (!pickerOpen) return;
     if (pickerPop?.contains(target) || emojiButton?.contains(target)) return;
     closePicker();
   }
 
   function onWindowKey(event: KeyboardEvent): void {
+    if (event.key === 'Escape' && mentionOpen) {
+      event.stopPropagation();
+      closeMentions();
+      field?.focus();
+      return;
+    }
     if (!pickerOpen || event.key !== 'Escape') return;
     event.stopPropagation();
     closePicker();
@@ -402,6 +450,7 @@
         (item) => !outgoing.some((sent) => sent.key === item.key),
       );
       if (value === sentText) value = '';
+      closeMentions();
       field?.focus();
     }
 
@@ -410,7 +459,93 @@
     }
   }
 
+  function closeMentions(): void {
+    mentionOpen = false;
+    mentionQuery = '';
+    mentionIndex = 0;
+  }
+
+  /**
+   * Открывает попап, если перед каретой стоит `@ник` в начале строки или
+   * после пробела. Внутри ссылок и email `@` не считается упоминанием.
+   */
+  function refreshMentions(): void {
+    if (!isGroup || !field) {
+      closeMentions();
+      return;
+    }
+
+    const caret = field.selectionStart ?? value.length;
+    const before = value.slice(0, caret);
+    const match = /(^|\s)@([a-z0-9_]{0,24})$/i.exec(before);
+    if (!match) {
+      closeMentions();
+      return;
+    }
+
+    mentionStart = caret - match[2].length - 1;
+    mentionQuery = match[2];
+    mentionIndex = 0;
+    if (!mentionOpen) {
+      mentionOpen = true;
+      void chats.ensureMembers(conversationId);
+    }
+  }
+
+  function chooseMention(member: { username: string | null }): void {
+    if (!member.username) return;
+
+    const caret = field?.selectionStart ?? mentionStart + mentionQuery.length + 1;
+    const inserted = `@${member.username} `;
+    value = value.slice(0, mentionStart) + inserted + value.slice(caret);
+    const next = mentionStart + inserted.length;
+    closeMentions();
+    void tick().then(() => {
+      field?.focus();
+      field?.setSelectionRange(next, next);
+      grow();
+    });
+  }
+
   function onKeydown(event: KeyboardEvent): void {
+    if (mentionOpen) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        if (mentionCandidates.length > 0) {
+          mentionIndex = (activeMentionIndex + 1) % mentionCandidates.length;
+        }
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (mentionCandidates.length > 0) {
+          mentionIndex =
+            (activeMentionIndex - 1 + mentionCandidates.length) %
+            mentionCandidates.length;
+        }
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeMentions();
+        return;
+      }
+      if (
+        (event.key === 'Enter' || event.key === 'Tab') &&
+        !event.shiftKey &&
+        !event.isComposing
+      ) {
+        const member = mentionCandidates[activeMentionIndex];
+        if (member) {
+          event.preventDefault();
+          chooseMention(member);
+          return;
+        }
+        if (event.key === 'Enter') closeMentions();
+      }
+    }
+
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       void submit();
@@ -419,6 +554,7 @@
 
   function onInput(): void {
     grow();
+    refreshMentions();
     if (value.trim().length > 0) onTyping?.();
   }
 
@@ -441,6 +577,7 @@
     dragActive = false;
     sending = false;
     closePicker();
+    closeMentions();
     void tick().then(grow);
   });
 
@@ -686,17 +823,49 @@
       </svg>
     </button>
 
-    <textarea
-      bind:this={field}
-      bind:value
-      class="input scroll-area"
-      rows="1"
-      placeholder="Сообщение"
-      aria-label="Текст сообщения"
-      oninput={onInput}
-      onkeydown={onKeydown}
-      onpaste={onPaste}
-    ></textarea>
+    <div class="input-wrap">
+      <textarea
+        bind:this={field}
+        bind:value
+        class="input scroll-area"
+        rows="1"
+        placeholder="Сообщение"
+        aria-label="Текст сообщения"
+        oninput={onInput}
+        onkeydown={onKeydown}
+        onpaste={onPaste}
+      ></textarea>
+
+      {#if mentionOpen && isGroup}
+        <div
+          bind:this={mentionPop}
+          class="mention-pop"
+          role="listbox"
+          aria-label="Упомянуть участника"
+        >
+          {#if mentionCandidates.length === 0}
+            <p class="mention-empty">
+              {chats.membersLoading ? 'Загрузка участников…' : 'Нет участников с таким ником'}
+            </p>
+          {:else}
+            {#each mentionCandidates as member, index (member.id)}
+              <button
+                type="button"
+                role="option"
+                aria-selected={index === activeMentionIndex}
+                class="mention-option"
+                class:active={index === activeMentionIndex}
+                onmousedown={(event) => event.preventDefault()}
+                onclick={() => chooseMention(member)}
+              >
+                <span class="mention-name">{member.name}</span>
+                <span class="mention-handle">@{member.username}</span>
+              </button>
+            {/each}
+          {/if}
+        </div>
+      {/if}
+    </div>
 
     <button
       type="button"
@@ -1177,8 +1346,16 @@
     font-size: 14px;
   }
 
+  .input-wrap {
+    position: relative;
+    display: flex;
+    flex: 1;
+    min-width: 0;
+  }
+
   .input {
     flex: 1;
+    width: 100%;
     min-width: 0;
     min-height: 32px;
     max-height: 114px;
@@ -1190,6 +1367,65 @@
     line-height: 1.45;
     outline: none;
     resize: none;
+  }
+
+  .mention-pop {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 8px);
+    left: 0;
+    z-index: 130;
+    display: flex;
+    flex-direction: column;
+    max-height: min(280px, 42vh);
+    padding: 4px;
+    overflow-y: auto;
+    border: 1px solid color-mix(in srgb, var(--border) 82%, var(--surface));
+    border-radius: 12px;
+    background: var(--surface);
+    box-shadow: var(--shadow-menu);
+  }
+
+  .mention-option {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    width: 100%;
+    padding: 7px 10px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .mention-option.active {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+
+  .mention-name {
+    overflow: hidden;
+    font-size: 13px;
+    font-weight: 500;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mention-handle {
+    margin-left: auto;
+    color: var(--muted);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .mention-empty {
+    margin: 0;
+    padding: 9px 10px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 16px;
   }
 
   .input::placeholder {

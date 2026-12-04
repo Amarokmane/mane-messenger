@@ -12,7 +12,7 @@ use axum::{
         HeaderMap, StatusCode,
     },
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
     Extension, Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -101,6 +101,7 @@ pub fn routes() -> Router<AppState> {
             delete(remove_member),
         )
         .route("/api/v1/conversations/{id}/read", post(mark_read))
+        .route("/api/v1/conversations/{id}/mute", patch(mute_conversation))
         .route("/api/v1/groups", post(create_group))
         .route("/api/v1/messages/search", get(search_messages))
         .route("/api/v1/messages/{id}", delete(delete_message))
@@ -194,6 +195,8 @@ pub struct Message {
     /// Публичный профиль автора: нужен для имён в группах и системных
     /// сообщений. У direct клиент может игнорировать.
     pub sender: Option<UserPublic>,
+    /// Упомянутые участники группы; пусто у direct и сообщений без `@ник`.
+    pub mentions: Vec<String>,
 }
 
 #[derive(Debug, FromRow)]
@@ -224,6 +227,7 @@ impl Message {
         forwarded_from: Option<UserPublic>,
         sender: Option<UserPublic>,
         contact_name: Option<&str>,
+        mentions: Vec<String>,
     ) -> Self {
         let status = if row.failed_at.is_some() {
             "failed"
@@ -268,6 +272,7 @@ impl Message {
             forwarded_from,
             forward_batch_id: row.forward_batch_id,
             sender,
+            mentions,
         }
     }
 }
@@ -300,6 +305,8 @@ pub(crate) struct Conversation {
     members_count: i64,
     last_message: Option<Message>,
     unread: i64,
+    /// Web Push и клиентские уведомления выключены для текущего пользователя.
+    muted: bool,
     updated_at: i64,
 }
 
@@ -311,6 +318,7 @@ pub(crate) struct ConversationRow {
     avatar_updated_at: Option<i64>,
     updated_at: i64,
     role: String,
+    muted: bool,
     members_count: i64,
     peer_id: Option<String>,
     peer_display_name: Option<String>,
@@ -359,6 +367,7 @@ impl ConversationRow {
             members_count: self.members_count,
             last_message,
             unread,
+            muted: self.muted,
             updated_at: self.updated_at,
         }
     }
@@ -366,7 +375,7 @@ impl ConversationRow {
 
 const CONVERSATION_SELECT: &str = "SELECT c.id AS id, c.kind AS kind, c.title AS title, \
      c.avatar_updated_at AS avatar_updated_at, c.updated_at AS updated_at, \
-     me.role AS role, \
+     me.role AS role, me.muted AS muted, \
      (SELECT COUNT(*) FROM conversation_members mc \
       WHERE mc.conversation_id = c.id) AS members_count, \
      u.id AS peer_id, u.display_name AS peer_display_name, u.username AS peer_username, \
@@ -2245,11 +2254,13 @@ async fn hydrate_messages(
         )
     }));
     let contact_names = display_names_for(pool, &contact_ids, request_id).await?;
+    let message_mentions = mentions_for_rows(pool, &rows, request_id).await?;
 
     let mut messages: Vec<Message> = rows
         .into_iter()
         .map(|row| {
             let row_attachments = attachments.remove(&row.id).unwrap_or_default();
+            let mentions = message_mentions.get(&row.id).cloned().unwrap_or_default();
             let reply_to = row
                 .reply_to_id
                 .as_deref()
@@ -2282,11 +2293,124 @@ async fn hydrate_messages(
                 forwarded_from,
                 sender,
                 contact_name.as_deref(),
+                mentions,
             )
         })
         .collect();
     attach_poll_states(pool, &mut messages, viewer_id, request_id).await?;
     Ok(messages)
+}
+
+/// Минимальная и максимальная длина публичного ника (`[a-z0-9_]`).
+const MENTION_MIN_LEN: usize = 3;
+const MENTION_MAX_LEN: usize = 24;
+
+/// Ники из `@упоминаний`: только после пробела или в начале строки.
+///
+/// Это отсекает `email@example.com` (перед `@` буква) и `@` внутри ссылок
+/// (`https://host/@user` — перед `@` слэш). Ники приводятся к нижнему регистру
+/// и дедуплицируются.
+fn mention_handles(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let mut prev: Option<char> = None;
+    let mut chars = text.char_indices().peekable();
+
+    while let Some((_, ch)) = chars.next() {
+        let after_space = prev.is_none_or(char::is_whitespace);
+        let mut last = ch;
+
+        if ch == '@' && after_space {
+            let mut handle = String::new();
+            let mut too_long = false;
+            while let Some(&(_, next)) = chars.peek() {
+                let allowed = next.is_ascii_alphanumeric() || next == '_';
+                if !allowed {
+                    break;
+                }
+                chars.next();
+                last = next;
+                if handle.len() < MENTION_MAX_LEN {
+                    handle.push(next.to_ascii_lowercase());
+                } else {
+                    too_long = true;
+                }
+            }
+            if !too_long && handle.len() >= MENTION_MIN_LEN && seen.insert(handle.clone()) {
+                found.push(handle);
+            }
+        }
+
+        prev = Some(last);
+    }
+
+    found
+}
+
+/// `mentions` для страницы сообщений: только группы и текстовые сообщения.
+/// Возвращает id упомянутых участников; неизвестные ники пропускаются.
+async fn mentions_for_rows(
+    pool: &SqlitePool,
+    rows: &[MessageRow],
+    request_id: &RequestId,
+) -> Result<HashMap<String, Vec<String>>, AppError> {
+    let mut result = HashMap::new();
+    let conversation_ids = unique_ids(rows.iter().map(|row| row.conversation_id.clone()));
+    if conversation_ids.is_empty() {
+        return Ok(result);
+    }
+
+    let placeholders = vec!["?"; conversation_ids.len()].join(", ");
+    let sql =
+        format!("SELECT id FROM conversations WHERE kind = 'group' AND id IN ({placeholders})");
+    let mut query = sqlx::query_scalar::<_, String>(&sql);
+    for id in &conversation_ids {
+        query = query.bind(id);
+    }
+    let group_ids: HashSet<String> = query
+        .fetch_all(pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "mention conversations"))?
+        .into_iter()
+        .collect();
+    if group_ids.is_empty() {
+        return Ok(result);
+    }
+
+    for conversation_id in group_ids {
+        let usernames: Vec<(String, String)> = sqlx::query_as(
+            "SELECT u.id AS id, u.username AS username FROM conversation_members cm \
+             JOIN users u ON u.id = cm.user_id \
+             WHERE cm.conversation_id = ? AND u.username IS NOT NULL AND u.username <> ''",
+        )
+        .bind(&conversation_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "mention members"))?;
+        if usernames.is_empty() {
+            continue;
+        }
+
+        let by_username: HashMap<String, String> = usernames
+            .into_iter()
+            .map(|(id, username)| (username.to_ascii_lowercase(), id))
+            .collect();
+
+        for row in rows.iter().filter(|row| {
+            row.conversation_id == conversation_id && row.kind == "text" && row.deleted_at.is_none()
+        }) {
+            let text = String::from_utf8_lossy(&row.body);
+            let ids: Vec<String> = mention_handles(&text)
+                .into_iter()
+                .filter_map(|handle| by_username.get(&handle).cloned())
+                .collect();
+            if !ids.is_empty() {
+                result.insert(row.id.clone(), ids);
+            }
+        }
+    }
+
+    Ok(result)
 }
 
 /// Дополняет опросы счётчиками и голосом текущего пользователя.
@@ -2725,6 +2849,7 @@ async fn send_message(
             auth.user.display_name.clone(),
             body,
             message.id.clone(),
+            message.mentions.clone(),
         ));
     }
 
@@ -3146,6 +3271,7 @@ async fn forward_messages(
                 auth.user.display_name.clone(),
                 body,
                 message.id.clone(),
+                message.mentions.clone(),
             ));
         }
     }
@@ -3224,6 +3350,42 @@ async fn insert_forward_batch(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct MuteRequest {
+    muted: bool,
+}
+
+/// `PATCH /api/v1/conversations/{id}/mute`
+async fn mute_conversation(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(conversation_id): Path<String>,
+    ApiJson(request): ApiJson<MuteRequest>,
+) -> Result<StatusCode, AppError> {
+    let request_id = &auth.request_id;
+    ensure_member(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
+
+    let updated = sqlx::query(
+        "UPDATE conversation_members SET muted = ? \
+         WHERE conversation_id = ? AND user_id = ?",
+    )
+    .bind(i64::from(request.muted))
+    .bind(&conversation_id)
+    .bind(&auth.user.id)
+    .execute(&state.pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "mute conversation"))?
+    .rows_affected();
+    if updated != 1 {
+        return Err(AppError::not_found(request_id.clone()));
+    }
+
+    // Синхронизирует состояние на других устройствах этого пользователя.
+    let frame = json!({ "t": "conversation.updated", "id": conversation_id }).to_string();
+    state.hub.send_to(&auth.user.id, &frame);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Debug, Deserialize)]
@@ -3927,4 +4089,32 @@ pub(crate) fn db_error(
 ) -> AppError {
     tracing::error!(error = %err, context, "database error");
     AppError::internal(request_id.clone())
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::mention_handles;
+
+    #[test]
+    fn finds_space_prefixed_handles_case_insensitively() {
+        assert_eq!(
+            mention_handles("Привет @anya и @Bob_2, @EVGENY!"),
+            vec!["anya", "bob_2", "evgeny"]
+        );
+        assert_eq!(mention_handles("@start"), vec!["start"]);
+    }
+
+    #[test]
+    fn ignores_emails_urls_short_and_long_handles() {
+        assert!(mention_handles("mail me@example.com").is_empty());
+        assert!(mention_handles("https://example.com/@user").is_empty());
+        assert!(mention_handles("https://example.com/?u=@user").is_empty());
+        assert!(mention_handles("@ab").is_empty());
+        assert!(mention_handles(&format!("@{}", "a".repeat(25))).is_empty());
+    }
+
+    #[test]
+    fn deduplicates_repeated_mentions() {
+        assert_eq!(mention_handles("@anya @anya @ANYA"), vec!["anya"]);
+    }
 }

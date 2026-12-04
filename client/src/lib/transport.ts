@@ -148,6 +148,8 @@ export interface Transport {
   addGroupMember(conversationId: string, userId: string): Promise<GroupMemberDto>;
   removeGroupMember(conversationId: string, userId: string): Promise<void>;
   renameGroup(conversationId: string, title: string): Promise<void>;
+  /** `PATCH /api/v1/conversations/{id}/mute`: вернуть обновлённую беседу (M17). */
+  setConversationMute(conversationId: string, muted: boolean): Promise<ConversationDto>;
   /** `PUT /api/v1/conversations/{id}/avatar`: сырые байты, owner/admin. */
   uploadGroupAvatar(
     conversationId: string,
@@ -499,6 +501,17 @@ class TauriTransport implements Transport {
 
   async renameGroup(conversationId: string, title: string): Promise<void> {
     await invoke<null>('group_rename', { conversationId, title });
+  }
+
+  async setConversationMute(
+    conversationId: string,
+    muted: boolean,
+  ): Promise<ConversationDto> {
+    const raw = await invoke<ConversationDto | { conversation: ConversationDto }>(
+      'conversation_mute',
+      { conversationId, muted },
+    );
+    return unwrap<ConversationDto>(raw, 'conversation');
   }
 
   async uploadGroupAvatar(
