@@ -19,6 +19,7 @@
   --row-session: 56px;
   --folder-bar: 40px;
   --t: 120ms;
+  --t-panel: 180ms;
   --ease: cubic-bezier(0.2, 0, 0.2, 1);
 
   /* Пузыри и плавающие поверхности. Цвета только через color-mix. */
@@ -477,3 +478,64 @@ html[data-density="compact"] {
   }
 }
 
+/*
+ * Движение: появление поверхностей и новых сообщений.
+ * При prefers-reduced-motion: reduce анимации гасит блок в @layer base.
+ */
+@keyframes overlay-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes surface-in {
+  from {
+    opacity: 0;
+    transform: scale(0.985) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes message-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .overlay {
+    animation: overlay-in 140ms var(--ease);
+  }
+
+  .dialog,
+  .panel {
+    animation: surface-in 150ms var(--ease);
+  }
+
+  .menu {
+    animation: surface-in 120ms var(--ease);
+  }
+
+  /* Строка сообщения монтируется один раз — анимируется только появление. */
+  .chat-pane .row {
+    animation: message-in var(--t-panel) var(--ease);
+  }
+}
+
+/* Список всегда в боковой панели: отдельная кнопка «Назад» в чате не нужна. */
+@media (min-width: 721px) {
+  .chat-pane .back {
+    display: none;
+  }
+}

@@ -31,6 +31,8 @@
   const folderMenu = $derived(
     chats.folders.find((folder) => folder.id === folderMenuId) ?? null,
   );
+  /** Свёрнутая полоса иконок вместо списка — только desktop. */
+  const collapsed = $derived(layout.sidebarCollapsed && !layout.isMobile);
 
   function placeMenu(anchor: HTMLElement, width: number, height: number) {
     const rect = anchor.getBoundingClientRect();
@@ -214,11 +216,25 @@
 
 <aside
   class="list"
-  class:narrow={layout.narrow}
   class:compact={layout.compact}
+  class:collapsed
   aria-label="Список диалогов"
 >
   <header class="list-head">
+    {#if !layout.isMobile}
+      <button
+        type="button"
+        class="collapse-btn"
+        title={collapsed ? 'Развернуть панель' : 'Свернуть панель'}
+        aria-label={collapsed ? 'Развернуть боковую панель' : 'Свернуть боковую панель'}
+        aria-expanded={!collapsed}
+        onclick={() => layout.toggleSidebar()}
+      >
+        <span class="chev" class:flipped={collapsed} aria-hidden="true">
+          <Icon name="back" size={16} />
+        </span>
+      </button>
+    {/if}
     <h1>Чаты</h1>
     <div class="head-actions">
       <span class="count num">{chats.filtered.length}</span>
@@ -529,35 +545,59 @@
 <style>
   .list {
     display: flex;
-    flex: none;
+    flex: 1 1 auto;
     flex-direction: column;
-    width: var(--list);
+    width: 100%;
+    min-width: 0;
     min-height: 0;
-    border-right: 1px solid var(--border);
-    background: var(--surface);
-  }
-
-  .list.narrow {
-    width: var(--list-narrow);
+    background: transparent;
   }
 
   .list.compact {
     width: 100%;
-    border-right: 0;
+    background: var(--surface);
   }
 
   .list-head {
     display: flex;
     flex: none;
     align-items: center;
-    justify-content: space-between;
+    gap: 8px;
     height: var(--header);
-    padding: 0 16px;
+    padding: 0 12px 0 8px;
     border-bottom: 1px solid var(--border);
   }
 
+  .collapse-btn {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    border-radius: var(--radius);
+    color: var(--muted);
+    transition:
+      background-color var(--t) var(--ease),
+      color var(--t) var(--ease);
+  }
+
+  .collapse-btn:hover {
+    background: var(--surface-2);
+    color: var(--text);
+  }
+
+  .chev {
+    display: inline-flex;
+    transition: transform 180ms var(--ease);
+  }
+
+  .chev.flipped {
+    transform: rotate(180deg);
+  }
+
   h1 {
-    margin: 0;
+    margin: 0 auto 0 0;
     font-size: 16px;
     font-weight: 600;
     letter-spacing: -0.01em;
@@ -1082,5 +1122,41 @@
     .empty-add {
       height: 44px;
     }
+  }
+
+  /* Свёрнутая панель: шапка столбиком, только иконки быстрых действий. */
+  .list.collapsed {
+    flex: none;
+    align-items: center;
+    padding-top: 4px;
+  }
+
+  .list.collapsed .list-head {
+    flex-direction: column;
+    gap: 6px;
+    width: 100%;
+    height: auto;
+    padding: 0;
+    border-bottom: 0;
+  }
+
+  .list.collapsed h1,
+  .list.collapsed .count,
+  .list.collapsed .folders,
+  .list.collapsed .rows {
+    display: none;
+  }
+
+  .list.collapsed .head-actions {
+    flex-direction: column;
+    gap: 6px;
+    width: 100%;
+  }
+
+  .list.collapsed .collapse-btn,
+  .list.collapsed .head-actions button {
+    width: 40px;
+    height: 40px;
+    margin: 0 auto;
   }
 </style>

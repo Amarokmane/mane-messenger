@@ -28,6 +28,7 @@ use crate::{
     auth::{self, AuthUser},
     error::{AppError, RequestId},
     http::{ApiJson, AppState, ClientAddr},
+    privacy,
     ratelimit::RateLimiter,
 };
 
@@ -517,7 +518,7 @@ async fn search_users(
     addr: ClientAddr,
     headers: HeaderMap,
     Query(query): Query<SearchQuery>,
-    _auth: AuthUser,
+    auth: AuthUser,
 ) -> Result<Json<ItemsResponse<PublicUser>>, AppError> {
     let term = query
         .q
@@ -559,13 +560,15 @@ async fn search_users(
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
         let avatar_url = avatar_url(&state, &row.id, row.avatar_updated_at).await;
+        let presence =
+            privacy::presence_visible(&state.pool, &row.id, &auth.user.id, &request_id).await?;
         items.push(PublicUser {
-            online: state.hub.is_online(&row.id),
+            online: presence && state.hub.is_online(&row.id),
             avatar_url,
             id: row.id,
             username: row.username,
             display_name: row.display_name,
-            last_seen: row.last_seen,
+            last_seen: if presence { row.last_seen } else { None },
         });
     }
 
@@ -622,7 +625,7 @@ async fn resolve_contact_code(
     addr: ClientAddr,
     headers: HeaderMap,
     PathParam(code): PathParam<String>,
-    _auth: AuthUser,
+    auth: AuthUser,
 ) -> Result<Json<PublicUser>, AppError> {
     let ip = auth::client_ip(&headers, addr.0, state.config.trust_proxy);
     resolve_limiter()
@@ -651,13 +654,15 @@ async fn resolve_contact_code(
     };
 
     let avatar_url = avatar_url(&state, &row.id, row.avatar_updated_at).await;
+    let presence =
+        privacy::presence_visible(&state.pool, &row.id, &auth.user.id, &request_id).await?;
     Ok(Json(PublicUser {
-        online: state.hub.is_online(&row.id),
+        online: presence && state.hub.is_online(&row.id),
         avatar_url,
         id: row.id,
         username: row.username,
         display_name: row.display_name,
-        last_seen: row.last_seen,
+        last_seen: if presence { row.last_seen } else { None },
     }))
 }
 

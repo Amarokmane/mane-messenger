@@ -7,14 +7,17 @@ mod chat;
 mod config;
 mod db;
 mod error;
+mod events;
 mod files;
 mod gifs;
 mod http;
 mod invites;
 mod links;
 mod metrics;
+mod privacy;
 mod push;
 mod ratelimit;
+mod stickers;
 mod users;
 mod ws;
 

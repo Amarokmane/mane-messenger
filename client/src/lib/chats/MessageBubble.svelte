@@ -6,13 +6,15 @@
   import AttachmentAlbum from './AttachmentAlbum.svelte';
   import LinkPreview from './LinkPreview.svelte';
   import MessageObject from './MessageObject.svelte';
+  import StickerView from './StickerView.svelte';
+  import VoiceMessage from './VoiceMessage.svelte';
   import { albumOf } from './attachments';
   import { firstLink, linkify } from './linkify';
   import { authorNameOf, forwardedFromOf, replyOf, replyText } from './message-meta';
   import { hasTauriBridge } from '../ipc';
   import { transport } from '../transport';
   import { formatTime } from '../time';
-  import type { Message } from '../types';
+  import type { Attachment, Message } from '../types';
 
   /** Объекты M9 рисуются карточкой; их сырой JSON в тексте показывать нельзя. */
   const CARD_KINDS = new Set<string>(['event', 'geo', 'poll', 'contact']);
@@ -36,6 +38,7 @@
     onjump,
     onretry,
     ondiscard,
+    onmediaopen,
   }: {
     message: Message;
     batch?: Message[];
@@ -54,6 +57,8 @@
     onjump?: (id: string) => void;
     onretry?: (message: Message) => void;
     ondiscard?: (message: Message) => void;
+    /** M25: открыть просмотрщик на вложении этого сообщения. */
+    onmediaopen?: (message: Message, attachment: Attachment) => void;
   } = $props();
 
   const items = $derived(batch.length > 0 ? batch : [message]);
@@ -71,6 +76,9 @@
   );
   const last = $derived(items[items.length - 1]);
   const hasMedia = $derived(albumCount > 0);
+  const sticker = $derived(
+    !multi && primary.kind === 'sticker' ? primary.sticker ?? null : null,
+  );
   const failed = $derived(!multi && primary.status === 'failed');
   const showPeerName = $derived(!own && (hasMedia || firstInGroup));
   const initials = $derived.by(() => {
@@ -162,6 +170,12 @@
   function toggleCheckbox(event: MouseEvent): void {
     event.stopPropagation();
     onselect?.(items);
+  }
+
+  /** В режиме выделения клик по медиа выбирает сообщение, а не открывает его. */
+  function openMedia(message: Message, attachment: Attachment): void {
+    if (selectionMode) return;
+    onmediaopen?.(message, attachment);
   }
 
   function jump(): void {
@@ -273,6 +287,7 @@
       class:album-2={albumCount === 2}
       class:album-3={albumCount > 2}
       class:batch-bubble={multi}
+      class:sticker={sticker !== null}
     >
     {#if multi}
       <div class="forward-head">
@@ -290,13 +305,30 @@
             {#if item.deleted}
               <p class="text deleted-text">Сообщение удалено</p>
             {:else}
-              {#if album.length === 1}
-                <div class="attachment">
-                  <AttachmentView attachment={album[0]} />
+              {#if item.kind === 'sticker' && item.sticker}
+                <StickerView
+                  sticker={item.sticker}
+                  attachment={album[0] ?? null}
+                  compact
+                  onopen={(attachment) => openMedia(item, attachment)}
+                />
+              {:else if album.length === 1}
+                <div class="attachment" class:voice={album[0].kind === 'audio'}>
+                  {#if album[0].kind === 'audio'}
+                    <VoiceMessage attachment={album[0]} compact />
+                  {:else}
+                    <AttachmentView
+                      attachment={album[0]}
+                      onopen={(attachment) => openMedia(item, attachment)}
+                    />
+                  {/if}
                 </div>
               {:else if album.length > 1}
                 <div class="attachment">
-                  <AttachmentAlbum attachments={album} />
+                  <AttachmentAlbum
+                    attachments={album}
+                    onopen={(attachment) => openMedia(item, attachment)}
+                  />
                 </div>
               {/if}
               {#if isCard(item.kind)}
@@ -347,13 +379,30 @@
       {#if primary.deleted}
         <p class="text deleted-text">Сообщение удалено</p>
       {:else}
-        {#if albumCount === 1}
-          <div class="attachment">
-            <AttachmentView attachment={albumOf(primary)[0]} />
+        {#if sticker}
+          <StickerView
+            sticker={sticker}
+            attachment={primary.attachment ?? albumOf(primary)[0] ?? null}
+            onopen={(attachment) => openMedia(primary, attachment)}
+          />
+        {:else if albumCount === 1}
+          {@const only = albumOf(primary)[0]}
+          <div class="attachment" class:voice={only.kind === 'audio'}>
+            {#if only.kind === 'audio'}
+              <VoiceMessage attachment={only} compact={forwarded !== null} />
+            {:else}
+              <AttachmentView
+                attachment={only}
+                onopen={(attachment) => openMedia(primary, attachment)}
+              />
+            {/if}
           </div>
         {:else if albumCount > 1}
           <div class="attachment">
-            <AttachmentAlbum attachments={albumOf(primary)} />
+            <AttachmentAlbum
+              attachments={albumOf(primary)}
+              onopen={(attachment) => openMedia(primary, attachment)}
+            />
           </div>
         {/if}
         {#if isCard(primary.kind)}
@@ -373,6 +422,9 @@
     {/if}
 
     <div class="meta">
+      {#if primary.editedAt && !primary.deleted}
+        <span class="edited">изменено</span>
+      {/if}
       <span class="time num">{formatTime(last.sentAt)}</span>
       {#if own && !multi && primary.status && !primary.deleted}
         <MessageStatus status={primary.status} reason={primary.failReason ?? null} />
@@ -563,6 +615,23 @@
 
   .bubble.failed {
     border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  }
+
+  /* M24: стикер без пузыря — только картинка и компактная мета. */
+  .bubble.sticker {
+    width: max-content;
+    padding: 0;
+    border: 0;
+    background: none;
+    box-shadow: none;
+  }
+
+  .bubble.sticker .meta {
+    align-self: flex-end;
+    margin-top: 2px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--surface) 82%, transparent);
   }
 
   .failed-actions {
@@ -809,6 +878,13 @@
     font-weight: 500;
     line-height: 1;
     letter-spacing: 0.01em;
+  }
+
+  .edited {
+    color: color-mix(in srgb, var(--text) 58%, var(--surface));
+    font-size: 10.5px;
+    font-style: italic;
+    line-height: 1;
   }
 
   .row.own .time {

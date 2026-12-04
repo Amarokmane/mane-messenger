@@ -33,7 +33,7 @@ use crate::{
     error::{AppError, RequestId},
     files::{Attachment, AttachmentData, Storage},
     http::{ApiJson, AppState},
-    push,
+    privacy, push, stickers,
     users::avatar_dir,
 };
 
@@ -103,9 +103,13 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/v1/conversations/{id}/read", post(mark_read))
         .route("/api/v1/conversations/{id}/mute", patch(mute_conversation))
+        .route("/api/v1/conversations/{id}/pin", patch(pin_conversation))
         .route("/api/v1/groups", post(create_group))
         .route("/api/v1/messages/search", get(search_messages))
-        .route("/api/v1/messages/{id}", delete(delete_message))
+        .route(
+            "/api/v1/messages/{id}",
+            delete(delete_message).patch(edit_message),
+        )
         .route("/api/v1/messages/{id}/vote", post(vote_poll))
 }
 
@@ -162,6 +166,14 @@ pub struct PollState {
     pub my_vote: Vec<i64>,
 }
 
+/// M27: участие в событии. `count` — только `going`; `my_status` — голос
+/// текущего зрителя или `null` (в broadcast-кадрах зрителя нет).
+#[derive(Debug, Clone, Serialize)]
+pub struct AttendanceState {
+    pub count: i64,
+    pub my_status: Option<String>,
+}
+
 /// Сообщение в форме контракта §6.
 ///
 /// `body` — `None` для удалённого «у всех» сообщения: текст остаётся в БД,
@@ -177,12 +189,16 @@ pub struct Message {
     pub payload: Option<Value>,
     /// Агрегаты голосования (только `kind='poll'`).
     pub poll: Option<PollState>,
+    /// M27: участие (только `kind='event'`).
+    pub attendance: Option<AttendanceState>,
     /// Короткая подпись: текст или типизированная строка объекта.
     pub excerpt: String,
     pub padding: Option<String>,
     pub client_id: String,
     pub status: &'static str,
     pub sent_at: i64,
+    /// M20: время последнего редактирования, мс; `null` — не редактировалось.
+    pub edited_at: Option<i64>,
     pub delivered_at: Option<i64>,
     pub read_at: Option<i64>,
     pub failed_at: Option<i64>,
@@ -193,6 +209,9 @@ pub struct Message {
     pub reply_to: Option<ReplyRef>,
     pub forwarded_from: Option<UserPublic>,
     pub forward_batch_id: Option<String>,
+    /// M28: может ли текущий зритель пересылать это сообщение. В
+    /// широковещательных кадрах без зрителя — `true` (решает сервер).
+    pub can_forward: bool,
     /// Публичный профиль автора: нужен для имён в группах и системных
     /// сообщений. У direct клиент может игнорировать.
     pub sender: Option<UserPublic>,
@@ -210,6 +229,7 @@ struct MessageRow {
     padding: Option<Vec<u8>>,
     client_id: String,
     sent_at: i64,
+    edited_at: Option<i64>,
     delivered_at: Option<i64>,
     read_at: Option<i64>,
     failed_at: Option<i64>,
@@ -240,9 +260,16 @@ impl Message {
             "sent"
         };
         let deleted = row.deleted_at.is_some();
-        let payload = object_payload(&row.kind, &row.body, deleted);
+        // M24: у стикера payload собирается из вложения (blob_sha/url), а не
+        // только из тела: после удаления стикера из набора картинка в чате
+        // остаётся доступной.
+        let payload = if row.kind == "sticker" {
+            sticker_payload(&row.body, &attachments, deleted)
+        } else {
+            object_payload(&row.kind, &row.body, deleted)
+        };
         let excerpt = message_excerpt(&row.kind, &row.body, deleted, contact_name);
-        let body = if deleted {
+        let body = if deleted || row.kind == "sticker" {
             None
         } else {
             Some(String::from_utf8_lossy(&row.body).into_owned())
@@ -257,11 +284,13 @@ impl Message {
             body,
             payload,
             poll: None,
+            attendance: None,
             excerpt,
             padding,
             client_id: row.client_id,
             status,
             sent_at: row.sent_at,
+            edited_at: row.edited_at,
             delivered_at: row.delivered_at,
             read_at: row.read_at,
             failed_at: row.failed_at,
@@ -272,6 +301,7 @@ impl Message {
             reply_to,
             forwarded_from,
             forward_batch_id: row.forward_batch_id,
+            can_forward: true,
             sender,
             mentions,
         }
@@ -305,7 +335,16 @@ pub(crate) struct Conversation {
     role: String,
     members_count: i64,
     last_message: Option<Message>,
+    /// M20: id закреплённого сообщения; `null` — ничего не закреплено.
+    pinned_message_id: Option<String>,
+    /// M20: полное закреплённое сообщение для открытой беседы; в списке
+    /// бесед поле отсутствует — там достаточно `pinned_message_id`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pinned_message: Option<Message>,
     unread: i64,
+    /// M19: id первого непрочитанного сообщения от других участников после
+    /// `conversation_members.last_read_id`; `null` — непрочитанных нет.
+    first_unread_id: Option<String>,
     /// Web Push и клиентские уведомления выключены для текущего пользователя.
     muted: bool,
     /// M18: личная беседа «Избранное» — direct с самим собой.
@@ -324,6 +363,7 @@ pub(crate) struct ConversationRow {
     muted: bool,
     saved: bool,
     members_count: i64,
+    pinned_message_id: Option<String>,
     peer_id: Option<String>,
     peer_display_name: Option<String>,
     peer_username: Option<String>,
@@ -335,8 +375,11 @@ impl ConversationRow {
     fn into_conversation(
         self,
         last_message: Option<Message>,
+        pinned_message: Option<Message>,
         unread: i64,
+        first_unread_id: Option<String>,
         online: bool,
+        presence_visible: bool,
     ) -> Conversation {
         let peer = match (self.kind.as_str(), self.peer_id) {
             ("direct", Some(peer_id)) => {
@@ -348,8 +391,12 @@ impl ConversationRow {
                     display_name: self.peer_display_name.unwrap_or_default(),
                     username: self.peer_username,
                     avatar_url,
-                    online: online && !self.saved,
-                    last_seen: self.peer_last_seen,
+                    online: presence_visible && online && !self.saved,
+                    last_seen: if presence_visible {
+                        self.peer_last_seen
+                    } else {
+                        None
+                    },
                 })
             }
             _ => None,
@@ -371,7 +418,10 @@ impl ConversationRow {
             role: self.role,
             members_count: self.members_count,
             last_message,
+            pinned_message_id: self.pinned_message_id,
+            pinned_message,
             unread,
+            first_unread_id,
             muted: self.muted,
             saved,
             updated_at: self.updated_at,
@@ -382,6 +432,7 @@ impl ConversationRow {
 const CONVERSATION_SELECT: &str = "SELECT c.id AS id, c.kind AS kind, c.title AS title, \
      c.avatar_updated_at AS avatar_updated_at, c.updated_at AS updated_at, \
      me.role AS role, me.muted AS muted, \
+     c.pinned_message_id AS pinned_message_id, \
      CASE WHEN c.kind = 'direct' AND (SELECT COUNT(*) FROM conversation_members sc \
        WHERE sc.conversation_id = c.id) = 1 THEN 1 ELSE 0 END AS saved, \
      (SELECT COUNT(*) FROM conversation_members mc \
@@ -401,7 +452,8 @@ const MESSAGE_SELECT: &str = "SELECT messages.id AS id, \
      messages.conversation_id AS conversation_id, messages.sender_id AS sender_id, \
      messages.kind AS kind, messages.body AS body, messages.padding AS padding, \
      messages.client_id AS client_id, \
-     messages.sent_at AS sent_at, messages.delivered_at AS delivered_at, \
+     messages.sent_at AS sent_at, messages.edited_at AS edited_at, \
+     messages.delivered_at AS delivered_at, \
      messages.read_at AS read_at, messages.failed_at AS failed_at, \
      messages.fail_reason AS fail_reason, messages.deleted_at AS deleted_at, \
      messages.reply_to_id AS reply_to_id, messages.forwarded_from AS forwarded_from, \
@@ -468,8 +520,20 @@ pub(crate) async fn conversations_for_user(
         let last_message =
             fetch_last_message(pool, storage, &row.id, user_id, request_id, &online).await?;
         let unread = unread_count(pool, &row.id, user_id, request_id).await?;
-        let online = row.peer_id.as_deref().is_some_and(&online);
-        items.push(row.into_conversation(last_message, unread, online));
+        let first_unread_id = first_unread_id(pool, &row.id, user_id, request_id).await?;
+        let peer_online = row.peer_id.as_deref().is_some_and(&online);
+        let presence_visible = match row.peer_id.as_deref() {
+            Some(peer_id) => privacy::presence_visible(pool, peer_id, user_id, request_id).await?,
+            None => true,
+        };
+        items.push(row.into_conversation(
+            last_message,
+            None,
+            unread,
+            first_unread_id,
+            peer_online,
+            presence_visible,
+        ));
     }
     Ok(items)
 }
@@ -562,6 +626,29 @@ async fn create_conversation(
         return Err(AppError::validation_failed(request_id.clone()));
     }
 
+    // M28: получатель может запретить первое сообщение от не-контакта.
+    // Существующая переписка не блокируется — правило касается только
+    // создания новой direct-беседы.
+    let key = direct_key(&auth.user.id, &peer_id);
+    let existing: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM conversations WHERE direct_key = ?")
+            .bind(&key)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|err| db_error(err, request_id, "conversation existing lookup"))?;
+    if existing.is_none()
+        && !privacy::is_allowed(
+            &state.pool,
+            &peer_id,
+            &auth.user.id,
+            privacy::RULE_MESSAGES,
+            request_id,
+        )
+        .await?
+    {
+        return Err(AppError::forbidden(request_id.clone()));
+    }
+
     let now = now_ms();
 
     let mut tx = state
@@ -619,9 +706,27 @@ async fn conversation_for_user(
     };
     let last_message =
         fetch_last_message(pool, storage, &row.id, user_id, request_id, online).await?;
+    let pinned_message = match row.pinned_message_id.as_deref() {
+        Some(message_id) => {
+            pinned_message_for(pool, storage, message_id, user_id, request_id, online).await?
+        }
+        None => None,
+    };
     let unread = unread_count(pool, &row.id, user_id, request_id).await?;
+    let first_unread_id = first_unread_id(pool, &row.id, user_id, request_id).await?;
     let is_online = row.peer_id.as_deref().is_some_and(online);
-    Ok(Some(row.into_conversation(last_message, unread, is_online)))
+    let presence_visible = match row.peer_id.as_deref() {
+        Some(peer_id) => privacy::presence_visible(pool, peer_id, user_id, request_id).await?,
+        None => true,
+    };
+    Ok(Some(row.into_conversation(
+        last_message,
+        pinned_message,
+        unread,
+        first_unread_id,
+        is_online,
+        presence_visible,
+    )))
 }
 
 #[derive(Debug, Deserialize)]
@@ -710,6 +815,18 @@ async fn create_group(
         .map_err(|err| db_error(err, request_id, "group member lookup"))?;
         if exists.is_none() {
             return Err(AppError::validation_failed(request_id.clone()));
+        }
+        // M28: каждый приглашённый сам решает, кто может добавлять его в группы.
+        if !privacy::is_allowed(
+            &state.pool,
+            member_id,
+            &auth.user.id,
+            privacy::RULE_GROUPS,
+            request_id,
+        )
+        .await?
+        {
+            return Err(AppError::forbidden(request_id.clone()));
         }
     }
 
@@ -880,6 +997,19 @@ async fn add_member(
     let Some(member) = member else {
         return Err(AppError::validation_failed(request_id.clone()));
     };
+
+    // M28: добавляемый может ограничить, кто имеет право добавлять его.
+    if !privacy::is_allowed(
+        &state.pool,
+        &user_id,
+        &auth.user.id,
+        privacy::RULE_GROUPS,
+        request_id,
+    )
+    .await?
+    {
+        return Err(AppError::forbidden(request_id.clone()));
+    }
 
     let count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM conversation_members WHERE conversation_id = ?")
@@ -1917,8 +2047,9 @@ async fn validate_object_payload(
 
 const ATTACHMENT_LOOKUP_SELECT: &str = "SELECT a.id AS id, a.name AS name, a.mime AS mime, \
      a.size AS size, a.kind AS kind, a.width AS width, a.height AS height, \
-     a.duration_ms AS duration_ms, a.blob_sha AS blob_sha, a.owner_id AS owner_id, \
-     a.message_id AS message_id, b.sha256 AS blob_present, t.sha256 AS thumb_present \
+     a.duration_ms AS duration_ms, a.waveform AS waveform, a.blob_sha AS blob_sha, \
+     a.owner_id AS owner_id, a.message_id AS message_id, \
+     b.sha256 AS blob_present, t.sha256 AS thumb_present \
      FROM attachments a \
      LEFT JOIN blobs b ON b.sha256 = a.blob_sha \
      LEFT JOIN thumbs t ON t.sha256 = a.blob_sha";
@@ -1934,6 +2065,7 @@ struct AttachmentLookup {
     width: Option<i64>,
     height: Option<i64>,
     duration_ms: Option<i64>,
+    waveform: Option<String>,
     blob_sha: String,
     owner_id: String,
     message_id: Option<String>,
@@ -1954,6 +2086,9 @@ impl AttachmentLookup {
                 width: self.width,
                 height: self.height,
                 duration_ms: self.duration_ms,
+                waveform: self
+                    .waveform
+                    .and_then(|raw| serde_json::from_str::<Vec<i64>>(&raw).ok()),
                 blob_sha: self.blob_sha,
             },
             self.blob_present.is_some(),
@@ -2041,6 +2176,30 @@ struct AttachmentCopyRow {
     width: Option<i64>,
     height: Option<i64>,
     duration_ms: Option<i64>,
+    waveform: Option<String>,
+}
+
+/// M24: публичная форма стикера в `payload`. `id` — исходный стикер (для
+/// повторной отправки из истории), остальное — из привязанного вложения,
+/// чтобы картинка пережила удаление стикера из набора.
+fn sticker_payload(body: &[u8], attachments: &[Attachment], deleted: bool) -> Option<Value> {
+    if deleted {
+        return None;
+    }
+    let stored: Value = serde_json::from_slice(body).ok()?;
+    let sticker_id = stored.get("sticker_id")?.as_str()?;
+    let attachment = attachments.first()?;
+    let sha = attachment.blob_sha();
+    let (width, height) = attachment.dimensions();
+    Some(json!({
+        "sticker": {
+            "id": sticker_id,
+            "blob_sha": sha,
+            "url": format!("/api/v1/blobs/{sha}"),
+            "width": width,
+            "height": height,
+        }
+    }))
 }
 
 /// Распарсенный объект для типизированных сообщений. У `text`, медиа и
@@ -2106,6 +2265,9 @@ fn object_excerpt(kind: &str, payload: &Value, contact_name: Option<&str>) -> Op
 fn message_excerpt(kind: &str, body: &[u8], deleted: bool, contact_name: Option<&str>) -> String {
     if deleted {
         return String::new();
+    }
+    if kind == "sticker" {
+        return "Стикер".to_string();
     }
     if let Some(payload) = object_payload(kind, body, false) {
         if let Some(excerpt) = object_excerpt(kind, &payload, contact_name) {
@@ -2289,7 +2451,15 @@ async fn hydrate_messages(
     user_ids.extend(rows.iter().filter_map(|row| row.forwarded_from.clone()));
     let user_ids = unique_ids(user_ids.into_iter());
     let reply_refs = reply_refs_for(pool, &reply_ids, request_id).await?;
-    let users = users_public_for(pool, &user_ids, request_id, online).await?;
+    let mut users = users_public_for(pool, &user_ids, request_id, online).await?;
+    if let Some(viewer) = viewer_id {
+        for (id, user) in users.iter_mut() {
+            if !privacy::presence_visible(pool, id, viewer, request_id).await? {
+                user.online = false;
+                user.last_seen = None;
+            }
+        }
+    }
     let contact_ids = contact_ids_for(rows.iter().map(|row| {
         (
             row.kind.as_str(),
@@ -2342,6 +2512,23 @@ async fn hydrate_messages(
         })
         .collect();
     attach_poll_states(pool, &mut messages, viewer_id, request_id).await?;
+    attach_attendance_states(pool, &mut messages, viewer_id, request_id).await?;
+    if let Some(viewer) = viewer_id {
+        let mut cache = privacy::ForwardCache::new(viewer);
+        for message in &mut messages {
+            let author = message
+                .forwarded_from
+                .as_ref()
+                .map(|user| user.id.as_str())
+                .unwrap_or(message.sender_id.as_str());
+            let allowed = if author == viewer {
+                true
+            } else {
+                cache.check(pool, author, request_id).await?
+            };
+            message.can_forward = allowed;
+        }
+    }
     Ok(messages)
 }
 
@@ -2543,6 +2730,69 @@ async fn attach_poll_states(
     Ok(())
 }
 
+/// M27: счётчик участия и голос зрителя для `kind='event'`.
+async fn attach_attendance_states(
+    pool: &SqlitePool,
+    messages: &mut [Message],
+    viewer_id: Option<&str>,
+    request_id: &RequestId,
+) -> Result<(), AppError> {
+    let event_ids: Vec<String> = messages
+        .iter()
+        .filter(|message| message.kind == "event")
+        .map(|message| message.id.clone())
+        .collect();
+    if event_ids.is_empty() {
+        return Ok(());
+    }
+    let placeholders = vec!["?"; event_ids.len()].join(", ");
+
+    let counts_sql = format!(
+        "SELECT message_id, COUNT(*) FROM event_attendees \
+         WHERE status = 'going' AND message_id IN ({placeholders}) \
+         GROUP BY message_id"
+    );
+    let mut query = sqlx::query_as::<_, (String, i64)>(&counts_sql);
+    for id in &event_ids {
+        query = query.bind(id);
+    }
+    let counts: HashMap<String, i64> = query
+        .fetch_all(pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "event attendance counts"))?
+        .into_iter()
+        .collect();
+
+    let mut my_status: HashMap<String, String> = HashMap::new();
+    if let Some(viewer_id) = viewer_id {
+        let sql = format!(
+            "SELECT message_id, status FROM event_attendees \
+             WHERE user_id = ? AND message_id IN ({placeholders})"
+        );
+        let mut query = sqlx::query_as::<_, (String, String)>(&sql).bind(viewer_id);
+        for id in &event_ids {
+            query = query.bind(id);
+        }
+        my_status = query
+            .fetch_all(pool)
+            .await
+            .map_err(|err| db_error(err, request_id, "event my attendance"))?
+            .into_iter()
+            .collect();
+    }
+
+    for message in messages
+        .iter_mut()
+        .filter(|message| message.kind == "event")
+    {
+        message.attendance = Some(AttendanceState {
+            count: counts.get(&message.id).copied().unwrap_or(0),
+            my_status: my_status.get(&message.id).cloned(),
+        });
+    }
+    Ok(())
+}
+
 /// Собирает сообщение с полным набором вложений (для одной строки).
 async fn message_from_row(
     pool: &SqlitePool,
@@ -2589,8 +2839,23 @@ async fn send_message(
             Some(trimmed)
         }
     };
-    // payload допустим только вместе с одним из типов-объектов.
+    // payload допустим только вместе с одним из типов-объектов или стикером.
     let object_kind = explicit_kind.filter(|kind| is_object_kind(kind));
+    let sticker_asset = if explicit_kind == Some("sticker") {
+        if request.attachment_id.is_some() || !request.attachment_ids.is_empty() {
+            return Err(AppError::validation_failed(request_id.clone()));
+        }
+        let sticker_id = request
+            .payload
+            .as_ref()
+            .and_then(|payload| payload.get("sticker_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| AppError::validation_failed(request_id.clone()))?;
+        Some(stickers::sticker_for_send(&state.pool, &auth.user.id, &sticker_id, request_id).await?)
+    } else {
+        None
+    };
     let object_body = if let Some(kind) = object_kind {
         let payload = request
             .payload
@@ -2598,7 +2863,7 @@ async fn send_message(
             .ok_or_else(|| AppError::validation_failed(request_id.clone()))?;
         Some(validate_object_payload(&state.pool, kind, payload, request_id).await?)
     } else {
-        if request.payload.is_some() {
+        if request.payload.is_some() && sticker_asset.is_none() {
             return Err(AppError::validation_failed(request_id.clone()));
         }
         None
@@ -2667,6 +2932,8 @@ async fn send_message(
 
     let kind = if let Some(kind) = object_kind {
         kind.to_string()
+    } else if sticker_asset.is_some() {
+        "sticker".to_string()
     } else if !attachments.is_empty() {
         if attachments
             .iter()
@@ -2678,6 +2945,11 @@ async fn send_message(
             .all(|attachment| attachment.kind() == "video")
         {
             "video"
+        } else if attachments
+            .iter()
+            .all(|attachment| attachment.kind() == "audio")
+        {
+            "audio"
         } else {
             "file"
         }
@@ -2692,6 +2964,10 @@ async fn send_message(
     let body_bytes = if let Some(bytes) = object_body {
         // Объект: payload уже проверен и сериализован, подпись не хранится.
         bytes
+    } else if let Some(asset) = &sticker_asset {
+        // Стикер: подпись не нужна, храним только id для повторной отправки.
+        serde_json::to_vec(&json!({ "sticker_id": asset.sticker_id }))
+            .map_err(|_| AppError::validation_failed(request_id.clone()))?
     } else if !attachments.is_empty() {
         // Подпись к вложению: обычный текст, может быть пустой.
         if request.body.len() > MAX_TEXT_BODY {
@@ -2808,6 +3084,34 @@ async fn send_message(
                     return Err(AppError::validation_failed(request_id.clone()));
                 }
             }
+            // M24: вложение с kind='image' привязывает блоб стикера к
+            // сообщению. Этого достаточно, чтобы ACL вложений открыл картинку
+            // всем участникам беседы (direct и группа).
+            if let Some(asset) = &sticker_asset {
+                let name = if asset.mime == "image/webp" {
+                    "sticker.webp"
+                } else {
+                    "sticker.png"
+                };
+                sqlx::query(
+                    "INSERT INTO attachments (id, message_id, owner_id, blob_sha, name, mime, size, \
+                     kind, width, height, duration_ms, waveform, created_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, 'image', ?, ?, NULL, NULL, ?)",
+                )
+                .bind(new_ulid())
+                .bind(&message_id)
+                .bind(&auth.user.id)
+                .bind(&asset.blob_sha)
+                .bind(name)
+                .bind(&asset.mime)
+                .bind(asset.size)
+                .bind(asset.width)
+                .bind(asset.height)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| db_error(err, request_id, "sticker attachment insert"))?;
+            }
             sqlx::query("UPDATE conversations SET updated_at = ? WHERE id = ?")
                 .bind(now)
                 .bind(&conversation_id)
@@ -2922,6 +3226,32 @@ async fn message_by_id(
         .await
         .map_err(|err| db_error(err, request_id, "message load"))?;
     message_from_row(pool, storage, row, None, request_id, online).await
+}
+
+/// Закреплённое сообщение глазами участника: `None`, если строки нет или
+/// сообщение удалено «у всех» (в закрепе оно не показывается).
+async fn pinned_message_for(
+    pool: &SqlitePool,
+    storage: &Storage,
+    id: &str,
+    viewer_id: &str,
+    request_id: &RequestId,
+    online: &(dyn Fn(&str) -> bool + Send + Sync),
+) -> Result<Option<Message>, AppError> {
+    let row: Option<MessageRow> =
+        sqlx::query_as(&format!("{MESSAGE_SELECT} WHERE messages.id = ?"))
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|err| db_error(err, request_id, "pinned message load"))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    if row.deleted_at.is_some() {
+        return Ok(None);
+    }
+    let message = message_from_row(pool, storage, row, Some(viewer_id), request_id, online).await?;
+    Ok(Some(message))
 }
 
 /// Вставляет системное сообщение от имени действующего пользователя.
@@ -3174,6 +3504,18 @@ async fn forward_messages(
         sources.push(source);
     }
 
+    // M28: автор каждого исходного сообщения может запретить пересылку
+    // именно этому пользователю. Повторная пересылка проверяет первого автора.
+    for source in &sources {
+        let author_id = source
+            .forwarded_from
+            .as_deref()
+            .unwrap_or(source.sender_id.as_str());
+        if !privacy::can_forward(&state.pool, author_id, &auth.user.id, request_id).await? {
+            return Err(AppError::forward_denied(request_id.clone()));
+        }
+    }
+
     let mut attachments: HashMap<String, Vec<AttachmentCopyRow>> = HashMap::new();
     if !sources.is_empty() {
         let source_ids: Vec<String> = sources.iter().map(|source| source.id.clone()).collect();
@@ -3181,7 +3523,8 @@ async fn forward_messages(
         let sql = format!(
             "SELECT message_id AS message_id, owner_id AS owner_id, blob_sha AS blob_sha, \
              name AS name, mime AS mime, size AS size, kind AS kind, width AS width, \
-             height AS height, duration_ms AS duration_ms FROM attachments \
+             height AS height, duration_ms AS duration_ms, waveform AS waveform \
+             FROM attachments \
              WHERE message_id IN ({placeholders}) ORDER BY message_id, id"
         );
         let mut query = sqlx::query_as::<_, AttachmentCopyRow>(&sql);
@@ -3380,8 +3723,8 @@ async fn insert_forward_batch(
             for row in rows {
                 sqlx::query(
                     "INSERT INTO attachments (id, message_id, owner_id, blob_sha, name, mime, size, \
-                     kind, width, height, duration_ms, created_at) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     kind, width, height, duration_ms, waveform, created_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(new_ulid())
                 .bind(&message_id)
@@ -3394,6 +3737,7 @@ async fn insert_forward_batch(
                 .bind(row.width)
                 .bind(row.height)
                 .bind(row.duration_ms)
+                .bind(row.waveform.as_deref())
                 .bind(now)
                 .execute(&mut **tx)
                 .await?;
@@ -3437,6 +3781,75 @@ async fn mute_conversation(
     let frame = json!({ "t": "conversation.updated", "id": conversation_id }).to_string();
     state.hub.send_to(&auth.user.id, &frame);
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct PinRequest {
+    /// `null` — открепить; иначе id сообщения этой беседы.
+    #[serde(default)]
+    message_id: Option<String>,
+}
+
+/// `PATCH /api/v1/conversations/{id}/pin` (M20).
+///
+/// Direct — любой участник, группа — только `owner`/`admin`. Закрепить можно
+/// только неудалённое сообщение этой беседы. `message_id: null` открепляет.
+async fn pin_conversation(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(conversation_id): Path<String>,
+    ApiJson(request): ApiJson<PinRequest>,
+) -> Result<Json<Value>, AppError> {
+    let request_id = &auth.request_id;
+    ensure_member(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
+
+    if conversation_kind(&state.pool, &conversation_id, request_id).await? == "group" {
+        let role = member_role(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
+        if role != "owner" && role != "admin" {
+            return Err(AppError::forbidden(request_id.clone()));
+        }
+    }
+
+    if let Some(message_id) = request.message_id.as_deref() {
+        let row: Option<(String, Option<i64>)> =
+            sqlx::query_as("SELECT conversation_id, deleted_at FROM messages WHERE id = ?")
+                .bind(message_id)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|err| db_error(err, request_id, "pin message lookup"))?;
+        let Some((message_conversation_id, deleted_at)) = row else {
+            return Err(AppError::validation_failed(request_id.clone()));
+        };
+        if message_conversation_id != conversation_id || deleted_at.is_some() {
+            return Err(AppError::validation_failed(request_id.clone()));
+        }
+    }
+
+    sqlx::query("UPDATE conversations SET pinned_message_id = ? WHERE id = ?")
+        .bind(request.message_id.as_deref())
+        .bind(&conversation_id)
+        .execute(&state.pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "pin conversation"))?;
+
+    broadcast_conversation_updated(&state, &conversation_id, request_id).await?;
+
+    let online = |id: &str| state.hub.is_online(id);
+    let pinned_message = match request.message_id.as_deref() {
+        Some(message_id) => {
+            pinned_message_for(
+                &state.pool,
+                &state.storage,
+                message_id,
+                &auth.user.id,
+                request_id,
+                &online,
+            )
+            .await?
+        }
+        None => None,
+    };
+    Ok(Json(json!({ "pinned_message": pinned_message })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -3708,6 +4121,84 @@ async fn vote_poll(
 }
 
 #[derive(Debug, Deserialize)]
+struct EditMessageRequest {
+    #[serde(default)]
+    body: Option<String>,
+}
+
+/// `PATCH /api/v1/messages/{id}` (M20): автор меняет текст сообщения.
+///
+/// Разрешено только `kind='text'`, не системное и не удалённое «у всех».
+/// Вложения не меняются, FTS обновляется триггером на `UPDATE OF body`.
+async fn edit_message(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(message_id): Path<String>,
+    ApiJson(request): ApiJson<EditMessageRequest>,
+) -> Result<Json<Value>, AppError> {
+    let request_id = &auth.request_id;
+    let body = request.body.unwrap_or_default();
+    if body.trim().is_empty() || body.len() > MAX_TEXT_BODY {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+
+    let row: Option<(String, String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT conversation_id, sender_id, kind, deleted_at FROM messages WHERE id = ?",
+    )
+    .bind(&message_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "message edit lookup"))?;
+    let Some((conversation_id, sender_id, kind, deleted_at)) = row else {
+        return Err(AppError::not_found(request_id.clone()));
+    };
+    ensure_member(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
+    if sender_id != auth.user.id {
+        return Err(AppError::forbidden(request_id.clone()));
+    }
+    if kind != "text" || deleted_at.is_some() {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+
+    let now = now_ms();
+    sqlx::query("UPDATE messages SET body = ?, edited_at = ? WHERE id = ?")
+        .bind(body.as_bytes())
+        .bind(now)
+        .bind(&message_id)
+        .execute(&state.pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "message edit"))?;
+
+    let online = |id: &str| state.hub.is_online(id);
+    let message = message_by_id(
+        &state.pool,
+        &state.storage,
+        &message_id,
+        request_id,
+        &online,
+    )
+    .await?;
+
+    audit::record(
+        &state.pool,
+        Some(&auth.user.id),
+        "message.edited",
+        "ok",
+        Some(&message_id),
+        Some(&auth.ip),
+        now,
+    )
+    .await;
+
+    let frame = json!({ "t": "message.edited", "message": message }).to_string();
+    for target in conversation_member_ids(&state.pool, &conversation_id, request_id).await? {
+        state.hub.send_to(&target, &frame);
+    }
+
+    Ok(Json(json!({ "message": message })))
+}
+
+#[derive(Debug, Deserialize)]
 struct DeleteMessageRequest {
     scope: String,
 }
@@ -3793,6 +4284,16 @@ async fn delete_message(
                 .execute(&state.pool)
                 .await
                 .map_err(|err| db_error(err, request_id, "message delete"))?;
+                // Удалённое «у всех» больше нельзя держать в закрепе.
+                sqlx::query(
+                    "UPDATE conversations SET pinned_message_id = NULL \
+                     WHERE id = ? AND pinned_message_id = ?",
+                )
+                .bind(&conversation_id)
+                .bind(&message_id)
+                .execute(&state.pool)
+                .await
+                .map_err(|err| db_error(err, request_id, "pinned message clear"))?;
             }
         }
     }
@@ -3807,6 +4308,10 @@ async fn delete_message(
         now,
     )
     .await;
+
+    if scope == DeleteScope::All {
+        broadcast_conversation_updated(&state, &conversation_id, request_id).await?;
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3904,6 +4409,40 @@ pub(crate) async fn unread_count(
     .fetch_one(pool)
     .await
     .map_err(|err| db_error(err, request_id, "unread count"))
+}
+
+/// M19: id первого непрочитанного сообщения от других участников после
+/// `conversation_members.last_read_id`. Системные и собственные сообщения,
+/// удалённые и скрытые текущим пользователем не учитываются. Для «Избранного»
+/// всегда `None`.
+pub(crate) async fn first_unread_id(
+    pool: &SqlitePool,
+    conversation_id: &str,
+    user_id: &str,
+    request_id: &RequestId,
+) -> Result<Option<String>, AppError> {
+    if is_saved_conversation(pool, conversation_id, user_id, request_id).await? {
+        return Ok(None);
+    }
+    sqlx::query_scalar(
+        "SELECT messages.id FROM messages \
+         JOIN conversation_members cm ON cm.conversation_id = messages.conversation_id \
+          AND cm.user_id = ? \
+         WHERE messages.conversation_id = ? \
+         AND (cm.last_read_id IS NULL OR messages.id > cm.last_read_id) \
+         AND messages.sender_id <> ? AND messages.kind <> 'system' \
+         AND messages.deleted_at IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM message_hidden h \
+                         WHERE h.message_id = messages.id AND h.user_id = ?) \
+         ORDER BY messages.id ASC LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(conversation_id)
+    .bind(user_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "first unread"))
 }
 
 /// `direct` или `group`; отсутствующая беседа — 404.

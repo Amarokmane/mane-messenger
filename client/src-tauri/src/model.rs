@@ -135,11 +135,13 @@ pub enum MessageKind {
     System,
     Image,
     Video,
+    Audio,
     File,
     Event,
     Geo,
     Poll,
     Contact,
+    Sticker,
     #[serde(other)]
     Other,
 }
@@ -151,11 +153,13 @@ impl MessageKind {
             MessageKind::System => "system",
             MessageKind::Image => "image",
             MessageKind::Video => "video",
+            MessageKind::Audio => "audio",
             MessageKind::File => "file",
             MessageKind::Event => "event",
             MessageKind::Geo => "geo",
             MessageKind::Poll => "poll",
             MessageKind::Contact => "contact",
+            MessageKind::Sticker => "sticker",
             MessageKind::Other => "other",
         }
     }
@@ -166,11 +170,13 @@ impl MessageKind {
             "system" => MessageKind::System,
             "image" => MessageKind::Image,
             "video" => MessageKind::Video,
+            "audio" => MessageKind::Audio,
             "file" => MessageKind::File,
             "event" => MessageKind::Event,
             "geo" => MessageKind::Geo,
             "poll" => MessageKind::Poll,
             "contact" => MessageKind::Contact,
+            "sticker" => MessageKind::Sticker,
             _ => MessageKind::Other,
         }
     }
@@ -203,6 +209,8 @@ pub struct Attachment {
     pub width: Option<i64>,
     pub height: Option<i64>,
     pub duration_ms: Option<i64>,
+    /// M21: сэмплы громкости 0–100 для голосового.
+    pub waveform: Option<Vec<i64>>,
     pub blob_sha: String,
     pub thumb: Option<String>,
     pub expired: bool,
@@ -221,6 +229,8 @@ struct AttachmentWire {
     height: Option<i64>,
     #[serde(default)]
     duration_ms: Option<i64>,
+    #[serde(default)]
+    waveform: Option<Vec<i64>>,
     blob_sha: String,
     #[serde(default)]
     thumb: Option<String>,
@@ -239,6 +249,7 @@ impl From<AttachmentWire> for Attachment {
             width: wire.width,
             height: wire.height,
             duration_ms: wire.duration_ms,
+            waveform: wire.waveform,
             blob_sha: wire.blob_sha,
             thumb: wire.thumb,
             expired: wire.expired,
@@ -257,6 +268,7 @@ impl From<mm_api::Attachment> for Attachment {
             width: value.width,
             height: value.height,
             duration_ms: value.duration_ms,
+            waveform: value.waveform,
             blob_sha: value.blob_sha,
             thumb: value.thumb,
             expired: value.expired,
@@ -269,7 +281,7 @@ impl Serialize for Attachment {
     where
         S: serde::Serializer,
     {
-        let mut state = serializer.serialize_struct("Attachment", 12)?;
+        let mut state = serializer.serialize_struct("Attachment", 13)?;
         state.serialize_field("id", &self.id)?;
         state.serialize_field("name", &self.name)?;
         state.serialize_field("mime", &self.mime)?;
@@ -278,6 +290,7 @@ impl Serialize for Attachment {
         state.serialize_field("width", &self.width)?;
         state.serialize_field("height", &self.height)?;
         state.serialize_field("duration_ms", &self.duration_ms)?;
+        state.serialize_field("waveform", &self.waveform)?;
         state.serialize_field("blob_sha", &self.blob_sha)?;
         state.serialize_field("sha", &self.blob_sha)?;
         state.serialize_field("thumb", &self.thumb)?;
@@ -320,6 +333,45 @@ pub enum ObjectPayload {
     Geo(GeoPayload),
     Poll(PollPayload),
     Contact(ContactPayload),
+    /// M24: у стикера payload — `{sticker:{…}}`, без M9-полей.
+    Sticker(StickerPayload),
+}
+
+/// M24: стикер в личном наборе (`GET /api/v1/sticker-packs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sticker {
+    pub id: String,
+    pub blob_sha: String,
+    pub url: String,
+    pub created_at: i64,
+}
+
+/// M24: набор стикеров.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickerPack {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub stickers: Vec<Sticker>,
+}
+
+/// M24: `payload.sticker` сообщения `kind='sticker'`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickerRef {
+    pub id: String,
+    pub blob_sha: String,
+    pub url: String,
+    #[serde(default)]
+    pub width: Option<i64>,
+    #[serde(default)]
+    pub height: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickerPayload {
+    pub sticker: StickerRef,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,6 +418,22 @@ pub struct PollState {
     pub my_vote: Vec<i64>,
 }
 
+/// M27: участие в событии (`attendance` в DTO и WS `message.event`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Attendance {
+    /// Число `going`.
+    #[serde(default)]
+    pub count: i64,
+    /// Мой голос: `going`, `declined` или `None`.
+    #[serde(default)]
+    pub my_status: Option<String>,
+}
+
+/// M28: отсутствие `can_forward` в старом ответе не запрещает пересылку.
+fn forward_allowed() -> bool {
+    true
+}
+
 /// Сообщение из [[CONTRACT|Контракт]] §6.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
@@ -384,6 +452,9 @@ pub struct Message {
     #[serde(default)]
     pub status: MessageStatus,
     pub sent_at: i64,
+    /// M20: время последнего редактирования, мс; `None` — не редактировалось.
+    #[serde(default)]
+    pub edited_at: Option<i64>,
     #[serde(default)]
     pub delivered_at: Option<i64>,
     #[serde(default)]
@@ -407,6 +478,9 @@ pub struct Message {
     /// Общий ULID пачки пересылки; у обычных сообщений `None`.
     #[serde(default)]
     pub forward_batch_id: Option<String>,
+    /// M28: автор разрешил пересылку текущему зрителю.
+    #[serde(default = "forward_allowed")]
+    pub can_forward: bool,
     /// Удалено «у всех»: тело пустое, показываем «Сообщение удалено».
     #[serde(default)]
     pub deleted: bool,
@@ -416,6 +490,9 @@ pub struct Message {
     /// M9: агрегат голосов у опроса.
     #[serde(default)]
     pub poll: Option<PollState>,
+    /// M27: участие в событии; `None` у остальных типов.
+    #[serde(default)]
+    pub attendance: Option<Attendance>,
     /// M17: id упомянутых участников группы; пусто у direct.
     #[serde(default)]
     pub mentions: Vec<String>,
@@ -462,6 +539,12 @@ pub struct Conversation {
     pub members_count: u32,
     #[serde(default)]
     pub last_message: Option<Message>,
+    /// M20: id закреплённого сообщения; `None` — ничего не закреплено.
+    #[serde(default)]
+    pub pinned_message_id: Option<String>,
+    /// M20: полное закреплённое сообщение; в списке бесед может отсутствовать.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_message: Option<Message>,
     #[serde(default)]
     pub unread: u32,
     /// M17: уведомления по беседе выключены.
@@ -522,6 +605,12 @@ pub struct Session {
     pub ua: Option<String>,
     #[serde(default)]
     pub ip: Option<String>,
+    /// M23: стабильный id устройства; `None` — сессия до v16.
+    #[serde(default)]
+    pub device_id: Option<String>,
+    /// M23: «Windows · приложение»; `None` — сессия до v16.
+    #[serde(default)]
+    pub device_name: Option<String>,
     pub created_at: i64,
     pub expires_at: i64,
     #[serde(default)]

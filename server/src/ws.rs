@@ -35,6 +35,7 @@ use crate::{
     auth::AuthUser,
     error::{AppError, RequestId},
     http::AppState,
+    privacy,
 };
 
 const PING_INTERVAL: Duration = Duration::from_secs(25);
@@ -196,9 +197,7 @@ async fn handle_socket(state: AppState, user_id: String, socket: WebSocket) {
 
     let peers = conversation_peers(&state.pool, &user_id).await;
     let online = presence_frame(&user_id, true);
-    for peer in &peers {
-        state.hub.send_to(peer, &online);
-    }
+    broadcast_presence(&state, &peers, &user_id, &online).await;
 
     let mut ticker = interval(PING_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -271,9 +270,8 @@ async fn handle_socket(state: AppState, user_id: String, socket: WebSocket) {
     state.hub.unregister(&user_id, connection_id);
     if !state.hub.is_online(&user_id) {
         let offline = presence_frame(&user_id, false);
-        for peer in conversation_peers(&state.pool, &user_id).await {
-            state.hub.send_to(&peer, &offline);
-        }
+        let peers = conversation_peers(&state.pool, &user_id).await;
+        broadcast_presence(&state, &peers, &user_id, &offline).await;
     }
 }
 
@@ -466,6 +464,21 @@ async fn conversation_peers(pool: &SqlitePool, user_id: &str) -> Vec<String> {
 
 fn presence_frame(user_id: &str, online: bool) -> String {
     json!({ "t": "presence", "user_id": user_id, "online": online }).to_string()
+}
+
+/// Рассылает кадр присутствия только тем, кому правило `presence`
+/// пользователя это разрешает. Ошибка БД трактуется как запрет: лучше
+/// скрыть статус, чем показать его вопреки настройке.
+async fn broadcast_presence(state: &AppState, peers: &[String], user_id: &str, frame: &str) {
+    let request_id = RequestId::new();
+    for peer in peers {
+        let visible = privacy::presence_visible(&state.pool, user_id, peer, &request_id)
+            .await
+            .unwrap_or(false);
+        if visible {
+            state.hub.send_to(peer, frame);
+        }
+    }
 }
 
 fn is_ulid(value: &str) -> bool {

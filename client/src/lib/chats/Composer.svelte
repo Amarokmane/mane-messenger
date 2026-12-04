@@ -3,13 +3,22 @@
   import Icon from '../Icon.svelte';
   import { chats } from '../chats.svelte';
   import { drafts as draftStore, type DraftAttachment } from '../drafts.svelte';
-  import type { Attachment, ObjectKind, ObjectPayload } from '../types';
+  import type { Attachment, ObjectKind, ObjectPayload, Sticker } from '../types';
   import AttachmentGlyph from './AttachmentGlyph.svelte';
   import AttachmentProgress from './AttachmentProgress.svelte';
   import EmojiPicker from './EmojiPicker.svelte';
   import GifPicker from './GifPicker.svelte';
+  import StickersPicker from './StickersPicker.svelte';
   import ObjectDialog, { type ContactChoice } from './ObjectDialog.svelte';
-  import { formatSize, uploadFile, validateFile } from './attachments';
+  import ImageSendDialog from './ImageSendDialog.svelte';
+  import VoiceRecorder from './VoiceRecorder.svelte';
+  import {
+    formatSize,
+    kindOf,
+    uploadFile,
+    validateFile,
+    type RecordedVoice,
+  } from './attachments';
   import { replyText, type ReplyView } from './message-meta';
 
   let {
@@ -62,8 +71,14 @@
   let loadedConversation = conversationId;
   let lastDropSignal = dropSignal;
 
+  /** M21: запись голосового вместо строки ввода. */
+  let voiceOpen = $state(false);
+  /** M22: изображения ждут выбора «сжать или оригинал» по одному. */
+  let imageQueue = $state<File[]>([]);
+  let pendingImage = $state<File | null>(null);
+
   let pickerOpen = $state(false);
-  let pickerTab = $state<'emoji' | 'gif'>('emoji');
+  let pickerTab = $state<'emoji' | 'gif' | 'stickers'>('emoji');
   let emojiButton = $state<HTMLButtonElement | null>(null);
   let pickerPop = $state<HTMLDivElement | null>(null);
   let pickerPos = $state({ left: 8, bottom: 80, width: 360, height: 440 });
@@ -186,8 +201,50 @@
     }
   }
 
+  /**
+   * M22: обычное изображение (не GIF) сначала проходит диалог «сжать/оригинал».
+   * Диалоги идут по одному, чтобы очередь вложений не путалась.
+   */
+  function needsImageChoice(file: File): boolean {
+    return kindOf(file.type) === 'image' && file.type !== 'image/gif';
+  }
+
+  function nextImageChoice(): void {
+    if (pendingImage || imageQueue.length === 0) return;
+    pendingImage = imageQueue.shift() ?? null;
+  }
+
+  function acceptImage(file: File): void {
+    const problem = validateFile(file);
+    if (problem) {
+      notice = `${pendingImage?.name ?? file.name}: ${problem}`;
+    } else {
+      queueFiles([file]);
+    }
+    pendingImage = null;
+    nextImageChoice();
+  }
+
+  function cancelImage(): void {
+    pendingImage = null;
+    nextImageChoice();
+  }
+
   /** Файлы из выбора, вставки или drag&drop идут в одну очередь. */
   function addFiles(files: File[]): void {
+    if (files.length === 0) return;
+
+    const plain: File[] = [];
+    for (const file of files) {
+      if (needsImageChoice(file)) imageQueue.push(file);
+      else plain.push(file);
+    }
+
+    if (plain.length > 0) queueFiles(plain);
+    nextImageChoice();
+  }
+
+  function queueFiles(files: File[]): void {
     if (files.length === 0) return;
 
     const accepted: Draft[] = [];
@@ -222,6 +279,29 @@
     void pump(drafts);
   }
 
+  /** M21: запись загружается сразу и уходит отдельным сообщением. */
+  async function sendVoice(voice: RecordedVoice): Promise<boolean> {
+    try {
+      const attachment = await uploadFile(voice.file, undefined, {
+        durationMs: voice.durationMs,
+        waveform: voice.waveform,
+      });
+      const result = await onSend('', [attachment]);
+      if (result === false) {
+        notice = 'Не удалось отправить голосовое';
+        return false;
+      }
+      notice = '';
+      return true;
+    } catch (cause) {
+      notice =
+        cause instanceof Error && cause.message
+          ? cause.message
+          : 'Не удалось отправить голосовое';
+      return false;
+    }
+  }
+
   /** GIF отправляется сразу по клику, без очереди и второй кнопки. */
   async function sendGifNow(attachment: Attachment): Promise<void> {
     closePicker();
@@ -229,6 +309,17 @@
       await onSend('', [attachment]);
     } catch {
       // Неудачная отправка остаётся в ленте с кнопкой «Повторить».
+    }
+    field?.focus();
+  }
+
+  /** M24: стикер уходит сразу; пузырь рисует лента. */
+  async function sendStickerNow(sticker: Sticker): Promise<void> {
+    closePicker();
+    try {
+      await chats.sendSticker(sticker);
+    } catch {
+      // Ошибка остаётся в ленте как «повторить».
     }
     field?.focus();
   }
@@ -576,6 +667,9 @@
     notice = '';
     dragActive = false;
     sending = false;
+    voiceOpen = false;
+    pendingImage = null;
+    imageQueue = [];
     closePicker();
     closeMentions();
     void tick().then(grow);
@@ -734,6 +828,9 @@
     <p class="notice" role="alert">{notice}</p>
   {/if}
 
+  {#if voiceOpen}
+    <VoiceRecorder onsend={sendVoice} onclose={() => (voiceOpen = false)} />
+  {:else}
   <div class="field">
     <input
       bind:this={mediaPicker}
@@ -800,8 +897,8 @@
       type="button"
       class="icon-button emoji-toggle"
       class:active={pickerOpen}
-      title="Эмодзи и GIF"
-      aria-label="Эмодзи и GIF"
+      title="Эмодзи, GIF и стикеры"
+      aria-label="Эмодзи, GIF и стикеры"
       aria-haspopup="dialog"
       aria-expanded={pickerOpen}
       onclick={togglePicker}
@@ -869,6 +966,16 @@
 
     <button
       type="button"
+      class="icon-button mic"
+      title="Записать голосовое"
+      aria-label="Записать голосовое"
+      onclick={() => (voiceOpen = true)}
+    >
+      <Icon name="mic" size={18} />
+    </button>
+
+    <button
+      type="button"
       class="send"
       disabled={!canSend}
       title="Отправить"
@@ -878,13 +985,14 @@
       <Icon name="send" size={16} />
     </button>
   </div>
+  {/if}
 
   {#if pickerOpen}
     <div
       bind:this={pickerPop}
       class="picker-pop"
       role="dialog"
-      aria-label="Эмодзи и GIF"
+      aria-label="Эмодзи, GIF и стикеры"
       style:left={`${pickerPos.left}px`}
       style:bottom={`${pickerPos.bottom}px`}
       style:width={`${pickerPos.width}px`}
@@ -911,13 +1019,25 @@
         >
           GIF
         </button>
+        <button
+          type="button"
+          role="tab"
+          class="picker-tab"
+          class:active={pickerTab === 'stickers'}
+          aria-selected={pickerTab === 'stickers'}
+          onclick={() => (pickerTab = 'stickers')}
+        >
+          Стикеры
+        </button>
       </div>
 
       <div class="picker-body">
         {#if pickerTab === 'emoji'}
           <EmojiPicker onPick={insertEmoji} />
-        {:else}
+        {:else if pickerTab === 'gif'}
           <GifPicker onSelect={sendGifNow} />
+        {:else}
+          <StickersPicker onsend={sendStickerNow} />
         {/if}
       </div>
     </div>
@@ -930,6 +1050,16 @@
       onsubmit={submitObject}
       onclose={() => (objectKind = null)}
     />
+  {/if}
+
+  {#if pendingImage}
+    {#key pendingImage}
+      <ImageSendDialog
+        file={pendingImage}
+        onchoose={acceptImage}
+        onclose={cancelImage}
+      />
+    {/key}
   {/if}
 
   <p class="hint">Enter — отправить, Shift+Enter — новая строка</p>

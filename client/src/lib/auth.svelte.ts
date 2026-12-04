@@ -1,4 +1,5 @@
 import { toAppError } from './ipc';
+import { getDeviceInfo } from './device';
 import { transport } from './transport';
 import type { AppErrorBody, AuthConfig, User } from './types';
 
@@ -50,7 +51,7 @@ class AuthStore {
     this.error = null;
 
     try {
-      this.user = await transport.authLogin(email.trim(), password);
+      this.user = await transport.authLogin(email.trim(), password, getDeviceInfo());
       this.state = 'authenticated';
       this.view = 'login';
     } catch (error) {
@@ -67,7 +68,7 @@ class AuthStore {
     this.error = null;
 
     try {
-      this.user = await transport.authRegister(input);
+      this.user = await transport.authRegister(input, getDeviceInfo());
       this.state = 'authenticated';
       this.view = 'login';
     } catch (error) {

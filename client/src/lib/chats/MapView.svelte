@@ -57,18 +57,15 @@
     }).setView([markerLat(), markerLon()], 16);
 
     // OSM блокирует встраивание тайлов в вебе по referer, но в desktop работает.
+    // CARTO теперь требует ключ, поэтому в вебе используем Esri.
     const desktop = hasTauriBridge();
     L.tileLayer(
       desktop
         ? 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
-        : 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
+        : 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
       desktop
         ? { maxZoom: 19, attribution: '&copy; OpenStreetMap' }
-        : {
-            subdomains: 'abcd',
-            maxZoom: 20,
-            attribution: '&copy; OpenStreetMap &copy; CARTO',
-          },
+        : { maxZoom: 19, attribution: 'Tiles &copy; Esri' },
     ).addTo(map);
 
     marker = L.marker([markerLat(), markerLon()], {

@@ -20,7 +20,13 @@ export type IconName =
   | 'search'
   | 'down'
   | 'copy'
-  | 'bookmark';
+  | 'bookmark'
+  | 'pin'
+  | 'edit'
+  | 'mic'
+  | 'trash'
+  | 'play'
+  | 'pause';
 
 export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
 
@@ -29,12 +35,14 @@ export type MessageKind =
   | 'text'
   | 'image'
   | 'video'
+  | 'audio'
   | 'file'
   | 'system'
   | 'event'
   | 'geo'
   | 'poll'
   | 'contact'
+  | 'sticker'
   | 'other';
 
 /** Объекты M9, которые клиент умеет отправлять. */
@@ -71,6 +79,17 @@ export interface ContactPayload {
 
 export type ObjectPayload = EventPayload | GeoPayload | PollPayload | ContactPayload;
 
+/** M27: голос за событие. */
+export type AttendanceStatus = 'going' | 'declined';
+
+/** M27: участие в событии (`attendance` в DTO и WS `message.event`). */
+export interface AttendanceState {
+  /** Сколько человек идут (`going`). */
+  count: number;
+  /** Мой голос; null — не голосовал. */
+  my_status: AttendanceStatus | null;
+}
+
 /** Агрегат голосов (`poll` в DTO сообщения и WS `message.poll`). */
 export interface PollState {
   votes: number[];
@@ -80,7 +99,7 @@ export interface PollState {
 }
 
 /** SPEC-FILES §5: `messages.kind` для сообщения с вложением. */
-export type AttachmentKind = 'image' | 'video' | 'file';
+export type AttachmentKind = 'image' | 'video' | 'audio' | 'file';
 
 /** Inline-иконки вложения: скрепка, тип, действия. */
 export type AttachmentGlyphName =
@@ -102,6 +121,8 @@ export interface Attachment {
   width: number | null;
   height: number | null;
   durationMs: number | null;
+  /** M21: сэмплы громкости 0–100; null — старые аудио без волны. */
+  waveform: number[] | null;
   /** `blob_sha` — адрес содержимого; по нему строятся URL, кэш и локальная копия. */
   sha: string;
   /** `thumb` — путь превью; null — превью не сгенерировано. */
@@ -110,12 +131,41 @@ export interface Attachment {
   expired: boolean;
 }
 
+/** M24: стикер из личного набора. */
+export interface Sticker {
+  id: string;
+  blobSha: string;
+  url: string;
+  createdAt: number;
+}
+
+/** M24: личный набор стикеров. `hidden` скрывает из пикера, но не удаляет. */
+export interface StickerPack {
+  id: string;
+  title: string;
+  hidden: boolean;
+  stickers: Sticker[];
+}
+
+/** M24: публичная форма стикера в `message.payload`. */
+export interface StickerRef {
+  id: string;
+  blobSha: string;
+  url: string;
+  width: number | null;
+  height: number | null;
+}
+
 /** Контракт §6: своя сессия из `GET /auth/sessions`. */
 export interface AuthSession {
   id: string;
   user_id: string;
   ua: string | null;
   ip: string | null;
+  /** M23: стабильный id устройства; null — сессия до v16. */
+  device_id: string | null;
+  /** M23: «Windows · приложение»; null — сессия до v16. */
+  device_name: string | null;
   created_at: number;
   expires_at: number;
   current: boolean;
@@ -171,17 +221,25 @@ export interface Message {
   text: string;
   /** Unix-время отправки, мс. */
   sentAt: number;
+  /** M20: Unix-время последнего редактирования, мс; null — не редактировалось. */
+  editedAt?: number | null;
   own: boolean;
   /** `system` — служебная строка группы; старые сообщения без `kind` — текст. */
   kind?: MessageKind;
   /** JSON-payload объекта M9; null у текста и вложений. */
   payload?: ObjectPayload | null;
+  /** M24: стикер сообщения; null у остальных типов. */
+  sticker?: StickerRef | null;
   /** Агрегат голосов у опроса; обновляется по WS `message.poll`. */
   poll?: PollState | null;
+  /** M27: участие в событии; null у остальных типов. */
+  attendance?: AttendanceState | null;
   /** Серверная выдержка для списка чатов и уведомлений. */
   excerpt?: string;
   /** Публичный профиль автора у чужих сообщений; у direct может отсутствовать. */
   sender?: MessageSender | null;
+  /** M28: автор разрешил пересылку этого сообщения текущему пользователю. */
+  canForward?: boolean;
   status?: MessageStatus;
   /**
    * Клиентский ULID отправки. По нему pending схлопывается с пришедшим
@@ -256,6 +314,12 @@ export interface Conversation {
   initials: string;
   preview: string;
   unread: number;
+  /** M20: id закреплённого сообщения; null — ничего не закреплено. */
+  pinnedMessageId: string | null;
+  /** M20: полное закреплённое сообщение открытой беседы. */
+  pinnedMessage?: Message | null;
+  /** M19: id первого непрочитанного сообщения; null — непрочитанных нет. */
+  firstUnreadId: string | null;
   /** M17: уведомления по беседе выключены текущим пользователем. */
   muted: boolean;
   /** M18: личная беседа «Избранное» — direct с самим собой. */

@@ -32,6 +32,7 @@ use crate::{
     config::{Config, RegistrationMode},
     error::{AppError, RequestId},
     http::{ApiJson, AppState, ClientAddr},
+    push,
 };
 
 pub const SESSION_COOKIE: &str = "mm_session";
@@ -42,6 +43,10 @@ const SESSION_TOKEN_BYTES: usize = 32;
 const MAX_USER_AGENT_CHARS: usize = 256;
 const MAX_EMAIL_CHARS: usize = 254;
 const MAX_PASSWORD_CHARS: usize = 128;
+/// Идентификатор устройства и его подпись приходят от клиента (M23).
+const MAX_DEVICE_FIELD_CHARS: usize = 64;
+const DEVICE_ID_HEADER: &str = "x-device-id";
+const DEVICE_NAME_HEADER: &str = "x-device-name";
 /// `users.last_seen` пишется не чаще раза в минуту на сессию.
 const LAST_SEEN_THROTTLE_MS: i64 = 60_000;
 /// `sessions.expires_at` продлевается не чаще, чем раз в 10 минут.
@@ -85,6 +90,8 @@ pub struct SessionItem {
     user_id: String,
     ua: Option<String>,
     ip: Option<String>,
+    device_id: Option<String>,
+    device_name: Option<String>,
     created_at: i64,
     expires_at: i64,
     current: bool,
@@ -97,12 +104,55 @@ pub struct RegisterRequest {
     pub display_name: String,
     #[serde(default)]
     pub code: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct LoginRequest {
     pub email: String,
     pub password: String,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+}
+
+/// Устройство, с которого выполняется вход (M23). Поля необязательные:
+/// сначала берём тело запроса, затем заголовки `X-Device-Id`/`X-Device-Name`.
+#[derive(Debug, Default)]
+struct DeviceInfo {
+    id: Option<String>,
+    name: Option<String>,
+}
+
+fn request_device(
+    body_id: Option<&str>,
+    body_name: Option<&str>,
+    headers: &HeaderMap,
+    request_id: &RequestId,
+) -> Result<DeviceInfo, AppError> {
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    Ok(DeviceInfo {
+        id: device_field(body_id.or_else(|| header(DEVICE_ID_HEADER)), request_id)?,
+        name: device_field(body_name.or_else(|| header(DEVICE_NAME_HEADER)), request_id)?,
+    })
+}
+
+fn device_field(value: Option<&str>, request_id: &RequestId) -> Result<Option<String>, AppError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.chars().count() > MAX_DEVICE_FIELD_CHARS || value.chars().any(char::is_control) {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+    Ok(Some(value.to_string()))
 }
 
 #[derive(Deserialize)]
@@ -142,6 +192,8 @@ struct SessionRowFull {
     user_id: String,
     ua: Option<String>,
     ip: Option<String>,
+    device_id: Option<String>,
+    device_name: Option<String>,
     created_at: i64,
     expires_at: i64,
     token_hash: Vec<u8>,
@@ -290,6 +342,15 @@ pub async fn register(
     if state.config.registration == RegistrationMode::Closed {
         return Err(AppError::registration_closed(request_id));
     }
+
+    // M23: поля устройства принимаются и валидируются, но регистрация не
+    // создаёт сессию (клиент входит отдельно через /auth/login).
+    let _device = request_device(
+        request.device_id.as_deref(),
+        request.device_name.as_deref(),
+        &headers,
+        &request_id,
+    )?;
 
     let ip = client_ip(&headers, addr.0, state.config.trust_proxy);
     if let Err(retry_after) = state.register_limiter.check(&ip) {
@@ -598,6 +659,13 @@ pub async fn login(
         return Err(AppError::validation_failed(request_id));
     }
 
+    let device = request_device(
+        request.device_id.as_deref(),
+        request.device_name.as_deref(),
+        &headers,
+        &request_id,
+    )?;
+
     let user: Option<User> = sqlx::query_as(
         "SELECT id, email, pass_hash, display_name, username, role, disabled, deleted_at, \
          created_at, last_seen FROM users WHERE email = ?",
@@ -673,8 +741,9 @@ pub async fn login(
         .map_err(|err| db_error(err, &request_id, "login begin"))?;
 
     sqlx::query(
-        "INSERT INTO sessions (id, token_hash, user_id, created_at, expires_at, ua, ip) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO sessions \
+         (id, token_hash, user_id, created_at, expires_at, ua, ip, device_id, device_name) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&session_id)
     .bind(&token_hash)
@@ -683,6 +752,8 @@ pub async fn login(
     .bind(now + SESSION_TTL_MS)
     .bind(&ua)
     .bind(&ip)
+    .bind(&device.id)
+    .bind(&device.name)
     .execute(&mut *tx)
     .await
     .map_err(|err| db_error(err, &request_id, "login session insert"))?;
@@ -710,6 +781,26 @@ pub async fn login(
         now,
     )
     .await;
+
+    // M23: уведомляем другие устройства, не задерживая вход. Ошибки push
+    // логируются внутри notify_login и не влияют на успешный ответ.
+    let push_state = state.clone();
+    let push_user_id = user.id.clone();
+    let push_session_id = session_id.clone();
+    let push_ip = ip.clone();
+    let push_device_id = device.id.clone();
+    let push_device_name = device.name.clone();
+    tokio::spawn(async move {
+        push::notify_login(
+            &push_state,
+            &push_user_id,
+            &push_session_id,
+            push_device_id.as_deref(),
+            push_device_name.as_deref(),
+            &push_ip,
+        )
+        .await;
+    });
 
     user.avatar_url = crate::users::avatar_url_for(&state, &user.id).await;
     let mut response = Json(UserResponse { user }).into_response();
@@ -835,7 +926,7 @@ pub async fn sessions(
 ) -> Result<Json<ItemsResponse<SessionItem>>, AppError> {
     let now = now_ms();
     let rows: Vec<SessionRowFull> = sqlx::query_as(
-        "SELECT id, user_id, ua, ip, created_at, expires_at, token_hash \
+        "SELECT id, user_id, ua, ip, device_id, device_name, created_at, expires_at, token_hash \
          FROM sessions WHERE user_id = ? AND expires_at > ? \
          ORDER BY created_at DESC",
     )
@@ -853,6 +944,8 @@ pub async fn sessions(
             user_id: row.user_id,
             ua: row.ua,
             ip: row.ip,
+            device_id: row.device_id,
+            device_name: row.device_name,
             created_at: row.created_at,
             expires_at: row.expires_at,
         })

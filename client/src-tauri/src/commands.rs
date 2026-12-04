@@ -13,8 +13,8 @@ use tauri::{AppHandle, Emitter, State};
 use crate::api::{GifDto, Http, LinkPreviewDto, PushConfig};
 use crate::auth::{self, AppError};
 use crate::model::{
-    ContactCode, Conversation, CreatedInvite, GroupMember, InviteInfo, Items, Message, MessagePage,
-    MessageStatus, SearchPage, Session, StreamState, UserPublic,
+    Attendance, ContactCode, Conversation, CreatedInvite, GroupMember, InviteInfo, Items, Message,
+    MessagePage, MessageStatus, SearchPage, Session, Sticker, StickerPack, StreamState, UserPublic,
 };
 use crate::settings::{self, Settings, SettingsView};
 use crate::store::{Cache, MAX_SEND_ATTEMPTS, now_ms};
@@ -186,10 +186,17 @@ pub async fn auth_login(
     state: State<'_, AppState>,
     email: String,
     password: String,
+    device_id: Option<String>,
+    device_name: Option<String>,
 ) -> Result<User, AppError> {
     let client = state.client();
+    let device_id = device_id.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    let device_name = device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
     let user = client
-        .login(email.trim(), &password)
+        .login_with_device(email.trim(), &password, device_id, device_name)
         .await
         .map_err(AppError::from)?;
 
@@ -213,6 +220,8 @@ pub async fn auth_register(
     password: String,
     display_name: String,
     code: Option<String>,
+    device_id: Option<String>,
+    device_name: Option<String>,
 ) -> Result<User, AppError> {
     let client = state.client();
     let email = email.trim().to_string();
@@ -221,16 +230,28 @@ pub async fn auth_register(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let device_id = device_id.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    let device_name = device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
 
     let user = client
-        .register(&email, &password, &display_name, code)
+        .register_with_device(
+            &email,
+            &password,
+            &display_name,
+            code,
+            device_id,
+            device_name,
+        )
         .await
         .map_err(AppError::from)?;
 
     // Контракт не выдаёт cookie на регистрации: входим тем же паролем.
     if client.token().is_none() {
         client
-            .login(&email, &password)
+            .login_with_device(&email, &password, device_id, device_name)
             .await
             .map_err(AppError::from)?;
     }
@@ -428,6 +449,52 @@ pub async fn background_url(state: State<'_, AppState>, id: String) -> Result<St
     state.http.background_url(&client, &id).await
 }
 
+/// `GET /api/v1/me/privacy` — правила и исключения (M28).
+#[tauri::command]
+pub async fn privacy_get(state: State<'_, AppState>) -> Result<serde_json::Value, AppError> {
+    let client = state.client();
+    state.http.privacy_get(&client).await
+}
+
+/// `PATCH /api/v1/me/privacy` — частичное обновление правил.
+#[tauri::command]
+pub async fn privacy_update(
+    state: State<'_, AppState>,
+    rules: serde_json::Value,
+) -> Result<serde_json::Value, AppError> {
+    let client = state.client();
+    state.http.privacy_update(&client, rules).await
+}
+
+/// `PUT /api/v1/me/privacy/exceptions/{subject_id}` — исключение контакта.
+#[tauri::command]
+pub async fn privacy_set_exception(
+    state: State<'_, AppState>,
+    subject_id: String,
+    rule: String,
+    effect: String,
+) -> Result<serde_json::Value, AppError> {
+    let client = state.client();
+    state
+        .http
+        .privacy_set_exception(&client, &subject_id, &rule, &effect)
+        .await
+}
+
+/// `DELETE /api/v1/me/privacy/exceptions/{subject_id}/{rule}`.
+#[tauri::command]
+pub async fn privacy_delete_exception(
+    state: State<'_, AppState>,
+    subject_id: String,
+    rule: String,
+) -> Result<(), AppError> {
+    let client = state.client();
+    state
+        .http
+        .privacy_delete_exception(&client, &subject_id, &rule)
+        .await
+}
+
 /// `GET /api/v1/push/config` — доступность Web Push (контракт §5).
 #[tauri::command]
 pub async fn push_config(state: State<'_, AppState>) -> Result<PushConfig, AppError> {
@@ -494,6 +561,83 @@ pub async fn gif_attachment(
 pub async fn gif_preview(state: State<'_, AppState>, id: String) -> Result<String, AppError> {
     let client = state.client();
     state.http.gif_preview(&client, &id).await
+}
+
+/// M24: личные наборы стикеров.
+#[tauri::command]
+pub async fn sticker_packs(state: State<'_, AppState>) -> Result<Vec<StickerPack>, AppError> {
+    let client = state.client();
+    state.http.sticker_packs(&client).await
+}
+
+/// M24: создать набор.
+#[tauri::command]
+pub async fn sticker_pack_create(
+    state: State<'_, AppState>,
+    title: String,
+) -> Result<StickerPack, AppError> {
+    let title = title.trim();
+    let length = title.chars().count();
+    if !(1..=64).contains(&length) {
+        return Err(AppError::validation("Название набора: от 1 до 64 символов"));
+    }
+    let client = state.client();
+    state.http.sticker_pack_create(&client, title).await
+}
+
+/// M24: переименовать или скрыть набор.
+#[tauri::command]
+pub async fn sticker_pack_update(
+    state: State<'_, AppState>,
+    pack_id: String,
+    title: Option<String>,
+    hidden: Option<bool>,
+) -> Result<StickerPack, AppError> {
+    let title = title.as_deref().map(str::trim);
+    if let Some(title) = title {
+        if !(1..=64).contains(&title.chars().count()) {
+            return Err(AppError::validation("Название набора: от 1 до 64 символов"));
+        }
+    }
+    if title.is_none() && hidden.is_none() {
+        return Err(AppError::validation("Нечего менять"));
+    }
+    let client = state.client();
+    state
+        .http
+        .sticker_pack_update(&client, &pack_id, title, hidden)
+        .await
+}
+
+/// M24: удалить набор вместе со стикерами.
+#[tauri::command]
+pub async fn sticker_pack_delete(
+    state: State<'_, AppState>,
+    pack_id: String,
+) -> Result<(), AppError> {
+    let client = state.client();
+    state.http.sticker_pack_delete(&client, &pack_id).await
+}
+
+/// M24: добавить стикер (blob уже загружен обычным upload).
+#[tauri::command]
+pub async fn sticker_add(
+    state: State<'_, AppState>,
+    pack_id: String,
+    blob_sha: String,
+) -> Result<Sticker, AppError> {
+    let client = state.client();
+    state.http.sticker_add(&client, &pack_id, &blob_sha).await
+}
+
+/// M24: удалить стикер из набора.
+#[tauri::command]
+pub async fn sticker_delete(
+    state: State<'_, AppState>,
+    sticker_id: String,
+) -> Result<(), AppError> {
+    let client = state.client();
+    state.http.sticker_delete(&client, &sticker_id).await
 }
 
 /// Только http/https: javascript:, file: и прочие схемы не открываются.
@@ -923,7 +1067,7 @@ pub async fn message_send(
     payload: Option<serde_json::Value>,
 ) -> Result<Vec<Message>, AppError> {
     let object_kind = match kind.as_deref() {
-        Some("event" | "geo" | "poll" | "contact") => kind.clone(),
+        Some("event" | "geo" | "poll" | "contact" | "sticker") => kind.clone(),
         _ => None,
     };
 
@@ -1029,6 +1173,7 @@ pub async fn message_send(
                     client_id,
                     status: MessageStatus::Failed,
                     sent_at: now,
+                    edited_at: None,
                     delivered_at: None,
                     read_at: None,
                     failed_at: Some(now_ms()),
@@ -1038,10 +1183,12 @@ pub async fn message_send(
                     reply_to: None,
                     forwarded_from: None,
                     forward_batch_id: None,
+                    can_forward: true,
                     sender: None,
                     deleted: false,
                     payload: parsed_payload.clone(),
                     poll: None,
+                    attendance: None,
                     mentions: Vec::new(),
                 }]);
             }
@@ -1055,6 +1202,7 @@ pub async fn message_send(
                 client_id,
                 status: MessageStatus::Sending,
                 sent_at: now,
+                edited_at: None,
                 delivered_at: None,
                 read_at: None,
                 failed_at: None,
@@ -1064,10 +1212,12 @@ pub async fn message_send(
                 reply_to: None,
                 forwarded_from: None,
                 forward_batch_id: None,
+                can_forward: true,
                 sender: None,
                 deleted: false,
                 payload: parsed_payload,
                 poll: None,
+                attendance: None,
                 mentions: Vec::new(),
             }])
         }
@@ -1090,6 +1240,35 @@ pub async fn poll_vote(
 ) -> Result<crate::model::PollState, AppError> {
     let client = state.client();
     state.http().poll_vote(&client, &message_id, &options).await
+}
+
+/// M27: `POST /api/v1/messages/{id}/attend`; кэш обновляется сразу.
+#[tauri::command]
+pub async fn message_attend(
+    state: State<'_, AppState>,
+    message_id: String,
+    status: String,
+) -> Result<Attendance, AppError> {
+    if !matches!(status.as_str(), "going" | "declined" | "none") {
+        return Err(AppError::new(
+            "validation_failed",
+            "status должен быть going, declined или none",
+        ));
+    }
+
+    let client = state.client();
+    let attendance = state
+        .http()
+        .message_attend(&client, &message_id, &status)
+        .await?;
+
+    if let Ok(cache) = state.cache()
+        && let Err(err) = cache.set_attendance(&message_id, &attendance)
+    {
+        log::warn!("cache attendance: {}", err.error.message);
+    }
+
+    Ok(attendance)
 }
 
 /// Отметка прочтения: локально сразу, на сервер — `POST …/read`.
@@ -1142,6 +1321,40 @@ pub async fn message_delete(
     let client = state.client();
     client
         .delete_message(&message_id, &scope)
+        .await
+        .map_err(AppError::from)
+}
+
+/// `PATCH /api/v1/messages/{id}`: автор меняет текст сообщения.
+#[tauri::command]
+pub async fn message_edit(
+    state: State<'_, AppState>,
+    message_id: String,
+    body: String,
+) -> Result<Message, AppError> {
+    if body.trim().is_empty() {
+        return Err(AppError::validation("Введите текст сообщения"));
+    }
+
+    let client = state.client();
+    state
+        .http()
+        .message_edit(&client, &message_id, &body)
+        .await
+        .map_err(AppError::from)
+}
+
+/// `PATCH /api/v1/conversations/{id}/pin`: `null` открепляет сообщение.
+#[tauri::command]
+pub async fn conversation_pin(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    message_id: Option<String>,
+) -> Result<Option<Message>, AppError> {
+    let client = state.client();
+    state
+        .http()
+        .conversation_pin(&client, &conversation_id, message_id.as_deref())
         .await
         .map_err(AppError::from)
 }

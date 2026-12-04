@@ -11,6 +11,7 @@
   import Composer from './Composer.svelte';
   import ForwardDialog from './ForwardDialog.svelte';
   import GroupMembers from './GroupMembers.svelte';
+  import MediaViewer from './MediaViewer.svelte';
   import MessageBubble from './MessageBubble.svelte';
   import MessageMenu from './MessageMenu.svelte';
   import SelectionBar from './SelectionBar.svelte';
@@ -50,11 +51,24 @@
   let scroller = $state<HTMLDivElement | null>(null);
   let focusSignal = $state(0);
   let newCount = $state(0);
+  /** M19: сообщение, перед которым стоит разделитель «Новые сообщения». */
+  let dividerId = $state<string | null>(null);
+  /** Сколько было непрочитано на момент открытия — для fallback-поиска. */
+  let dividerUnread = 0;
+  /** Разделитель ждёт загрузки сообщений, чтобы встать на место. */
+  let dividerPending = false;
+  /** Лента прокручена выше, чем на 300px от низа: видна кнопка «Вниз». */
+  let awayFromBottom = $state(false);
 
   let msgMenu = $state<{ messages: Message[]; x: number; y: number } | null>(null);
   let deleteTarget = $state<{ messages: Message[]; scope: DeleteScope } | null>(null);
   let deleteBusy = $state(false);
   let deleteError = $state('');
+
+  let editTarget = $state<Message | null>(null);
+  let editText = $state('');
+  let editBusy = $state(false);
+  let editError = $state('');
 
   let forward = $state<{ ids: string[] } | null>(null);
   let forwardBusy = $state(false);
@@ -65,6 +79,9 @@
 
   let jumpNotice = $state('');
   let jumpNoticeTimer: number | null = null;
+
+  /** M25: с какого вложения открыт полноэкранный просмотрщик. */
+  let mediaViewer = $state<{ messageId: string; attachmentId: string } | null>(null);
 
   let dropFiles = $state<File[]>([]);
   let dropSignal = $state(0);
@@ -184,10 +201,32 @@
     return result;
   });
 
+  /** M19: число на кнопке «Вниз» — новые в ленте или непрочитанные беседы. */
+  const downBadge = $derived(Math.max(newCount, chats.active?.unread ?? 0));
+
   const selectedMessages = $derived(
     chats.activeMessages.filter((message) => selectedIds.includes(message.id)),
   );
   const canCopySelection = $derived(copyTextOf(selectedMessages).length > 0);
+  /** M28: сервер запретил пересылку хотя бы одного выбранного сообщения. */
+  const canForwardSelection = $derived(
+    selectedMessages.length > 0 &&
+      selectedMessages.every(
+        (message) =>
+          message.canForward !== false &&
+          message.kind !== 'system' &&
+          message.status !== 'failed' &&
+          !message.id.startsWith('pending-'),
+      ),
+  );
+
+  /** M20: в direct закрепляет любой участник, в группе — owner/admin. */
+  const canPinMessages = $derived(
+    chats.active !== null &&
+      (chats.active.kind !== 'group' ||
+        chats.active.role === 'owner' ||
+        chats.active.role === 'admin'),
+  );
 
   function toggleProfile(): void {
     if (chats.profileOpen) chats.closeProfile();
@@ -255,6 +294,77 @@
 
   function closeMessageMenu(): void {
     msgMenu = null;
+  }
+
+  /** M20: диалог редактирования своего текстового сообщения. */
+  function openEdit(message: Message): void {
+    msgMenu = null;
+    editTarget = message;
+    editText = message.text;
+    editError = '';
+  }
+
+  function cancelEdit(): void {
+    if (editBusy) return;
+    editTarget = null;
+    editError = '';
+  }
+
+  async function saveEdit(): Promise<void> {
+    if (!editTarget || editBusy) return;
+    if (!editText.trim()) {
+      editError = 'Введите текст сообщения.';
+      return;
+    }
+    editBusy = true;
+    editError = '';
+    try {
+      await chats.editMessage(editTarget.id, editText);
+      editTarget = null;
+    } catch {
+      editError = 'Не удалось сохранить изменения.';
+    } finally {
+      editBusy = false;
+    }
+  }
+
+  /** M20: подпись закреплённого сообщения в баннере. */
+  function pinnedText(message: Message): string {
+    if (message.deleted) return 'Сообщение удалено';
+    if (message.attachments && message.attachments.length > 0) {
+      return message.text || 'Вложение';
+    }
+    if (message.kind && message.kind !== 'text' && message.kind !== 'system') {
+      return message.excerpt || 'Вложение';
+    }
+    return message.text || message.excerpt || 'Сообщение';
+  }
+
+  function pinnedAuthor(message: Message): string {
+    return message.own ? 'Вы' : (message.sender?.displayName || chats.active?.name || '');
+  }
+
+  /** M20: «Закрепить»/«Открепить» из меню сообщения. */
+  async function togglePin(message: Message): Promise<void> {
+    const conversation = chats.active;
+    if (!conversation) return;
+    msgMenu = null;
+    const pinned = conversation.pinnedMessageId === message.id;
+    try {
+      await chats.pinMessage(conversation.id, pinned ? null : message.id);
+    } catch {
+      showJumpNotice(pinned ? 'Не удалось открепить сообщение' : 'Не удалось закрепить сообщение');
+    }
+  }
+
+  function unpinPinned(): void {
+    const pinned = chats.active?.pinnedMessage;
+    if (pinned) void togglePin(pinned);
+  }
+
+  function jumpToPinned(): void {
+    const pinned = chats.active?.pinnedMessage;
+    if (pinned) void jumpTo(pinned.id);
   }
 
   function replyToMessage(message: Message): void {
@@ -327,6 +437,7 @@
   }
 
   function forwardSelection(): void {
+    if (!canForwardSelection) return;
     openForward(
       selectedMessages
         .filter((message) => !message.id.startsWith('pending-'))
@@ -453,9 +564,51 @@
     return el.scrollHeight - el.scrollTop - el.clientHeight < 80;
   }
 
+  /** Fallback без `first_unread_id` (старый сервер): первые непрочитанные
+   *  сообщения среди загруженной страницы. */
+  function firstUnreadFallback(): string | null {
+    const conversation = chats.active;
+    if (!conversation) return null;
+    const incoming = conversation.messages.filter(
+      (message) => !message.own && message.kind !== 'system' && message.deleted !== true,
+    );
+    if (incoming.length === 0) return null;
+    const index = Math.max(0, incoming.length - Math.max(1, dividerUnread));
+    return incoming[index]?.id ?? null;
+  }
+
+  function hasDividerMessage(): boolean {
+    return Boolean(dividerId) &&
+      chats.activeMessages.some((message) => message.id === dividerId);
+  }
+
+  /** Прокрутить ленту к первому непрочитанному, а не в самый низ. */
+  async function scrollToDivider(): Promise<void> {
+    await tick();
+    const el = scroller;
+    if (!el || !dividerId || chats.highlightId) return;
+    const target = el.querySelector<HTMLElement>(
+      `[data-message-id="${cssEscape(dividerId)}"]`,
+    );
+    if (!target) return;
+    const top =
+      target.getBoundingClientRect().top -
+      el.getBoundingClientRect().top +
+      el.scrollTop -
+      56;
+    el.scrollTo({ top: Math.max(0, top), behavior: 'auto' });
+    pinnedBottom = false;
+    chats.atBottom = false;
+    awayFromBottom = true;
+  }
+
   function scrollToBottom(smooth = false): void {
     newCount = 0;
+    dividerId = null;
+    dividerPending = false;
     pinnedBottom = true;
+    awayFromBottom = false;
+    chats.atBottom = true;
     void tick().then(() => {
       const el = scroller;
       if (!el) return;
@@ -469,8 +622,19 @@
     const el = scroller;
     if (!el) return;
 
-    pinnedBottom = nearBottom();
-    if (pinnedBottom) newCount = 0;
+    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    pinnedBottom = gap < 80;
+    awayFromBottom = gap > 300;
+    chats.atBottom = pinnedBottom;
+
+    if (pinnedBottom) {
+      newCount = 0;
+      // Разделитель живёт до первого прокручивания вниз.
+      dividerId = null;
+      dividerPending = false;
+      const active = chats.active;
+      if (active && active.unread > 0) void chats.markRead(active.id);
+    }
 
     const conversation = chats.active;
     if (!conversation) return;
@@ -508,8 +672,20 @@
     }
   }
 
+  /** M25: просмотрщик сам обрабатывает Esc и стрелки. */
+  function openMedia(message: Message, attachment: Attachment): void {
+    mediaViewer = { messageId: message.id, attachmentId: attachment.id };
+  }
+
+  // Смена беседы закрывает просмотрщик: его список относится к прошлой ленте.
+  $effect(() => {
+    void chats.activeId;
+    mediaViewer = null;
+  });
+
   function onWindowKeydown(event: KeyboardEvent): void {
     if (event.key !== 'Escape') return;
+    if (mediaViewer) return;
     if (deleteTarget) {
       cancelDeleteMessage();
       return;
@@ -584,17 +760,59 @@
       newCount = 0;
       msgMenu = null;
       forward = null;
-      pinnedBottom = true;
       jumpNotice = '';
       chats.clearReply();
       exitSelection();
-      scrollToBottom();
-      void chats.open(conversation.id);
+
+      // M19: снимок до mark_read; DTO даёт точный первый непрочитанный,
+      // загруженная страница — fallback для старого сервера.
+      const snapshot = chats.consumeOpeningUnread();
+      const initialFirst = snapshot.firstId ?? conversation.firstUnreadId;
+      const initialUnread = Math.max(snapshot.unread, conversation.unread);
+      dividerUnread = initialUnread;
+      dividerId = initialFirst;
+      dividerPending = Boolean(initialFirst) || initialUnread > 0;
+
+      if (dividerPending) {
+        pinnedBottom = false;
+        awayFromBottom = true;
+        chats.atBottom = false;
+        void scrollToDivider();
+      } else {
+        pinnedBottom = true;
+        awayFromBottom = false;
+        chats.atBottom = true;
+        scrollToBottom();
+      }
+
+      void chats.open(conversation.id).then(() => {
+        if (chats.activeId !== conversation.id || !dividerPending) return;
+        if (dividerUnread > 0 && !hasDividerMessage()) {
+          dividerId = firstUnreadFallback();
+        }
+        dividerPending = false;
+        if (dividerId) void scrollToDivider();
+      });
       return;
     }
 
     if (id && id !== lastMessageId) {
       lastMessageId = id;
+
+      if (dividerPending) {
+        if (dividerUnread > 0 && !hasDividerMessage()) {
+          dividerId = firstUnreadFallback();
+        }
+        dividerPending = false;
+        if (dividerId) {
+          pinnedBottom = false;
+          chats.atBottom = false;
+          awayFromBottom = true;
+          void scrollToDivider();
+          return;
+        }
+      }
+
       if (last.own || nearBottom()) {
         pinnedBottom = true;
         scrollToBottom();
@@ -720,6 +938,7 @@
       <SelectionBar
         count={selectedMessages.length}
         canCopy={canCopySelection}
+        canForward={canForwardSelection}
         onforward={forwardSelection}
         oncopy={copySelection}
         oncancel={exitSelection}
@@ -727,6 +946,35 @@
     {/if}
 
     <div class="thread">
+      {#if chats.active.pinnedMessage}
+        <div class="pinned-banner">
+          <button
+            type="button"
+            class="pinned-open"
+            title="Перейти к закреплённому сообщению"
+            onclick={jumpToPinned}
+          >
+            <span class="pinned-icon" aria-hidden="true">
+              <Icon name="pin" size={15} />
+            </span>
+            <span class="pinned-body">
+              <span class="pinned-author">{pinnedAuthor(chats.active.pinnedMessage)}</span>
+              <span class="pinned-text">{pinnedText(chats.active.pinnedMessage)}</span>
+            </span>
+          </button>
+          {#if canPinMessages}
+            <button
+              type="button"
+              class="pinned-remove"
+              title="Открепить"
+              aria-label="Открепить сообщение"
+              onclick={unpinPinned}
+            >
+              <Icon name="close" size={14} />
+            </button>
+          {/if}
+        </div>
+      {/if}
       <div
         class="messages scroll-area"
         bind:this={scroller}
@@ -748,6 +996,11 @@
             </div>
           {/if}
           {#each group.items as item, index (item.kind === 'single' ? item.message.id : item.key)}
+            {#if dividerId && firstMessageOf(item).id === dividerId}
+              <div class="unread-divider" role="separator" aria-label="Новые сообщения">
+                <span>Новые сообщения</span>
+              </div>
+            {/if}
             {#if item.kind === 'single'}
               <MessageBubble
                 message={item.message}
@@ -765,6 +1018,7 @@
                 onjump={jumpTo}
                 onretry={retryFailed}
                 ondiscard={discardFailed}
+                onmediaopen={openMedia}
               />
             {:else}
               <MessageBubble
@@ -784,16 +1038,27 @@
                 onjump={jumpTo}
                 onretry={retryFailed}
                 ondiscard={discardFailed}
+                onmediaopen={openMedia}
               />
             {/if}
           {/each}
         {/each}
       </div>
 
-      {#if newCount > 0}
-        <button type="button" class="jump" onclick={() => scrollToBottom(true)}>
-          <Icon name="down" size={14} />
-          {newCount} новых
+      {#if awayFromBottom}
+        <button
+          type="button"
+          class="down"
+          aria-label={downBadge > 0
+            ? `Вниз, непрочитанных: ${downBadge}`
+            : 'Вниз к последним сообщениям'}
+          title="Вниз"
+          onclick={() => scrollToBottom(true)}
+        >
+          <Icon name="down" size={18} />
+          {#if downBadge > 0}
+            <span class="down-badge" aria-hidden="true">{downBadge > 99 ? '99+' : downBadge}</span>
+          {/if}
         </button>
       {/if}
 
@@ -895,6 +1160,10 @@
         onsave={saveToSaved}
         ondelete={askDeleteMessage}
         onselect={startSelection}
+        onedit={openEdit}
+        onpin={(message) => void togglePin(message)}
+        canPin={canPinMessages}
+        pinnedId={chats.active.pinnedMessageId}
       />
     {/if}
 
@@ -955,6 +1224,54 @@
         </div>
       </div>
     {/if}
+
+    {#if editTarget}
+      <div class="overlay">
+        <div
+          class="dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="msg-edit-title"
+          use:focusTrap={cancelEdit}
+        >
+          <h2 id="msg-edit-title">Изменить сообщение</h2>
+          <textarea
+            class="edit-input"
+            bind:value={editText}
+            rows={4}
+            maxlength={4096}
+            data-autofocus
+            onkeydown={(event) => {
+              if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                event.preventDefault();
+                void saveEdit();
+              }
+            }}
+          ></textarea>
+          {#if editError}
+            <p class="dialog-error" role="alert">{editError}</p>
+          {/if}
+          <div class="dialog-actions">
+            <button
+              type="button"
+              class="dialog-btn"
+              disabled={editBusy}
+              onclick={cancelEdit}
+            >
+              Отмена
+            </button>
+            <button
+              type="button"
+              class="dialog-btn primary-solid"
+              disabled={editBusy || !editText.trim()}
+              onclick={() => void saveEdit()}
+            >
+              Сохранить
+            </button>
+          </div>
+        </div>
+      </div>
+    {/if}
   </section>
 {:else}
   <section class="empty">
@@ -969,6 +1286,17 @@
       <p>Выберите диалог в списке.</p>
     {/if}
   </section>
+{/if}
+
+{#if mediaViewer && chats.active}
+  <MediaViewer
+    messages={chats.activeMessages}
+    startMessageId={mediaViewer.messageId}
+    startAttachmentId={mediaViewer.attachmentId}
+    hasolder={chats.active.hasMore}
+    onclose={() => (mediaViewer = null)}
+    onrequestolder={() => chats.loadOlder()}
+  />
 {/if}
 
 <style>
@@ -1096,7 +1424,77 @@
     position: relative;
     display: flex;
     flex: 1;
+    flex-direction: column;
     min-height: 0;
+  }
+
+  .pinned-banner {
+    display: flex;
+    flex: none;
+    align-items: stretch;
+    border-bottom: 1px solid var(--border);
+    background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+  }
+
+  .pinned-open {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    padding: 8px 12px;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+  }
+
+  .pinned-open:hover {
+    background: color-mix(in srgb, var(--accent) 9%, transparent);
+  }
+
+  .pinned-icon {
+    display: flex;
+    flex: none;
+    color: var(--accent);
+  }
+
+  .pinned-body {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .pinned-author {
+    color: var(--accent);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.2;
+  }
+
+  .pinned-text {
+    overflow: hidden;
+    color: var(--text);
+    font-size: 12.5px;
+    line-height: 1.3;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pinned-remove {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+  }
+
+  .pinned-remove:hover {
+    color: var(--text);
   }
 
   .messages {
@@ -1118,26 +1516,74 @@
     font-size: 12px;
   }
 
-  .jump {
+  .unread-divider {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 10px;
+    margin: 8px 2px 4px;
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.2;
+  }
+
+  .unread-divider::before,
+  .unread-divider::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: color-mix(in srgb, var(--accent) 40%, var(--border));
+  }
+
+  .unread-divider span {
+    flex: none;
+  }
+
+  .down {
     position: absolute;
     right: 16px;
     bottom: 12px;
+    z-index: 5;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    height: 30px;
-    padding: 0 12px;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
     border: 1px solid var(--border);
-    border-radius: 999px;
+    border-radius: 50%;
     background: var(--surface-2);
     color: var(--text);
-    font-size: 12px;
-    font-weight: 600;
-    transition: background-color var(--t) var(--ease);
+    box-shadow: var(--shadow-float);
+    transition:
+      background-color var(--t) var(--ease),
+      transform var(--t) var(--ease);
   }
 
-  .jump:hover {
+  .down:hover {
     background: var(--surface);
+  }
+
+  .down:active {
+    transform: translateY(1px);
+  }
+
+  .down-badge {
+    position: absolute;
+    top: -6px;
+    right: -6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--accent-text);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
   }
 
   .jump-notice {
@@ -1438,6 +1884,26 @@
     font-size: 12px;
   }
 
+  .edit-input {
+    width: 100%;
+    min-height: 96px;
+    margin-top: 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-2);
+    color: var(--text);
+    font: inherit;
+    font-size: 13.5px;
+    line-height: 1.45;
+    resize: vertical;
+  }
+
+  .edit-input:focus {
+    border-color: var(--accent);
+    outline: none;
+  }
+
   .dialog-actions {
     display: flex;
     justify-content: flex-end;
@@ -1475,6 +1941,16 @@
     border-color: var(--danger);
   }
 
+  .primary-solid {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--accent-text);
+  }
+
+  .primary-solid:hover {
+    border-color: var(--accent);
+  }
+
   @media (max-width: 720px) {
     .chat-head {
       gap: 4px;
@@ -1490,6 +1966,18 @@
     .messages {
       gap: 4px;
       padding: 10px 8px;
+    }
+
+    .unread-divider {
+      margin: 6px 2px 2px;
+      font-size: 11px;
+    }
+
+    .down {
+      right: 12px;
+      bottom: 10px;
+      width: 38px;
+      height: 38px;
     }
 
     .name {

@@ -426,6 +426,18 @@ async fn handle_frame(ctx: &Ctx<'_>, text: &str) -> Result<Action, End> {
             }
             Ok(Action::None)
         }
+        Some("message.event") => {
+            let id = value.get("id").and_then(Value::as_str);
+            let attendance = value.get("attendance").and_then(|raw| {
+                serde_json::from_value::<crate::model::Attendance>(raw.clone()).ok()
+            });
+            if let (Some(id), Some(attendance)) = (id, attendance)
+                && let Err(err) = ctx.cache.set_attendance(id, &attendance)
+            {
+                log::warn!("cache attendance: {err:?}");
+            }
+            Ok(Action::None)
+        }
         Some("message.delivered") => {
             let conversation_id = value.get("conversation_id").and_then(Value::as_str);
             let ids: Vec<String> = value

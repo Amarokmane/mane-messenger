@@ -64,18 +64,30 @@ const MAX_NAME: usize = 255;
 const HEADER_BYTES: usize = 4096;
 
 /// Допустимые MIME-типы.
-const ALLOWED_MIME: [&str; 10] = [
+const ALLOWED_MIME: [&str; 17] = [
     "image/jpeg",
     "image/png",
     "image/webp",
     "image/gif",
     "video/mp4",
     "video/webm",
+    "audio/webm",
+    "audio/ogg",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/wav",
+    "audio/aac",
+    "audio/flac",
     "application/pdf",
     "text/plain",
     "application/zip",
     "application/octet-stream",
 ];
+
+/// Голосовое: предел длительности 5 минут.
+const MAX_AUDIO_DURATION_MS: i64 = 300_000;
+/// Сколько сэмплов волны принимаем.
+const MAX_WAVEFORM_POINTS: usize = 80;
 
 /// Каталоги хранения рядом с файлом базы.
 #[derive(Debug, Clone)]
@@ -181,6 +193,14 @@ struct CreateUploadResponse {
     chunk_size: u64,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct CompleteUploadRequest {
+    #[serde(default)]
+    duration_ms: Option<i64>,
+    #[serde(default)]
+    waveform: Option<Vec<i64>>,
+}
+
 #[derive(Debug, FromRow)]
 struct UploadRow {
     size: i64,
@@ -201,6 +221,7 @@ struct AttachmentRow {
     width: Option<i64>,
     height: Option<i64>,
     duration_ms: Option<i64>,
+    waveform: Option<String>,
 }
 
 impl AttachmentRow {
@@ -214,6 +235,9 @@ impl AttachmentRow {
             width: self.width,
             height: self.height,
             duration_ms: self.duration_ms,
+            waveform: self
+                .waveform
+                .and_then(|raw| serde_json::from_str::<Vec<i64>>(&raw).ok()),
             blob_sha: self.blob_sha,
         }
     }
@@ -230,6 +254,8 @@ pub(crate) struct AttachmentData {
     pub(crate) width: Option<i64>,
     pub(crate) height: Option<i64>,
     pub(crate) duration_ms: Option<i64>,
+    /// M21: сэмплы громкости 0–100 для голосового.
+    pub(crate) waveform: Option<Vec<i64>>,
     pub(crate) blob_sha: String,
 }
 
@@ -244,6 +270,8 @@ pub(crate) struct Attachment {
     width: Option<i64>,
     height: Option<i64>,
     duration_ms: Option<i64>,
+    /// M21: массив громкости 0–100; `null` у не-аудио и старых вложений.
+    waveform: Option<Vec<i64>>,
     blob_sha: String,
     thumb: Option<String>,
     expired: bool,
@@ -270,6 +298,7 @@ impl Attachment {
             width: data.width,
             height: data.height,
             duration_ms: data.duration_ms,
+            waveform: data.waveform,
             blob_sha: data.blob_sha,
             thumb,
             expired,
@@ -282,6 +311,15 @@ impl Attachment {
 
     pub(crate) fn kind(&self) -> &str {
         &self.kind
+    }
+
+    /// M24: блоб, размеры для payload стикера.
+    pub(crate) fn blob_sha(&self) -> &str {
+        &self.blob_sha
+    }
+
+    pub(crate) fn dimensions(&self) -> (Option<i64>, Option<i64>) {
+        (self.width, self.height)
     }
 }
 
@@ -416,8 +454,16 @@ async fn complete_upload(
     State(state): State<AppState>,
     auth: AuthUser,
     UrlPath(upload_id): UrlPath<String>,
+    body: Bytes,
 ) -> Result<Response, AppError> {
     let rid = &auth.request_id;
+
+    // Тело необязательно: старый клиент шлёт пустой POST без метаданных.
+    let request: CompleteUploadRequest = if body.is_empty() {
+        CompleteUploadRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|_| AppError::validation_failed(rid.clone()))?
+    };
 
     let upload: Option<UploadRow> =
         sqlx::query_as("SELECT size, mime, name FROM uploads WHERE id = ? AND user_id = ?")
@@ -478,6 +524,12 @@ async fn complete_upload(
     .map_err(|err| db_error(err, rid))?;
 
     let kind = kind_for_mime(&upload.mime);
+    let (duration_ms, waveform) = audio_metadata(kind, request.duration_ms, request.waveform, rid)?;
+    let waveform_json = waveform
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| AppError::validation_failed(rid.clone()))?;
     let mut width = None;
     let mut height = None;
 
@@ -574,8 +626,8 @@ async fn complete_upload(
     let attachment_id = Ulid::new().to_string();
     sqlx::query(
         "INSERT INTO attachments \
-         (id, message_id, owner_id, blob_sha, name, mime, size, kind, width, height, duration_ms, created_at) \
-         VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+         (id, message_id, owner_id, blob_sha, name, mime, size, kind, width, height, duration_ms, waveform, created_at) \
+         VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&attachment_id)
     .bind(&auth.user.id)
@@ -586,6 +638,8 @@ async fn complete_upload(
     .bind(kind)
     .bind(width)
     .bind(height)
+    .bind(duration_ms)
+    .bind(waveform_json.as_deref())
     .bind(now)
     .execute(&state.pool)
     .await
@@ -613,7 +667,8 @@ async fn complete_upload(
             kind: kind.to_string(),
             width,
             height,
-            duration_ms: None,
+            duration_ms,
+            waveform,
             blob_sha: sha,
         },
         true,
@@ -657,7 +712,7 @@ async fn get_attachment(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let rid = &auth.request_id;
     let row: Option<AttachmentRow> = sqlx::query_as(
-        "SELECT id, message_id, owner_id, blob_sha, name, mime, size, kind, width, height, duration_ms \
+        "SELECT id, message_id, owner_id, blob_sha, name, mime, size, kind, width, height, duration_ms, waveform \
          FROM attachments WHERE id = ?",
     )
     .bind(&id)
@@ -1009,9 +1064,32 @@ fn kind_for_mime(mime: &str) -> &'static str {
         "image"
     } else if mime.starts_with("video/") {
         "video"
+    } else if mime.starts_with("audio/") {
+        "audio"
     } else {
         "file"
     }
+}
+
+/// M21: метаданные голосового. Для не-аудио параметры игнорируются.
+fn audio_metadata(
+    kind: &str,
+    duration_ms: Option<i64>,
+    waveform: Option<Vec<i64>>,
+    request_id: &RequestId,
+) -> Result<(Option<i64>, Option<Vec<i64>>), AppError> {
+    if kind != "audio" {
+        return Ok((None, None));
+    }
+    if duration_ms.is_some_and(|value| !(0..=MAX_AUDIO_DURATION_MS).contains(&value)) {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+    if waveform.as_ref().is_some_and(|points| {
+        points.len() > MAX_WAVEFORM_POINTS || points.iter().any(|point| !(0..=100).contains(point))
+    }) {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+    Ok((duration_ms, waveform))
 }
 
 /// Проверка сигнатуры по первым байтам файла.
@@ -1023,6 +1101,16 @@ fn signature_matches(mime: &str, head: &[u8]) -> bool {
         "image/gif" => head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a"),
         "video/mp4" => head.len() >= 8 && &head[4..8] == b"ftyp",
         "video/webm" => head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
+        "audio/webm" => head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
+        "audio/ogg" => head.starts_with(b"OggS"),
+        "audio/mpeg" => {
+            head.starts_with(b"ID3")
+                || (head.len() >= 2 && head[0] == 0xFF && head[1] & 0xE0 == 0xE0)
+        }
+        "audio/mp4" => head.len() >= 8 && &head[4..8] == b"ftyp",
+        "audio/wav" => head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WAVE",
+        "audio/aac" => head.len() >= 2 && head[0] == 0xFF && head[1] & 0xF0 == 0xF0,
+        "audio/flac" => head.starts_with(b"fLaC"),
         "application/pdf" => head.starts_with(b"%PDF-"),
         "application/zip" => {
             head.starts_with(b"PK\x03\x04")
@@ -1301,6 +1389,25 @@ async fn cleanup_once(pool: &SqlitePool, storage: &Storage) -> Result<(usize, us
         }
 
         for sha in expired {
+            // M24: блоб, на который ссылается стикер, — часть личного
+            // хранилища пользователя. TTL его не трогает: файл и превью
+            // остаются, пока стикер существует.
+            let sticker_ref: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM stickers WHERE blob_sha = ?")
+                    .bind(&sha)
+                    .fetch_one(pool)
+                    .await?;
+            if sticker_ref > 0 {
+                sqlx::query(
+                    "UPDATE blobs SET last_access_at = ?, expires_at = NULL WHERE sha256 = ?",
+                )
+                .bind(now)
+                .bind(&sha)
+                .execute(pool)
+                .await?;
+                continue;
+            }
+
             let mut removed = false;
             if tokio::fs::remove_file(storage.blob_path(&sha))
                 .await

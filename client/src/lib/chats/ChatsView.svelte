@@ -19,15 +19,18 @@
 <svelte:window onkeydown={onKeydown} />
 
 <div class="chats">
-  {#if layout.compact}
+  {#if layout.isMobile}
     {#if chats.mobileOpen}
-      <ChatView />
+      <div class="chat-pane">
+        <ChatView />
+      </div>
     {:else}
       <ChatList />
     {/if}
   {:else}
-    <ChatList />
-    <ChatView />
+    <div class="chat-pane">
+      <ChatView />
+    </div>
   {/if}
 </div>
 
@@ -39,6 +42,13 @@
 
 <style>
   .chats {
+    display: flex;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .chat-pane {
     display: flex;
     flex: 1;
     min-width: 0;

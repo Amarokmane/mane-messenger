@@ -29,9 +29,9 @@ use crate::{
     auth, backgrounds, chat,
     config::Config,
     error::{AppError, RequestId},
-    files, gifs, invites, links, push,
+    events, files, gifs, invites, links, privacy, push,
     ratelimit::RateLimiter,
-    users,
+    stickers, users,
     ws::{self, Hub},
 };
 
@@ -210,6 +210,7 @@ pub async fn router(pool: SqlitePool, config: Config) -> Result<Router, std::io:
         .await
         .map_err(std::io::Error::other)?;
     spawn_metrics_collector(state.clone());
+    crate::events::spawn_reminders(state.clone());
     Ok(router_with_state(state))
 }
 
@@ -259,12 +260,15 @@ fn router_with_state(state: AppState) -> Router {
         .route("/api/v1/auth/sessions", get(auth::sessions))
         .route("/api/v1/auth/sessions/{id}", delete(auth::delete_session))
         .merge(chat::routes())
+        .merge(events::routes())
         .merge(invites::routes())
+        .merge(privacy::routes())
         .merge(users::routes())
         .merge(backgrounds::routes())
         .merge(gifs::routes())
         .merge(links::routes())
         .merge(push::routes())
+        .merge(stickers::routes())
         .merge(admin::routes())
         .merge(ws::routes())
         .layer(middleware::from_fn_with_state(

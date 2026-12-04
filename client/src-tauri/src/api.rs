@@ -20,9 +20,9 @@ use serde_json::{Value, json};
 
 use crate::auth::AppError;
 use crate::model::{
-    Attachment, ContactCode, Conversation, ConversationKind, CreatedInvite, GroupMember,
-    InviteInfo, Items, Message, MessagePage, PollState, PublicUserEnvelope, SearchPage, Session,
-    UserPublic,
+    Attachment, Attendance, ContactCode, Conversation, ConversationKind, CreatedInvite,
+    GroupMember, InviteInfo, Items, Message, MessagePage, PollState, PublicUserEnvelope,
+    SearchPage, Session, Sticker, StickerPack, UserPublic,
 };
 
 /// Таймаут одного запроса: UI не должен ждать дольше.
@@ -223,6 +223,26 @@ impl Http {
         Ok(())
     }
 
+    async fn patch_json<T: DeserializeOwned>(
+        &self,
+        client: &Client,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<T, AppError> {
+        let value = self.send(client, Method::PATCH, path, &[], body).await?;
+        decode_value(value)
+    }
+
+    async fn put_json<T: DeserializeOwned>(
+        &self,
+        client: &Client,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<T, AppError> {
+        let value = self.send(client, Method::PUT, path, &[], body).await?;
+        decode_value(value)
+    }
+
     async fn delete_empty(&self, client: &Client, path: &str) -> Result<(), AppError> {
         self.send(client, Method::DELETE, path, &[], None).await?;
         Ok(())
@@ -399,15 +419,10 @@ impl Http {
 
         let path = format!("/api/v1/conversations/{}", encode_segment(conversation_id));
         let envelope: ConversationEnvelope = self.get_json(client, &path, &[]).await?;
-        let mut conversation = envelope.conversation;
-        if let Some(peer) = conversation.peer.as_mut() {
-            peer.avatar_url = absolute_avatar(client.base_url(), peer.avatar_url.take());
-        }
-        if conversation.kind == ConversationKind::Group {
-            conversation.avatar_url =
-                absolute_avatar(client.base_url(), conversation.avatar_url.take());
-        }
-        Ok(conversation)
+        Ok(absolute_conversation(
+            client.base_url(),
+            envelope.conversation,
+        ))
     }
 
     /// `PATCH /api/v1/conversations/{id}/mute`, затем свежая беседа.
@@ -639,6 +654,56 @@ impl Http {
         envelope.into_messages()
     }
 
+    /// `PATCH /api/v1/messages/{id}` (M20).
+    pub async fn message_edit(
+        &self,
+        client: &Client,
+        message_id: &str,
+        body: &str,
+    ) -> Result<Message, AppError> {
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            message: Message,
+        }
+
+        let path = format!("/api/v1/messages/{}", encode_segment(message_id));
+        let mut envelope: Envelope = self
+            .patch_json(client, &path, Some(json!({ "body": body })))
+            .await?;
+        if let Some(sender) = envelope.message.sender.as_mut() {
+            sender.avatar_url = absolute_avatar(client.base_url(), sender.avatar_url.take());
+        }
+        Ok(envelope.message)
+    }
+
+    /// `PATCH /api/v1/conversations/{id}/pin` (M20): `None` открепляет.
+    pub async fn conversation_pin(
+        &self,
+        client: &Client,
+        conversation_id: &str,
+        message_id: Option<&str>,
+    ) -> Result<Option<Message>, AppError> {
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            #[serde(default)]
+            pinned_message: Option<Message>,
+        }
+
+        let path = format!(
+            "/api/v1/conversations/{}/pin",
+            encode_segment(conversation_id)
+        );
+        let mut envelope: Envelope = self
+            .patch_json(client, &path, Some(json!({ "message_id": message_id })))
+            .await?;
+        if let Some(message) = envelope.pinned_message.as_mut() {
+            if let Some(sender) = message.sender.as_mut() {
+                sender.avatar_url = absolute_avatar(client.base_url(), sender.avatar_url.take());
+            }
+        }
+        Ok(envelope.pinned_message)
+    }
+
     /// `POST /api/v1/messages/{id}/vote`: голос за индексы вариантов.
     pub async fn poll_vote(
         &self,
@@ -654,6 +719,23 @@ impl Http {
         }
         let response: VoteResponse = self.post_json(client, &path, Some(body)).await?;
         Ok(response.poll)
+    }
+
+    /// M27: `POST /api/v1/messages/{id}/attend`.
+    pub async fn message_attend(
+        &self,
+        client: &Client,
+        message_id: &str,
+        status: &str,
+    ) -> Result<Attendance, AppError> {
+        let path = format!("/api/v1/messages/{}/attend", encode_segment(message_id));
+        let body = json!({ "status": status });
+        #[derive(Deserialize)]
+        struct AttendResponse {
+            attendance: Attendance,
+        }
+        let response: AttendResponse = self.post_json(client, &path, Some(body)).await?;
+        Ok(response.attendance)
     }
 
     pub async fn conversation_read(
@@ -856,6 +938,50 @@ impl Http {
         Ok(format!("data:{content_type};base64,{encoded}"))
     }
 
+    // --- Конфиденциальность (контракт §5 «Конфиденциальность») --------------
+
+    pub async fn privacy_get(&self, client: &Client) -> Result<Value, AppError> {
+        self.get_json(client, "/api/v1/me/privacy", &[]).await
+    }
+
+    pub async fn privacy_update(&self, client: &Client, rules: Value) -> Result<Value, AppError> {
+        self.patch_json(client, "/api/v1/me/privacy", Some(json!({ "rules": rules })))
+            .await
+    }
+
+    pub async fn privacy_set_exception(
+        &self,
+        client: &Client,
+        subject_id: &str,
+        rule: &str,
+        effect: &str,
+    ) -> Result<Value, AppError> {
+        let path = format!(
+            "/api/v1/me/privacy/exceptions/{}",
+            encode_segment(subject_id)
+        );
+        self.put_json(
+            client,
+            &path,
+            Some(json!({ "rule": rule, "effect": effect })),
+        )
+        .await
+    }
+
+    pub async fn privacy_delete_exception(
+        &self,
+        client: &Client,
+        subject_id: &str,
+        rule: &str,
+    ) -> Result<(), AppError> {
+        let path = format!(
+            "/api/v1/me/privacy/exceptions/{}/{}",
+            encode_segment(subject_id),
+            encode_segment(rule)
+        );
+        self.delete_empty(client, &path).await
+    }
+
     // --- Web Push (контракт §5 «Web Push») ---------------------------------
 
     pub async fn push_config(&self, client: &Client) -> Result<PushConfig, AppError> {
@@ -933,6 +1059,103 @@ impl Http {
             .await?;
         let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
         Ok(format!("data:{content_type};base64,{encoded}"))
+    }
+
+    // --- стикеры (M24) ------------------------------------------------------
+
+    /// `GET /api/v1/sticker-packs` → личные наборы пользователя.
+    pub async fn sticker_packs(&self, client: &Client) -> Result<Vec<StickerPack>, AppError> {
+        let page: Items<StickerPack> = self
+            .get_json(client, "/api/v1/sticker-packs", &[])
+            .await?;
+        Ok(page.items)
+    }
+
+    /// `POST /api/v1/sticker-packs` `{title}`.
+    pub async fn sticker_pack_create(
+        &self,
+        client: &Client,
+        title: &str,
+    ) -> Result<StickerPack, AppError> {
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            pack: StickerPack,
+        }
+
+        let envelope: Envelope = self
+            .post_json(
+                client,
+                "/api/v1/sticker-packs",
+                Some(json!({ "title": title })),
+            )
+            .await?;
+        Ok(envelope.pack)
+    }
+
+    /// `PATCH /api/v1/sticker-packs/{id}`: `None` — поле не меняется.
+    pub async fn sticker_pack_update(
+        &self,
+        client: &Client,
+        pack_id: &str,
+        title: Option<&str>,
+        hidden: Option<bool>,
+    ) -> Result<StickerPack, AppError> {
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            pack: StickerPack,
+        }
+
+        let mut body = serde_json::Map::new();
+        if let Some(title) = title {
+            body.insert("title".to_string(), json!(title));
+        }
+        if let Some(hidden) = hidden {
+            body.insert("hidden".to_string(), json!(hidden));
+        }
+
+        let path = format!("/api/v1/sticker-packs/{}", encode_segment(pack_id));
+        let envelope: Envelope = self
+            .patch_json(client, &path, Some(Value::Object(body)))
+            .await?;
+        Ok(envelope.pack)
+    }
+
+    /// `DELETE /api/v1/sticker-packs/{id}`.
+    pub async fn sticker_pack_delete(
+        &self,
+        client: &Client,
+        pack_id: &str,
+    ) -> Result<(), AppError> {
+        let path = format!("/api/v1/sticker-packs/{}", encode_segment(pack_id));
+        self.delete_empty(client, &path).await
+    }
+
+    /// `POST /api/v1/sticker-packs/{id}/stickers` `{blob_sha}`.
+    pub async fn sticker_add(
+        &self,
+        client: &Client,
+        pack_id: &str,
+        blob_sha: &str,
+    ) -> Result<Sticker, AppError> {
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            sticker: Sticker,
+        }
+
+        let path = format!(
+            "/api/v1/sticker-packs/{}/stickers",
+            encode_segment(pack_id)
+        );
+        let envelope: Envelope = self
+            .post_json(client, &path, Some(json!({ "blob_sha": blob_sha })))
+            .await?;
+        Ok(envelope.sticker)
+    }
+
+    /// `DELETE /api/v1/stickers/{id}`.
+    pub async fn sticker_delete(&self, client: &Client, sticker_id: &str) -> Result<(), AppError> {
+        let path = format!("/api/v1/stickers/{}", encode_segment(sticker_id));
+        self.delete_empty(client, &path).await
     }
 
     // --- превью ссылок (контракт §5 «Превью ссылок») ------------------------
@@ -1128,6 +1351,11 @@ fn absolute_conversation(base: &str, mut conversation: Conversation) -> Conversa
     if conversation.kind == ConversationKind::Group {
         conversation.avatar_url = absolute_avatar(base, conversation.avatar_url.take());
     }
+    if let Some(pinned) = conversation.pinned_message.as_mut() {
+        if let Some(sender) = pinned.sender.as_mut() {
+            sender.avatar_url = absolute_avatar(base, sender.avatar_url.take());
+        }
+    }
     conversation
 }
 
@@ -1138,12 +1366,13 @@ fn decode_value<T: DeserializeOwned>(value: Value) -> Result<T, AppError> {
 
 fn decode_error(status: StatusCode, bytes: &[u8]) -> AppError {
     if let Ok(envelope) = serde_json::from_slice::<mm_api::ErrorEnvelope>(bytes) {
-        return AppError::api(
-            envelope.error.code,
-            envelope.error.message,
-            envelope.error.request_id,
-        )
-        .with_status(status.as_u16());
+        let message = if envelope.error.code == "forward_denied" {
+            "Автор сообщения запретил пересылку".to_string()
+        } else {
+            envelope.error.message
+        };
+        return AppError::api(envelope.error.code, message, envelope.error.request_id)
+            .with_status(status.as_u16());
     }
 
     let code = match status.as_u16() {

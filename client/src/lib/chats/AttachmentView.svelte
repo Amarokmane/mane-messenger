@@ -5,6 +5,7 @@
   import AttachmentProgress from './AttachmentProgress.svelte';
   import FileCard from './FileCard.svelte';
   import ImageViewer from './ImageViewer.svelte';
+  import VoiceMessage from './VoiceMessage.svelte';
   import { downloadProgress, initTransfers, ratio } from './attachment-progress.svelte';
   import {
     ensureCached,
@@ -16,7 +17,14 @@
   } from './attachments';
   import { cachedGifUrl } from './media-cache';
 
-  let { attachment }: { attachment: Attachment } = $props();
+  let {
+    attachment,
+    onopen,
+  }: {
+    attachment: Attachment;
+    /** M25: открыть полноэкранный просмотрщик. Без колбэка — встроенный просмотр. */
+    onopen?: (attachment: Attachment) => void;
+  } = $props();
 
   /** В браузере локального кэша нет: истёкший файл только помечается. */
   const desktop = hasTauriBridge();
@@ -98,6 +106,12 @@
   }
 
   async function openViewer(): Promise<void> {
+    // Протухший GIF остаётся только в локальном кэше и в список медиа не входит.
+    if (onopen && !attachment.expired) {
+      onopen(attachment);
+      return;
+    }
+
     viewer = true;
     if (original) return;
 
@@ -180,11 +194,28 @@
       {/if}
     </div>
   {/if}
+{:else if attachment.kind === 'audio'}
+  <VoiceMessage {attachment} />
 {:else if attachment.kind === 'video'}
   {#if original}
     <div class="video-wrap">
       <!-- svelte-ignore a11y_media_has_caption -->
-      <video class="media video" src={original} controls preload="metadata"></video>
+      <video
+        class="media video"
+        src={original}
+        controls
+        preload="metadata"
+        ondblclick={openViewer}
+      ></video>
+      <button
+        type="button"
+        class="expand"
+        title="Открыть видео"
+        aria-label="Открыть видео на весь экран"
+        onclick={openViewer}
+      >
+        <AttachmentGlyph name="open" size={15} />
+      </button>
       {#if progress}
         <span class="bar"><AttachmentProgress value={bar} label="Загрузка видео" /></span>
       {/if}
@@ -243,6 +274,41 @@
     position: relative;
     width: 280px;
     max-width: 100%;
+  }
+
+  .expand {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border: 0;
+    border-radius: 8px;
+    background: rgba(8, 9, 12, 0.62);
+    color: #fff;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 120ms ease;
+  }
+
+  .video-wrap:hover .expand,
+  .expand:focus-visible {
+    opacity: 1;
+  }
+
+  .expand:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  /* На тач-устройствах наведения нет: кнопка видна всегда. */
+  @media (hover: none) {
+    .expand {
+      opacity: 1;
+    }
   }
 
   .video {

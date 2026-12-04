@@ -99,6 +99,8 @@ async fn upload_stream<R: Read + Send>(
     size: u64,
     mime: &str,
     name: &str,
+    duration_ms: Option<i64>,
+    waveform: Option<&[i64]>,
 ) -> Result<Attachment, AppError> {
     let ticket = client
         .upload_begin(size as i64, mime, name)
@@ -132,7 +134,10 @@ async fn upload_stream<R: Read + Send>(
         );
     }
 
-    match client.upload_complete(&ticket.upload_id).await {
+    match client
+        .upload_complete(&ticket.upload_id, duration_ms, waveform)
+        .await
+    {
         Ok(attachment) => Ok(attachment),
         Err(err) => {
             let _ = client.upload_cancel(&ticket.upload_id).await;
@@ -149,6 +154,8 @@ pub async fn attachment_upload(
     path: String,
     name: String,
     mime: String,
+    duration_ms: Option<i64>,
+    waveform: Option<Vec<i64>>,
 ) -> Result<model::Attachment, AppError> {
     // Только файлы из нативного drag&drop: UI не может подсунуть любой путь.
     let canonical = std::fs::canonicalize(&path)
@@ -188,7 +195,17 @@ pub async fn attachment_upload(
         .map_err(|err| AppError::validation(format!("Не удалось открыть файл: {err}")))?;
 
     let client = state.client();
-    let attachment = upload_stream(&app, &client, file, size, &mime, &name).await?;
+    let attachment = upload_stream(
+        &app,
+        &client,
+        file,
+        size,
+        &mime,
+        &name,
+        duration_ms,
+        waveform.as_deref(),
+    )
+    .await?;
 
     // Повторно тот же путь без нового drop уже не разрешён.
     state.forget_dropped_path(&canonical);
@@ -206,6 +223,8 @@ pub async fn attachment_upload_bytes(
     name: String,
     mime: String,
     base64: String,
+    duration_ms: Option<i64>,
+    waveform: Option<Vec<i64>>,
 ) -> Result<model::Attachment, AppError> {
     use base64::Engine as _;
 
@@ -222,7 +241,17 @@ pub async fn attachment_upload_bytes(
 
     let size = bytes.len() as u64;
     let client = state.client();
-    let attachment = upload_stream(&app, &client, Cursor::new(bytes), size, &mime, &name).await?;
+    let attachment = upload_stream(
+        &app,
+        &client,
+        Cursor::new(bytes),
+        size,
+        &mime,
+        &name,
+        duration_ms,
+        waveform.as_deref(),
+    )
+    .await?;
     Ok(attachment.into())
 }
 

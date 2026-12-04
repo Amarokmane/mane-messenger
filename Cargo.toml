@@ -4,7 +4,7 @@ members = ["server", "crates/mm-api", "crates/mm-cli"]
 exclude = ["client/src-tauri"]
 
 [workspace.package]
-version = "1.0.18"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.82"
 
@@ -25,3 +25,9 @@ sha2 = "0.10"
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 time = { version = "0.3", features = ["formatting"] }
+
+# Экономия диска: инкрементальные артефакты и полный debug-инфо
+# занимали десятки гигабайт. Для разработки достаточно line-tables.
+[profile.dev]
+incremental = false
+debug = 1

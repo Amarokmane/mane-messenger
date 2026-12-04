@@ -2,12 +2,15 @@
   let {
     count,
     canCopy,
+    canForward,
     onforward,
     oncopy,
     oncancel,
   }: {
     count: number;
     canCopy: boolean;
+    /** M28: все выбранные сообщения разрешено пересылать. */
+    canForward: boolean;
     onforward: () => void;
     oncopy: () => void;
     oncancel: () => void;
@@ -20,7 +23,8 @@
     <button
       type="button"
       class="action"
-      disabled={count === 0}
+      disabled={count === 0 || !canForward}
+      title={canForward ? undefined : 'Автор запретил пересылку этих сообщений'}
       onclick={onforward}
     >
       Переслать

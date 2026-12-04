@@ -119,11 +119,29 @@ impl AppError {
         )
     }
 
+    pub fn forward_denied(request_id: RequestId) -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "forward_denied",
+            "forwarding these messages is not allowed",
+            request_id,
+        )
+    }
+
     pub fn limit_out_of_range(request_id: RequestId) -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,
             "limit_out_of_range",
             "limit out of range",
+            request_id,
+        )
+    }
+
+    pub fn sticker_duplicate(request_id: RequestId) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "sticker_duplicate",
+            "sticker already in pack",
             request_id,
         )
     }

@@ -14,6 +14,7 @@ import {
 } from './chats/attachments';
 import type { ReplyView } from './chats/message-meta';
 import { connection } from './connection.svelte';
+import { eventReminders } from './event-reminders';
 import { toAppError } from './ipc';
 import { layout } from './layout.svelte';
 import { focusState } from './focus.svelte';
@@ -23,6 +24,8 @@ import { transport, type DeleteScope } from './transport';
 import type {
   AppErrorBody,
   Attachment,
+  AttendanceState,
+  AttendanceStatus,
   Conversation,
   GroupMember,
   Message,
@@ -31,6 +34,8 @@ import type {
   ObjectKind,
   ObjectPayload,
   PollState,
+  Sticker,
+  StickerRef,
   User,
   UserFolder,
 } from './types';
@@ -132,7 +137,9 @@ function kindOfMessage(kind: string | undefined): MessageKind {
     case 'contact':
     case 'image':
     case 'video':
+    case 'audio':
     case 'file':
+    case 'sticker':
       return kind;
     case 'text':
     case undefined:
@@ -155,6 +162,30 @@ function objectPayloadOf(
   return payload as ObjectPayload;
 }
 
+/** M24: `payload.sticker` приходит в snake_case; null у остальных типов. */
+function stickerRefOf(payload: unknown): StickerRef | null {
+  if (!payload || typeof payload !== 'object' || !('sticker' in payload)) return null;
+  const raw = (payload as { sticker?: unknown }).sticker;
+  if (!raw || typeof raw !== 'object') return null;
+  const value = raw as {
+    id?: unknown;
+    blob_sha?: unknown;
+    url?: unknown;
+    width?: unknown;
+    height?: unknown;
+  };
+  if (typeof value.id !== 'string' || typeof value.blob_sha !== 'string') return null;
+  const width = typeof value.width === 'number' ? value.width : null;
+  const height = typeof value.height === 'number' ? value.height : null;
+  return {
+    id: value.id,
+    blobSha: value.blob_sha,
+    url: typeof value.url === 'string' ? value.url : '',
+    width,
+    height,
+  };
+}
+
 function toMessage(message: MessageDto, myId: string): Message {
   const deleted = message.deleted === true || message.deleted_at != null;
   const attachments = deleted ? [] : attachmentsOf(message);
@@ -164,10 +195,13 @@ function toMessage(message: MessageDto, myId: string): Message {
     id: message.id,
     text: deleted ? '' : (message.body ?? ''),
     sentAt: timestampOf(message),
+    editedAt: message.edited_at ?? null,
     own: message.sender_id === myId,
     kind,
     payload: deleted ? null : objectPayloadOf(kind, message.payload),
+    sticker: deleted ? null : stickerRefOf(message.payload),
     poll: deleted ? null : (message.poll ?? null),
+    attendance: deleted ? null : (message.attendance ?? null),
     excerpt: message.excerpt,
     sender: message.sender
       ? {
@@ -204,6 +238,7 @@ function toMessage(message: MessageDto, myId: string): Message {
         }
       : null,
     forwardBatchId: message.forward_batch_id ?? null,
+    canForward: message.can_forward ?? true,
     mentions: Array.isArray(message.mentions) ? message.mentions : [],
   } as Message;
 }
@@ -216,6 +251,7 @@ function attachmentPreview(attachments: Attachment[]): string {
     if (attachment.expired) return 'Файл больше не хранится';
     if (attachment.kind === 'image') return 'Фото';
     if (attachment.kind === 'video') return 'Видео';
+    if (attachment.kind === 'audio') return 'Голосовое сообщение';
     return 'Файл';
   }
   return attachmentsLabel(attachments);
@@ -227,7 +263,7 @@ function previewOf(message: MessageDto, group = false, myId = ''): string {
   // Неизвестный тип не должен показывать сырой JSON в списке и уведомлении.
   if (
     message.kind &&
-    !['text', 'system', 'image', 'video', 'file', 'event', 'geo', 'poll', 'contact'].includes(
+    !['text', 'system', 'image', 'video', 'file', 'event', 'geo', 'poll', 'contact', 'sticker'].includes(
       message.kind,
     )
   ) {
@@ -317,6 +353,12 @@ function mergeMessages(existing: Message[], incoming: Message[]): Message[] {
     // Существующая запись главнее по тексту/локальному состоянию, но статус
     // не откатываем, а удаление и очистку вложений применяем из любого источника.
     const merged: Message = { ...previous, ...message };
+    // M20: более свежая правка (в т.ч. с другого устройства) заменяет текст.
+    if ((message.editedAt ?? 0) > (previous.editedAt ?? 0)) {
+      merged.text = message.text;
+      merged.editedAt = message.editedAt;
+      merged.excerpt = message.excerpt;
+    }
     const previousRank = STATUS_RANK[previous.status ?? 'sent'];
     const incomingRank = STATUS_RANK[merged.status ?? 'sent'];
     if (previousRank > incomingRank) merged.status = previous.status;
@@ -368,6 +410,11 @@ function toConversation(dto: ConversationDto, myId: string): Conversation {
     initials: initialsOf(name),
     preview: last ? previewOf(last, group, myId) : '',
     unread: saved ? 0 : dto.unread,
+    pinnedMessageId: dto.pinned_message_id ?? null,
+    pinnedMessage: dto.pinned_message
+      ? toMessage(dto.pinned_message, myId)
+      : null,
+    firstUnreadId: saved ? null : (dto.first_unread_id ?? null),
     muted: dto.muted === true,
     saved,
     online: saved ? false : group ? false : peer?.online === true,
@@ -430,6 +477,11 @@ class ChatsStore {
   replyTo = $state<{ conversationId: string; message: Message } | null>(null);
   loading = $state(false);
   error = $state<AppErrorBody | null>(null);
+  /** M19: лента прижата к низу — новые сообщения сразу считаются прочитанными. */
+  atBottom = $state(true);
+  /** M19: снимок непрочитанных на момент выбора беседы для разделителя. */
+  private openingUnread = $state(0);
+  private openingFirstUnreadId = $state<string | null>(null);
 
   private started = false;
   private unsubEvent: (() => void) | null = null;
@@ -453,6 +505,8 @@ class ChatsStore {
       replyId: string | null;
       kind: ObjectKind | null;
       payload: ObjectPayload | null;
+      /** M24: отправка стикера вместо текста/вложений. */
+      stickerId?: string;
     }
   >();
   private lastState: ConnectionState = 'disconnected';
@@ -531,6 +585,10 @@ class ChatsStore {
     if (this.started) return;
     this.started = true;
 
+    eventReminders.setOpenHandler((conversationId, messageId) => {
+      void this.revealMessage(conversationId, messageId);
+    });
+
     this.unsubEvent = transport.onEvent((event) => this.handleEvent(event));
     this.unsubState = transport.onState((state) => {
       const previous = this.lastState;
@@ -588,6 +646,8 @@ class ChatsStore {
     this.members = [];
     this.membersError = null;
     this.error = null;
+    eventReminders.reset();
+    eventReminders.setOpenHandler(null);
 
     try {
       await transport.streamStop();
@@ -650,6 +710,17 @@ class ChatsStore {
   /** Открытие чата: догрузка страницы (если ещё не было) и отметка прочитанного. */
   async open(id: string): Promise<void> {
     await this.ensureLoaded(id);
+    const conversation = this.find(id);
+    // В списке бесед закреплённое сообщение приходит только id — объект
+    // подгружаем при открытии.
+    if (conversation?.pinnedMessageId && !conversation.pinnedMessage) {
+      try {
+        const dto = await transport.getConversation(id);
+        this.applyDto(conversation, dto);
+      } catch (error) {
+        connection.noteError(error);
+      }
+    }
     await this.markRead(id);
   }
 
@@ -677,6 +748,7 @@ class ChatsStore {
         conversation.messages.find((message) => !isPending(message))?.id ?? null;
       conversation.loaded = true;
       this.updateTail(conversation);
+      this.syncReminders(conversation);
     } catch (error) {
       this.error = toAppError(error);
       connection.noteError(error);
@@ -702,6 +774,7 @@ class ChatsStore {
       conversation.messages = mergeMessages(conversation.messages, conversation.prefetched);
       conversation.prefetched = [];
       this.updateOldest(conversation);
+      this.syncReminders(conversation);
     }
 
     if (conversation.messages.some((message) => message.id === messageId)) return true;
@@ -731,6 +804,7 @@ class ChatsStore {
           conversation.oldestId = older[0].id;
         }
         conversation.hasMore = page.has_more;
+        this.syncReminders(conversation);
 
         if (conversation.messages.some((message) => message.id === messageId)) {
           return true;
@@ -801,6 +875,7 @@ class ChatsStore {
     if (conversation.prefetched.length > 0) {
       const chunk = conversation.prefetched.splice(-PAGE_SIZE);
       conversation.messages = sortMessages([...chunk, ...conversation.messages]);
+      this.syncReminders(conversation);
       return chunk.length > 0;
     }
 
@@ -832,6 +907,7 @@ class ChatsStore {
 
       conversation.hasMore = page.has_more;
 
+      this.syncReminders(conversation);
       return older.length > 0;
     } catch (error) {
       this.error = toAppError(error);
@@ -848,6 +924,7 @@ class ChatsStore {
 
     const last = [...conversation.messages].reverse().find((message) => !isPending(message));
     conversation.unread = 0;
+    conversation.firstUnreadId = null;
     if (!last || conversation.lastReadUpTo === last.id) return;
 
     conversation.lastReadUpTo = last.id;
@@ -907,12 +984,47 @@ class ChatsStore {
       message.text = '';
       message.attachments = [];
       message.attachment = null;
+      if (conversation.pinnedMessageId === id) {
+        conversation.pinnedMessageId = null;
+        conversation.pinnedMessage = null;
+      }
     } else {
       conversation.messages = conversation.messages.filter((item) => item.id !== id);
     }
 
+    eventReminders.remove(id);
+
     const last = conversation.messages[conversation.messages.length - 1];
     conversation.preview = last ? previewFor(conversation, last) : '';
+  }
+
+  /** M20: автор меняет текст; сервер вернёт сообщение с `edited_at`. */
+  async editMessage(id: string, body: string): Promise<void> {
+    const dto = await transport.editMessage(id, body);
+    const edited = toMessage(dto, this.myId());
+
+    for (const conversation of this.conversations) {
+      const message = conversation.messages.find((item) => item.id === id);
+      if (message) {
+        message.text = edited.text;
+        message.editedAt = edited.editedAt;
+        message.excerpt = edited.excerpt;
+        const last = conversation.messages[conversation.messages.length - 1];
+        if (last?.id === id) conversation.preview = previewFor(conversation, message);
+      }
+      if (conversation.pinnedMessage?.id === id) {
+        conversation.pinnedMessage = edited;
+      }
+    }
+  }
+
+  /** M20: закрепить (`messageId`) или открепить (`null`) сообщение беседы. */
+  async pinMessage(conversationId: string, messageId: string | null): Promise<void> {
+    const pinned = await transport.pinConversation(conversationId, messageId);
+    const conversation = this.find(conversationId);
+    if (!conversation) return;
+    conversation.pinnedMessageId = pinned?.id ?? null;
+    conversation.pinnedMessage = pinned ? toMessage(pinned, this.myId()) : null;
   }
 
   /**
@@ -972,6 +1084,68 @@ class ChatsStore {
     await this.deliverPending(conversation, pending, payload);
   }
 
+  /**
+   * M24: отправка стикера. Пузыря нет, но локальная запись нужна для
+   * мгновенного показа и «повторить» при ошибке.
+   */
+  async sendSticker(sticker: Sticker): Promise<void> {
+    const conversation = this.active;
+    if (!conversation) return;
+
+    const pendingAttachment: Attachment = {
+      id: sticker.id,
+      name: 'sticker.webp',
+      mime: 'image/webp',
+      size: 0,
+      kind: 'image',
+      width: 512,
+      height: 512,
+      durationMs: null,
+      waveform: null,
+      sha: sticker.blobSha,
+      thumb: null,
+      expired: false,
+    };
+
+    this.pendingSeq += 1;
+    const pending: Message = {
+      id: `pending-${this.pendingSeq}`,
+      text: '',
+      sentAt: Date.now(),
+      own: true,
+      kind: 'sticker',
+      sticker: {
+        id: sticker.id,
+        blobSha: sticker.blobSha,
+        url: sticker.url,
+        width: 512,
+        height: 512,
+      },
+      status: 'sending',
+      clientId: newClientId(),
+      attachment: pendingAttachment,
+      attachments: [pendingAttachment],
+    } as Message;
+
+    conversation.messages.push(pending);
+    conversation.preview = 'Стикер';
+    conversation.updatedAt = Math.max(conversation.updatedAt, pending.sentAt);
+    this.sort();
+
+    const payload = {
+      conversationId: conversation.id,
+      body: '',
+      attachmentIds: [],
+      replyId: null,
+      kind: null,
+      payload: null,
+      stickerId: sticker.id,
+    };
+    this.pendingSends.set(pending.id, payload);
+
+    await this.deliverPending(conversation, pending, payload);
+  }
+
   /** Повторить неудачную отправку с тем же `client_id`: сервер не создаст дубль. */
   async retryPending(localId: string): Promise<void> {
     const found = this.findPending(localId);
@@ -987,6 +1161,7 @@ class ChatsStore {
       replyId: null,
       kind: null,
       payload: null,
+      stickerId: message.sticker?.id,
     };
 
     if (!message.clientId) message.clientId = newClientId();
@@ -1024,19 +1199,26 @@ class ChatsStore {
       replyId: string | null;
       kind: ObjectKind | null;
       payload: ObjectPayload | null;
+      stickerId?: string;
     },
   ): Promise<void> {
     try {
-      const sent = await sendWithAttachments(
-        conversation.id,
-        payload.body,
-        payload.attachmentIds,
-        payload.replyId,
-        [],
-        pending.clientId,
-        payload.kind,
-        payload.payload,
-      );
+      const sent = payload.stickerId
+        ? await transport.sendSticker(
+            conversation.id,
+            payload.stickerId,
+            pending.clientId,
+          )
+        : await sendWithAttachments(
+            conversation.id,
+            payload.body,
+            payload.attachmentIds,
+            payload.replyId,
+            [],
+            pending.clientId,
+            payload.kind,
+            payload.payload,
+          );
       conversation.messages = conversation.messages.filter(
         (message) => message.id !== pending.id,
       );
@@ -1105,6 +1287,23 @@ class ChatsStore {
         message.poll = poll;
         return;
       }
+    }
+  }
+
+  /** M27: участие в событии; ответ сервера и WS применяются одним путём. */
+  async attendEvent(messageId: string, status: AttendanceStatus | 'none'): Promise<void> {
+    const attendance = await transport.attendEvent(messageId, status);
+    this.applyAttendance(messageId, attendance);
+  }
+
+  /** M27: обновить счётчик и свой голос в ленте и планировщике. */
+  private applyAttendance(messageId: string, attendance: AttendanceState): void {
+    for (const conversation of this.conversations) {
+      const message = conversation.messages.find((item) => item.id === messageId);
+      if (!message) continue;
+      message.attendance = attendance;
+      eventReminders.syncMessage(conversation.id, message);
+      return;
     }
   }
 
@@ -1288,6 +1487,7 @@ class ChatsStore {
       );
       conversation.loaded = true;
       this.updateTail(conversation);
+      this.syncReminders(conversation);
     } catch (error) {
       // Не теряем пометку: следующее открытие попробует снова.
       this.needsRefresh.add(id);
@@ -1319,6 +1519,14 @@ class ChatsStore {
     conversation.username = saved ? null : group ? null : (peer?.username ?? null);
     conversation.muted = dto.muted === true;
     conversation.saved = saved;
+    conversation.pinnedMessageId = dto.pinned_message_id ?? null;
+    if (dto.pinned_message !== undefined) {
+      conversation.pinnedMessage = dto.pinned_message
+        ? toMessage(dto.pinned_message, this.myId())
+        : null;
+    } else if (conversation.pinnedMessage?.id !== conversation.pinnedMessageId) {
+      conversation.pinnedMessage = null;
+    }
     conversation.online = saved ? false : group ? false : peer?.online === true;
     conversation.lastSeen = saved ? null : group ? null : (peer?.last_seen ?? null);
     conversation.name = name;
@@ -1334,6 +1542,9 @@ class ChatsStore {
     } else if (conversation.id !== this.activeId) {
       conversation.unread = dto.unread;
     }
+    conversation.firstUnreadId = saved
+      ? null
+      : (dto.first_unread_id ?? (dto.unread > 0 ? conversation.firstUnreadId : null));
 
     if (!conversation.loaded) {
       conversation.preview = dto.last_message
@@ -1355,6 +1566,12 @@ class ChatsStore {
     conversation.preview = previewFor(conversation, message);
     conversation.updatedAt = Math.max(conversation.updatedAt, message.sentAt);
     this.sort();
+    eventReminders.syncMessage(conversation.id, message);
+  }
+
+  /** M27: восстановить таймеры после загрузки/догрузки истории. */
+  private syncReminders(conversation: Conversation): void {
+    eventReminders.syncMessages(conversation.id, conversation.messages);
   }
 
   private handleEvent(event: StreamEvent): void {
@@ -1363,6 +1580,9 @@ class ChatsStore {
     switch (event.t) {
       case 'message.new':
         this.onMessageNew(event.message);
+        break;
+      case 'message.edited':
+        this.onMessageEdited(event.message);
         break;
       case 'message.delivered':
         this.onDelivered(event.conversation_id, event.ids);
@@ -1375,6 +1595,12 @@ class ChatsStore {
         break;
       case 'message.poll':
         this.applyPoll(event.id, event.poll);
+        break;
+      case 'message.event':
+        this.applyAttendance(event.id, event.attendance);
+        break;
+      case 'event.reminder':
+        eventReminders.handleFrame(event);
         break;
       case 'conversation.updated':
         void this.onConversationUpdated(event.id);
@@ -1391,6 +1617,25 @@ class ChatsStore {
         break;
       default:
         break;
+    }
+  }
+
+  /** M20: автор отредактировал сообщение; обновляем ленту и закреп. */
+  private onMessageEdited(dto: MessageDto): void {
+    const conversation = this.find(dto.conversation_id);
+    if (!conversation) return;
+
+    const edited = toMessage(dto, this.myId());
+    const message = conversation.messages.find((item) => item.id === dto.id);
+    if (message) {
+      message.text = edited.text;
+      message.editedAt = edited.editedAt;
+      message.excerpt = edited.excerpt;
+      const last = conversation.messages[conversation.messages.length - 1];
+      if (last?.id === dto.id) conversation.preview = previewFor(conversation, message);
+    }
+    if (conversation.pinnedMessageId === dto.id) {
+      conversation.pinnedMessage = edited;
     }
   }
 
@@ -1429,11 +1674,12 @@ class ChatsStore {
       });
     } else if (system) {
       // Системные сообщения не входят в непрочитанные и не уведомляют.
-    } else if (wasActive && focused) {
+    } else if (wasActive && focused && this.atBottom) {
       conversation.unread = 0;
       void this.markRead(conversation.id);
     } else {
       conversation.unread += 1;
+      if (!conversation.firstUnreadId) conversation.firstUnreadId = message.id;
     }
 
     if (!message.own && !system) {
@@ -1663,9 +1909,25 @@ class ChatsStore {
     this.replyTo = null;
 
     const conversation = this.find(id);
-    if (conversation) conversation.unread = 0;
+    if (conversation) {
+      // M19: ChatView снимет снимок до того, как open() отправит mark_read.
+      this.openingUnread = conversation.unread;
+      this.openingFirstUnreadId = conversation.firstUnreadId;
+      conversation.unread = 0;
+    }
 
     void this.open(id);
+  }
+
+  /** M19: снимок непрочитанных на момент открытия беседы (одноразовый). */
+  consumeOpeningUnread(): { unread: number; firstId: string | null } {
+    const snapshot = {
+      unread: this.openingUnread,
+      firstId: this.openingFirstUnreadId,
+    };
+    this.openingUnread = 0;
+    this.openingFirstUnreadId = null;
+    return snapshot;
   }
 
   back(): void {

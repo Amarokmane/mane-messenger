@@ -15,6 +15,10 @@
     onselect,
     onretry,
     ondiscard,
+    onedit,
+    onpin,
+    canPin = false,
+    pinnedId = null,
     onclose,
   }: {
     x: number;
@@ -28,6 +32,14 @@
     onselect?: (messages: Message[]) => void;
     onretry?: (message: Message) => void;
     ondiscard?: (message: Message) => void;
+    /** M20: «Изменить» для своего текстового сообщения. */
+    onedit?: (message: Message) => void;
+    /** M20: «Закрепить»/«Открепить» с учётом прав. */
+    onpin?: (message: Message) => void;
+    /** M20: текущий пользователь может закреплять в этой беседе. */
+    canPin?: boolean;
+    /** M20: id уже закреплённого сообщения этой беседы. */
+    pinnedId?: string | null;
     onclose?: () => void;
   } = $props();
 
@@ -45,7 +57,12 @@
   const canForward = $derived(
     messages.length > 0 &&
       messages.length <= 20 &&
-      messages.every((message) => message.status !== 'failed' && message.kind !== 'system'),
+      messages.every(
+        (message) =>
+          message.status !== 'failed' &&
+          message.kind !== 'system' &&
+          message.canForward !== false,
+      ),
   );
   const canDeleteAll = $derived(
     messages.length > 0 &&
@@ -57,6 +74,27 @@
           message.kind !== 'system',
       ),
   );
+
+  const canEdit = $derived(
+    single !== null &&
+      single.own &&
+      !single.deleted &&
+      single.status !== 'failed' &&
+      single.kind !== 'system' &&
+      (single.kind === undefined || single.kind === 'text') &&
+      !single.id.startsWith('pending-'),
+  );
+
+  const canPinSingle = $derived(
+    single !== null &&
+      canPin &&
+      !single.deleted &&
+      single.status !== 'failed' &&
+      single.kind !== 'system' &&
+      !single.id.startsWith('pending-'),
+  );
+
+  const pinnedHere = $derived(single !== null && pinnedId === single.id);
 
   /** Прижимаем карточку к границам окна после измерения. */
   $effect(() => {
@@ -161,6 +199,16 @@
   function select(): void {
     onselect?.(messages);
   }
+
+  function edit(): void {
+    if (!single || !canEdit) return;
+    onedit?.(single);
+  }
+
+  function pin(): void {
+    if (!single || !canPinSingle) return;
+    onpin?.(single);
+  }
 </script>
 
 <div
@@ -196,27 +244,39 @@
         Ответить
       </button>
     {/if}
+    {#if canEdit}
+      <button type="button" role="menuitem" class="item" onclick={edit}>
+        Изменить
+      </button>
+    {/if}
+    {#if canPinSingle}
+      <button type="button" role="menuitem" class="item" onclick={pin}>
+        {pinnedHere ? 'Открепить' : 'Закрепить'}
+      </button>
+    {/if}
     <button type="button" role="menuitem" class="item" disabled={!canCopy} onclick={copy}>
       Копировать
     </button>
-    <button
-      type="button"
-      role="menuitem"
-      class="item"
-      disabled={!canForward}
-      onclick={forward}
-    >
-      Переслать
-    </button>
-    <button
-      type="button"
-      role="menuitem"
-      class="item"
-      disabled={!canForward}
-      onclick={save}
-    >
-      В избранное
-    </button>
+    {#if canForward}
+      <button
+        type="button"
+        role="menuitem"
+        class="item"
+        disabled={!canForward}
+        onclick={forward}
+      >
+        Переслать
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="item"
+        disabled={!canForward}
+        onclick={save}
+      >
+        В избранное
+      </button>
+    {/if}
     <button type="button" role="menuitem" class="item" onclick={() => remove('me')}>
       Удалить у себя
     </button>

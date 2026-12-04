@@ -463,6 +463,7 @@ pub(crate) async fn save_gif_attachment(
             width: Some(width),
             height: Some(height),
             duration_ms: None,
+            waveform: None,
             blob_sha: sha,
         },
         true,

@@ -100,6 +100,21 @@ impl PushPayload {
             tag: "test".to_string(),
         }
     }
+
+    /// M23: уведомление о новом входе. Тело — «<устройство>, <ip>».
+    fn login(device_name: Option<&str>, ip: &str) -> Self {
+        let device = device_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Неизвестное устройство");
+        Self {
+            title: "Новый вход".to_string(),
+            body: format!("{device}, {ip}"),
+            conversation_id: None,
+            message_id: None,
+            tag: "login".to_string(),
+        }
+    }
 }
 
 /// Короткое превью сообщения для уведомления.
@@ -110,11 +125,13 @@ pub fn preview(kind: &str, body: &str, forwarded: bool) -> String {
     match kind {
         "image" => "Фото".to_string(),
         "video" => "Видео".to_string(),
+        "audio" => "Голосовое сообщение".to_string(),
         "file" => "Вложение".to_string(),
         "event" => "Событие".to_string(),
         "geo" => "Геоточка".to_string(),
         "poll" => "Опрос".to_string(),
         "contact" => "Контакт".to_string(),
+        "sticker" => "Стикер".to_string(),
         _ => body.chars().take(PAYLOAD_PREVIEW).collect(),
     }
 }
@@ -301,6 +318,8 @@ struct Subscription {
     endpoint: String,
     p256dh: Vec<u8>,
     auth: Vec<u8>,
+    session_id: Option<String>,
+    device_id: Option<String>,
 }
 
 enum Outcome {
@@ -314,7 +333,8 @@ async fn load_subscriptions(
     user_id: &str,
 ) -> Result<Vec<Subscription>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ? ORDER BY created_at",
+        "SELECT id, endpoint, p256dh, auth, session_id, device_id \
+         FROM push_subscriptions WHERE user_id = ? ORDER BY created_at",
     )
     .bind(user_id)
     .fetch_all(pool)
@@ -431,6 +451,123 @@ pub async fn notify_conversation(
     }
 }
 
+/// M27: push-напоминание о событии. Получатели уже отобраны по участию;
+/// здесь уважается mute и онлайн-статус (онлайн-клиент получит кадр по WS).
+pub(crate) async fn notify_event_reminder(
+    state: &AppState,
+    conversation_id: &str,
+    message_id: &str,
+    title: &str,
+    body: &str,
+    recipients: &[(String, bool)],
+) {
+    let Some(push) = state.push.as_ref() else {
+        return;
+    };
+    for (user_id, muted) in recipients {
+        if *muted || state.hub.is_online(user_id) {
+            continue;
+        }
+        let payload = PushPayload::message(
+            title.to_string(),
+            body.to_string(),
+            conversation_id.to_string(),
+            message_id.to_string(),
+        );
+        match load_subscriptions(&state.pool, user_id).await {
+            Ok(subs) => deliver(&state.pool, push, subs, &payload).await,
+            Err(err) => warn!(error = %err, "push subscriptions query failed"),
+        }
+    }
+}
+
+/// M23: подписки, которым уходит уведомление о новом входе. Пропускаем
+/// подписку текущей сессии и текущего устройства, если привязка известна.
+/// Старые подписки без привязки остаются получателями.
+pub(crate) fn login_notification_recipients<I>(
+    subs: I,
+    current_session_id: &str,
+    current_device_id: Option<&str>,
+) -> Vec<String>
+where
+    I: IntoIterator<Item = (String, Option<String>, Option<String>)>,
+{
+    subs.into_iter()
+        .filter(|(_, session_id, device_id)| {
+            let same_session = session_id.as_deref() == Some(current_session_id);
+            let same_device = matches!(
+                (current_device_id, device_id.as_deref()),
+                (Some(current), Some(sub)) if current == sub
+            );
+            !same_session && !same_device
+        })
+        .map(|(id, _, _)| id)
+        .collect()
+}
+
+/// Уведомление о новом входе на другие устройства пользователя. Вызывается
+/// после создания сессии; ошибки только логируются и не влияют на login.
+pub async fn notify_login(
+    state: &AppState,
+    user_id: &str,
+    session_id: &str,
+    device_id: Option<&str>,
+    device_name: Option<&str>,
+    ip: &str,
+) {
+    let Some(push) = state.push.as_ref() else {
+        return;
+    };
+
+    let other_sessions: Result<i64, sqlx::Error> = sqlx::query_scalar(
+        "SELECT count(*) FROM sessions WHERE user_id = ? AND id <> ? AND expires_at > ?",
+    )
+    .bind(user_id)
+    .bind(session_id)
+    .bind(unix_now() * 1000)
+    .fetch_one(&state.pool)
+    .await;
+    match other_sessions {
+        Ok(0) => return,
+        Ok(_) => {}
+        Err(err) => {
+            warn!(error = %err, "login notification sessions query failed");
+            return;
+        }
+    }
+
+    let subs = match load_subscriptions(&state.pool, user_id).await {
+        Ok(subs) => subs,
+        Err(err) => {
+            warn!(error = %err, "login notification subscriptions query failed");
+            return;
+        }
+    };
+    let keep: HashSet<String> = login_notification_recipients(
+        subs.iter().map(|sub| {
+            (
+                sub.id.clone(),
+                sub.session_id.clone(),
+                sub.device_id.clone(),
+            )
+        }),
+        session_id,
+        device_id,
+    )
+    .into_iter()
+    .collect();
+    let recipients: Vec<Subscription> = subs
+        .into_iter()
+        .filter(|sub| keep.contains(&sub.id))
+        .collect();
+    if recipients.is_empty() {
+        return;
+    }
+
+    let payload = PushPayload::login(device_name, ip);
+    deliver(&state.pool, push, recipients, &payload).await;
+}
+
 /// `GET /api/v1/push/config`
 async fn config(State(state): State<AppState>) -> Json<Value> {
     let public_key = state.push.as_ref().map(|push| push.public_key());
@@ -503,13 +640,25 @@ async fn subscribe(
         return Err(AppError::validation_failed(request_id.clone()));
     }
 
+    // M23: привязываем подписку к текущей сессии и устройству, чтобы
+    // уведомление о новом входе не уходило самому вошедшему устройству.
+    let device_id: Option<String> =
+        sqlx::query_scalar("SELECT device_id FROM sessions WHERE id = ?")
+            .bind(&auth.session_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|err| db_error(err, request_id))?
+            .flatten();
+
     sqlx::query(
         "INSERT INTO push_subscriptions \
-         (id, user_id, endpoint, p256dh, auth, ua, created_at, last_success_at, fail_count) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0) \
+         (id, user_id, endpoint, p256dh, auth, ua, created_at, last_success_at, fail_count, \
+          session_id, device_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?) \
          ON CONFLICT(endpoint) DO UPDATE SET \
            user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth, \
-           ua = excluded.ua, fail_count = 0",
+           ua = excluded.ua, fail_count = 0, session_id = excluded.session_id, \
+           device_id = excluded.device_id",
     )
     .bind(Ulid::new().to_string())
     .bind(&auth.user.id)
@@ -518,6 +667,8 @@ async fn subscribe(
     .bind(&auth_secret)
     .bind(&request.ua)
     .bind(unix_now())
+    .bind(&auth.session_id)
+    .bind(&device_id)
     .execute(&state.pool)
     .await
     .map_err(|err| db_error(err, request_id))?;
@@ -749,6 +900,7 @@ mod tests {
         assert_eq!(preview("image", "", false), "Фото");
         assert_eq!(preview("video", "", false), "Видео");
         assert_eq!(preview("file", "", false), "Вложение");
+        assert_eq!(preview("sticker", "", false), "Стикер");
         assert_eq!(preview("text", "привет", true), "Переслано");
         assert_eq!(
             preview("text", &"я".repeat(200), false).chars().count(),
@@ -761,6 +913,56 @@ mod tests {
         assert!(is_saved_conversation("direct", 1));
         assert!(!is_saved_conversation("direct", 2));
         assert!(!is_saved_conversation("group", 3));
+    }
+
+    #[test]
+    fn login_payload_names_device_and_falls_back() {
+        let payload = PushPayload::login(Some("Chrome · веб"), "203.0.113.5");
+        assert_eq!(payload.title, "Новый вход");
+        assert_eq!(payload.body, "Chrome · веб, 203.0.113.5");
+        assert_eq!(payload.tag, "login");
+        assert!(payload.conversation_id.is_none());
+
+        let payload = PushPayload::login(None, "203.0.113.5");
+        assert_eq!(payload.body, "Неизвестное устройство, 203.0.113.5");
+    }
+
+    #[test]
+    fn login_notifications_skip_current_session_and_device() {
+        let subs = || {
+            vec![
+                (
+                    "current".to_string(),
+                    Some("s1".to_string()),
+                    Some("d1".to_string()),
+                ),
+                (
+                    "same-device".to_string(),
+                    Some("s0".to_string()),
+                    Some("d1".to_string()),
+                ),
+                (
+                    "other".to_string(),
+                    Some("s2".to_string()),
+                    Some("d2".to_string()),
+                ),
+                ("legacy".to_string(), None, None),
+            ]
+        };
+
+        assert_eq!(
+            login_notification_recipients(subs(), "s1", Some("d1")),
+            vec!["other".to_string(), "legacy".to_string()]
+        );
+        // Без device_id исключаем только текущую сессию.
+        assert_eq!(
+            login_notification_recipients(subs(), "s1", None),
+            vec![
+                "same-device".to_string(),
+                "other".to_string(),
+                "legacy".to_string()
+            ]
+        );
     }
 
     #[test]

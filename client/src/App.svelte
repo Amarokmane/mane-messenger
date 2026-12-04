@@ -6,7 +6,7 @@
   import ConnectionBanner from './lib/ConnectionBanner.svelte';
   import UpdateBanner from './lib/UpdateBanner.svelte';
   import DevMenu from './lib/DevMenu.svelte';
-  import RailNav from './lib/RailNav.svelte';
+  import Sidebar from './lib/Sidebar.svelte';
   import { appearance } from './lib/appearance.svelte';
   import BackgroundLayer from './lib/appearance/BackgroundLayer.svelte';
   import { auth } from './lib/auth.svelte';
@@ -212,7 +212,7 @@
   <UpdateBanner />
     <div class="app">
       {#if !layout.isMobile}
-        <RailNav />
+        <Sidebar />
       {/if}
       <main class="main">
         {#if layout.tab === 'chats'}

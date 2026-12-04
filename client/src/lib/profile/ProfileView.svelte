@@ -316,8 +316,7 @@
     }, 3000);
   }
 
-  async function loadSessions(): Promise<void> {
-    sessionsLoading = true;
+  async function loadSessions(): Promise<void> {    sessionsLoading = true;
     sessionsError = null;
 
     try {
@@ -330,6 +329,11 @@
     }
   }
 
+  /** M23: понятное имя устройства; сессии до v16 — без device_name. */
+  function sessionDevice(session: AuthSession): string {
+    return session.device_name?.trim() || 'Неизвестное устройство';
+  }
+
   async function revokeSession(session: AuthSession): Promise<void> {
     if (session.current || revokingId) return;
 
@@ -339,7 +343,7 @@
     try {
       await transport.authSessionRevoke(session.id);
       await loadSessions();
-      showToast('Сессия отозвана');
+      showToast('Сессия завершена');
     } catch (error) {
       sessionsError = errorText(toAppError(error));
     } finally {
@@ -363,7 +367,7 @@
 
       auth.user = await transport.authMe();
       await loadSessions();
-      showToast('Остальные сессии отозваны');
+      showToast('Остальные устройства вышли');
     } catch (error) {
       sessionsError = errorText(toAppError(error));
     } finally {
@@ -730,16 +734,19 @@
             <li class="session">
               <div class="session-main">
                 <div class="session-line">
-                  <span class="session-ua">{session.ua || 'Неизвестное устройство'}</span>
+                  <span class="session-ua">{sessionDevice(session)}</span>
                   {#if session.current}
                     <span class="session-badge">Это устройство</span>
                   {/if}
                 </div>
                 <div class="session-meta num">
-                  <span>{session.ip || '—'}</span>
-                  <span>создана {formatDate(session.created_at)}, {formatTime(session.created_at)}</span>
+                  <span>{session.ip ? `@${session.ip}` : '—'}</span>
+                  <span>вход {formatDate(session.created_at)}, {formatTime(session.created_at)}</span>
                   <span>истекает {formatDate(session.expires_at)}, {formatTime(session.expires_at)}</span>
                 </div>
+                {#if session.ua && session.device_name}
+                  <div class="session-meta">{session.ua}</div>
+                {/if}
               </div>
               <button
                 type="button"
@@ -748,7 +755,7 @@
                 title={session.current ? 'Текущую сессию отозвать нельзя' : 'Отозвать сессию'}
                 onclick={() => void revokeSession(session)}
               >
-                {revokingId === session.id ? 'Отзываем…' : 'Отозвать'}
+                {revokingId === session.id ? 'Завершаем…' : 'Завершить'}
               </button>
             </li>
           {/each}

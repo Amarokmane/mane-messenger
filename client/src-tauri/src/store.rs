@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::AppError;
 use crate::model::{
-    Conversation, ConversationKind, GroupRole, Message, MessageKind, MessageStatus, ReplyRef, Role,
-    User, UserPublic,
+    Attendance, Conversation, ConversationKind, GroupRole, Message, MessageKind, MessageStatus,
+    ReplyRef, Role, User, UserPublic,
 };
 
 const SCHEMA: &str = r#"
@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS messages (
     deleted          INTEGER NOT NULL DEFAULT 0,
     payload         TEXT,
     poll            TEXT,
+    attendance      TEXT,
     state           TEXT NOT NULL DEFAULT 'synced'
 );
 
@@ -463,6 +464,21 @@ impl Cache {
         tx.commit().map_err(sql_error)
     }
 
+    /// M27: обновить только участие в событии (HTTP-ответ или WS `message.event`).
+    pub fn set_attendance(
+        &self,
+        message_id: &str,
+        attendance: &Attendance,
+    ) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE messages SET attendance = ?1 WHERE id = ?2",
+            params![serde_json::to_string(attendance).ok(), message_id],
+        )
+        .map_err(sql_error)?;
+        Ok(())
+    }
+
     /// Последний известный серверный id: `hello.last_seen_id`.
     pub fn max_message_id(&self) -> Result<Option<String>, AppError> {
         let conn = self.lock()?;
@@ -497,7 +513,8 @@ impl Cache {
                 "SELECT id, conversation_id, sender_id, kind, body, client_id, sent_at,
                         delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
                         reply_to_id, reply_sender_name, reply_excerpt, reply_deleted,
-                        forwarded_from_name, forward_batch_id, deleted, sender, payload, poll
+                        forwarded_from_name, forward_batch_id, deleted, sender, payload, poll,
+                        attendance
                  FROM messages WHERE conversation_id = ?1 AND id > ?2
                  ORDER BY id ASC LIMIT ?3",
                 after.unwrap_or_default().to_string(),
@@ -507,7 +524,8 @@ impl Cache {
                 "SELECT id, conversation_id, sender_id, kind, body, client_id, sent_at,
                         delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
                         reply_to_id, reply_sender_name, reply_excerpt, reply_deleted,
-                        forwarded_from_name, forward_batch_id, deleted, sender, payload, poll
+                        forwarded_from_name, forward_batch_id, deleted, sender, payload, poll,
+                        attendance
                  FROM messages WHERE conversation_id = ?1 AND (?2 IS NULL OR id < ?2)
                  ORDER BY id DESC LIMIT ?3",
                 before.unwrap_or_default().to_string(),
@@ -994,6 +1012,8 @@ fn migrate(conn: &Connection) -> Result<(), AppError> {
     // v3: объекты M9 в кэше и очереди отправки.
     add_column(&tx, "messages", "payload", "payload TEXT")?;
     add_column(&tx, "messages", "poll", "poll TEXT")?;
+    // M27: участие в событиях переживает перезапуск и офлайн-страницы.
+    add_column(&tx, "messages", "attendance", "attendance TEXT")?;
     add_column(&tx, "outbox", "kind", "kind TEXT NOT NULL DEFAULT 'text'")?;
     add_column(&tx, "outbox", "payload", "payload TEXT")?;
     // v4: M17 — mute беседы в кэше.
@@ -1097,6 +1117,8 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         role: parse_group_role(&row.get::<_, Option<String>>(9)?.unwrap_or_default()),
         members_count,
         last_message: None,
+        pinned_message_id: None,
+        pinned_message: None,
         unread: row.get::<_, i64>(7)?.clamp(0, i64::from(u32::MAX)) as u32,
         muted: row.get::<_, i64>(11)? != 0,
         saved: kind == ConversationKind::Direct && members_count == 1,
@@ -1107,7 +1129,7 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
 const MESSAGE_COLUMNS: &str = "id, conversation_id, sender_id, kind, body, client_id, sent_at,
      delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
      reply_to_id, reply_sender_name, reply_excerpt, reply_deleted, forwarded_from_name,
-     forward_batch_id, deleted, sender, payload, poll";
+     forward_batch_id, deleted, sender, payload, poll, attendance";
 
 fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
     let delivered_at: Option<i64> = row.get(7)?;
@@ -1170,6 +1192,7 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         client_id: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
         status,
         sent_at: row.get(6)?,
+        edited_at: None,
         delivered_at,
         read_at,
         failed_at,
@@ -1179,6 +1202,7 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         reply_to,
         forwarded_from,
         forward_batch_id: row.get(19)?,
+        can_forward: true,
         sender: row
             .get::<_, Option<String>>(21)?
             .and_then(|raw| serde_json::from_str(&raw).ok()),
@@ -1188,6 +1212,9 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
             .and_then(|raw| serde_json::from_str(&raw).ok()),
         poll: row
             .get::<_, Option<String>>(23)?
+            .and_then(|raw| serde_json::from_str(&raw).ok()),
+        attendance: row
+            .get::<_, Option<String>>(24)?
             .and_then(|raw| serde_json::from_str(&raw).ok()),
         mentions: Vec::new(),
     })
@@ -1206,9 +1233,10 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
         "INSERT INTO messages (id, conversation_id, sender_id, kind, body, client_id, sent_at,
                                delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
                                reply_to_id, reply_sender_name, reply_excerpt, reply_deleted,
-                               forwarded_from_name, forward_batch_id, deleted, sender, payload, poll)
+                               forwarded_from_name, forward_batch_id, deleted, sender, payload, poll,
+                        attendance)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'synced', ?12, ?13,
-                 ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                 ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
          ON CONFLICT(id) DO UPDATE SET
              conversation_id = excluded.conversation_id,
              sender_id = excluded.sender_id,
@@ -1232,6 +1260,7 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
              sender = excluded.sender,
              payload = excluded.payload,
              poll = excluded.poll,
+             attendance = excluded.attendance,
              state = 'synced'",
         params![
             message.id,
@@ -1283,6 +1312,10 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
                 .poll
                 .as_ref()
                 .and_then(|poll| serde_json::to_string(poll).ok()),
+            message
+                .attendance
+                .as_ref()
+                .and_then(|attendance| serde_json::to_string(attendance).ok()),
         ],
     )
     .map_err(sql_error)?;
@@ -1335,6 +1368,8 @@ mod tests {
             role: GroupRole::Member,
             members_count: 2,
             last_message: None,
+            pinned_message_id: None,
+            pinned_message: None,
             unread: 0,
             muted: false,
             saved: false,
@@ -1352,6 +1387,7 @@ mod tests {
             client_id: client_id.to_string(),
             status: MessageStatus::Sent,
             sent_at: 1,
+            edited_at: None,
             delivered_at: None,
             read_at: None,
             failed_at: None,
@@ -1361,10 +1397,12 @@ mod tests {
             reply_to: None,
             forwarded_from: None,
             forward_batch_id: None,
+            can_forward: true,
             sender: None,
             deleted: false,
             payload: None,
             poll: None,
+            attendance: None,
             mentions: Vec::new(),
         }
     }

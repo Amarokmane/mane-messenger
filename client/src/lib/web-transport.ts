@@ -12,6 +12,13 @@ import type {
   MessagePage,
   PushConfig,
   PushSubscriptionInput,
+  PrivacyEffect,
+  PrivacyException,
+  PrivacyRuleName,
+  PrivacyRules,
+  PrivacyView,
+  StickerDto,
+  StickerPackDto,
   StreamEvent,
   UserDto,
 } from './api-types';
@@ -29,6 +36,7 @@ import type {
   ResetToken,
 } from './admin/types';
 import { IpcError } from './ipc';
+import type { DeviceInfo } from './device';
 import type {
   AttachmentDto,
   AuthRegisterInput,
@@ -38,6 +46,8 @@ import type {
   UploadProgressHandler,
 } from './transport';
 import type {
+  AttendanceState,
+  AttendanceStatus,
   AuthConfig,
   AuthSession,
   CreatedInvite,
@@ -50,6 +60,8 @@ import type {
   SearchOptions,
   SearchResults,
   SettingsView,
+  Sticker,
+  StickerPack,
   User,
 } from './types';
 
@@ -81,6 +93,8 @@ interface ServerConversation {
   role?: string;
   members_count?: number;
   last_message?: MessageDto | null;
+  pinned_message_id?: string | null;
+  pinned_message?: MessageDto | null;
   unread?: number;
   muted?: boolean;
   saved?: boolean;
@@ -204,6 +218,8 @@ function toConversationDto(raw: ServerConversation): ConversationDto {
     role,
     members_count: raw.members_count ?? (kind === 'direct' ? 2 : 0),
     last_message: raw.last_message ?? null,
+    pinned_message_id: raw.pinned_message_id ?? null,
+    ...(raw.pinned_message !== undefined ? { pinned_message: raw.pinned_message } : {}),
     unread: raw.unread ?? 0,
     muted: raw.muted === true,
     saved: raw.saved === true,
@@ -259,6 +275,7 @@ function attachmentKind(mimes: Array<string | undefined>): string {
   if (mimes.some((mime) => !mime)) return 'text';
   if (mimes.every((mime) => mime!.startsWith('image/'))) return 'image';
   if (mimes.every((mime) => mime!.startsWith('video/'))) return 'video';
+  if (mimes.every((mime) => mime!.startsWith('audio/'))) return 'audio';
   return 'file';
 }
 
@@ -293,6 +310,25 @@ function withSha(raw: AttachmentDto): AttachmentDto {
   return { ...raw, sha: raw.sha ?? raw.blob_sha };
 }
 
+/** M24: DTO стикера → camelCase для UI. */
+function toSticker(raw: StickerDto): Sticker {
+  return {
+    id: raw.id,
+    blobSha: raw.blob_sha,
+    url: raw.url,
+    createdAt: raw.created_at,
+  };
+}
+
+function toStickerPack(raw: StickerPackDto): StickerPack {
+  return {
+    id: raw.id,
+    title: raw.title,
+    hidden: raw.hidden,
+    stickers: (raw.stickers ?? []).map(toSticker),
+  };
+}
+
 function toIpcError(status: number, text: string): IpcError {
   if (text) {
     try {
@@ -307,7 +343,9 @@ function toIpcError(status: number, text: string): IpcError {
         if (typeof body.code === 'string' && typeof body.message === 'string') {
           return new IpcError(
             body.code,
-            body.message,
+            body.code === 'forward_denied'
+              ? 'Автор сообщения запретил пересылку'
+              : body.message,
             typeof body.request_id === 'string' ? body.request_id : null,
           );
         }
@@ -387,14 +425,20 @@ export class WebTransport implements Transport {
     return this.request<AuthConfig>('GET', '/api/v1/auth/config');
   }
 
-  async authLogin(email: string, password: string): Promise<User> {
+  async authLogin(email: string, password: string, device?: DeviceInfo): Promise<User> {
+    const body: Record<string, unknown> = { email: email.trim(), password };
+    if (device) {
+      body.device_id = device.id;
+      body.device_name = device.name;
+    }
+
     const raw = await this.request<User | { user: User }>('POST', '/api/v1/auth/login', {
-      body: { email: email.trim(), password },
+      body,
     });
     return unwrap<User>(raw, 'user');
   }
 
-  async authRegister(input: AuthRegisterInput): Promise<User> {
+  async authRegister(input: AuthRegisterInput, device?: DeviceInfo): Promise<User> {
     const body: Record<string, unknown> = {
       email: input.email.trim(),
       password: input.password,
@@ -404,13 +448,18 @@ export class WebTransport implements Transport {
     const code = input.code?.trim();
     if (code) body.code = code;
 
+    if (device) {
+      body.device_id = device.id;
+      body.device_name = device.name;
+    }
+
     const raw = await this.request<User | { user: User }>('POST', '/api/v1/auth/register', {
       body,
     });
     const registered = unwrap<User>(raw, 'user');
 
     // Контракт не выдаёт cookie на регистрации — входим тем же паролем.
-    await this.authLogin(input.email, input.password);
+    await this.authLogin(input.email, input.password, device);
     return registered;
   }
 
@@ -477,6 +526,39 @@ export class WebTransport implements Transport {
 
   settingsSetServerUrl(): Promise<SettingsView> {
     return Promise.resolve({ server_url: window.location.origin, connected: true });
+  }
+
+  // ── privacy ─────────────────────────────────────────────────────────────
+
+  getPrivacy(): Promise<PrivacyView> {
+    return this.request<PrivacyView>('GET', '/api/v1/me/privacy');
+  }
+
+  async updatePrivacy(rules: Partial<PrivacyRules>): Promise<PrivacyRules> {
+    const raw = await this.request<{ rules: PrivacyRules }>('PATCH', '/api/v1/me/privacy', {
+      body: { rules },
+    });
+    return raw.rules;
+  }
+
+  async setPrivacyException(
+    subjectId: string,
+    rule: PrivacyRuleName,
+    effect: PrivacyEffect,
+  ): Promise<PrivacyException> {
+    const raw = await this.request<{ exception: PrivacyException }>(
+      'PUT',
+      `/api/v1/me/privacy/exceptions/${encodeURIComponent(subjectId)}`,
+      { body: { rule, effect } },
+    );
+    return raw.exception;
+  }
+
+  async deletePrivacyException(subjectId: string, rule: PrivacyRuleName): Promise<void> {
+    await this.request<void>(
+      'DELETE',
+      `/api/v1/me/privacy/exceptions/${encodeURIComponent(subjectId)}/${encodeURIComponent(rule)}`,
+    );
   }
 
   // ── appearance ──────────────────────────────────────────────────────────
@@ -775,6 +857,18 @@ export class WebTransport implements Transport {
     return raw.poll;
   }
 
+  async attendEvent(
+    messageId: string,
+    status: AttendanceStatus | 'none',
+  ): Promise<AttendanceState> {
+    const raw = await this.request<{ attendance: AttendanceState }>(
+      'POST',
+      `/api/v1/messages/${encodeURIComponent(messageId)}/attend`,
+      { body: { status } },
+    );
+    return raw.attendance;
+  }
+
   async markRead(conversationId: string, upTo: string): Promise<void> {
     await this.request<void>(
       'POST',
@@ -787,6 +881,27 @@ export class WebTransport implements Transport {
     await this.request<void>('DELETE', `/api/v1/messages/${encodeURIComponent(messageId)}`, {
       body: { scope },
     });
+  }
+
+  async editMessage(messageId: string, body: string): Promise<MessageDto> {
+    const raw = await this.request<{ message: MessageDto } | MessageDto>(
+      'PATCH',
+      `/api/v1/messages/${encodeURIComponent(messageId)}`,
+      { body: { body } },
+    );
+    return unwrap<MessageDto>(raw, 'message');
+  }
+
+  async pinConversation(
+    conversationId: string,
+    messageId: string | null,
+  ): Promise<MessageDto | null> {
+    const raw = await this.request<{ pinned_message?: MessageDto | null }>(
+      'PATCH',
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/pin`,
+      { body: { message_id: messageId } },
+    );
+    return raw?.pinned_message ?? null;
   }
 
   async deleteConversation(conversationId: string): Promise<void> {
@@ -844,6 +959,7 @@ export class WebTransport implements Transport {
   async uploadAttachment(
     file: File,
     onProgress?: UploadProgressHandler,
+    meta?: { durationMs?: number; waveform?: number[] },
   ): Promise<AttachmentDto> {
     const mime = file.type || 'application/octet-stream';
     const begin = await this.request<{ upload_id: string; chunk_size?: number }>(
@@ -887,10 +1003,17 @@ export class WebTransport implements Transport {
         });
       }
 
+      const completeBody =
+        meta?.durationMs !== undefined || meta?.waveform !== undefined
+          ? {
+              duration_ms: meta.durationMs,
+              waveform: meta.waveform,
+            }
+          : undefined;
       const raw = await this.request<{ attachment: AttachmentDto }>(
         'POST',
         `${uploadUrl}/complete`,
-        { timeoutMs: FILE_TIMEOUT_MS },
+        { timeoutMs: FILE_TIMEOUT_MS, body: completeBody },
       );
       const attachment = withSha(unwrap<AttachmentDto>(raw, 'attachment'));
       this.attachmentMimes.set(attachment.id, attachment.mime);
@@ -996,6 +1119,81 @@ export class WebTransport implements Transport {
       if (gifPreviewCache.get(id) === pending) gifPreviewCache.delete(id);
     });
     return pending;
+  }
+
+  async stickerPacks(): Promise<StickerPack[]> {
+    const raw = await this.request<{ items?: StickerPackDto[] } | StickerPackDto[]>(
+      'GET',
+      '/api/v1/sticker-packs',
+    );
+    return itemsOf(raw).map(toStickerPack);
+  }
+
+  async createStickerPack(title: string): Promise<StickerPack> {
+    const raw = await this.request<{ pack: StickerPackDto }>(
+      'POST',
+      '/api/v1/sticker-packs',
+      { body: { title } },
+    );
+    return toStickerPack(raw.pack);
+  }
+
+  async updateStickerPack(
+    id: string,
+    patch: { title?: string; hidden?: boolean },
+  ): Promise<StickerPack> {
+    const body: { title?: string; hidden?: boolean } = {};
+    if (patch.title !== undefined) body.title = patch.title;
+    if (patch.hidden !== undefined) body.hidden = patch.hidden;
+    const raw = await this.request<{ pack: StickerPackDto }>(
+      'PATCH',
+      `/api/v1/sticker-packs/${encodeURIComponent(id)}`,
+      { body },
+    );
+    return toStickerPack(raw.pack);
+  }
+
+  async deleteStickerPack(id: string): Promise<void> {
+    await this.request<void>(
+      'DELETE',
+      `/api/v1/sticker-packs/${encodeURIComponent(id)}`,
+    );
+  }
+
+  async addSticker(packId: string, blobSha: string): Promise<Sticker> {
+    const raw = await this.request<{ sticker: StickerDto }>(
+      'POST',
+      `/api/v1/sticker-packs/${encodeURIComponent(packId)}/stickers`,
+      { body: { blob_sha: blobSha } },
+    );
+    return toSticker(raw.sticker);
+  }
+
+  async deleteSticker(id: string): Promise<void> {
+    await this.request<void>('DELETE', `/api/v1/stickers/${encodeURIComponent(id)}`);
+  }
+
+  async sendSticker(
+    conversationId: string,
+    stickerId: string,
+    clientId?: string,
+  ): Promise<MessageDto[]> {
+    const raw = await this.request<MessageDto | { message?: MessageDto; messages?: MessageDto[] }>(
+      'POST',
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
+      {
+        body: {
+          client_id: clientId ?? newClientId(),
+          body: '',
+          kind: 'sticker',
+          payload: { sticker_id: stickerId },
+          attachment_ids: [],
+          reply_to_id: null,
+          forward_ids: [],
+        },
+      },
+    );
+    return unwrapMessages(raw);
   }
 
   async openUrl(url: string): Promise<void> {

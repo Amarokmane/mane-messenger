@@ -8,9 +8,12 @@ import type { Attachment, AttachmentKind, Message, ObjectKind, ObjectPayload } f
  */
 export const FILE_LIMIT = 50 * 1024 * 1024;
 export const IMAGE_LIMIT = 10 * 1024 * 1024;
+/** M21: лимит голосового — 5 минут / 25 МБ. */
+export const AUDIO_LIMIT = 25 * 1024 * 1024;
 
 const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 const VIDEO_MIMES = new Set(['video/mp4', 'video/webm']);
+const AUDIO_MIMES = new Set(['audio/webm', 'audio/ogg', 'audio/mp4', 'audio/mpeg', 'audio/wav']);
 const FILE_MIMES = new Set([
   'application/pdf',
   'text/plain',
@@ -21,28 +24,37 @@ const FILE_MIMES = new Set([
 /** Пустой mime не блокируем: тип определит сервер по сигнатуре (SPEC-FILES §6). */
 function supportedType(mime: string): boolean {
   if (!mime) return true;
-  return IMAGE_MIMES.has(mime) || VIDEO_MIMES.has(mime) || FILE_MIMES.has(mime);
+  return (
+    IMAGE_MIMES.has(mime) ||
+    VIDEO_MIMES.has(mime) ||
+    AUDIO_MIMES.has(mime) ||
+    FILE_MIMES.has(mime)
+  );
 }
 
 export function kindOf(mime: string): AttachmentKind {
   if (IMAGE_MIMES.has(mime) || mime.startsWith('image/')) return 'image';
   if (VIDEO_MIMES.has(mime) || mime.startsWith('video/')) return 'video';
+  if (AUDIO_MIMES.has(mime) || mime.startsWith('audio/')) return 'audio';
   return 'file';
 }
 
 export function limitFor(mime: string): number {
-  return kindOf(mime) === 'image' ? IMAGE_LIMIT : FILE_LIMIT;
+  const kind = kindOf(mime);
+  if (kind === 'image') return IMAGE_LIMIT;
+  if (kind === 'audio') return AUDIO_LIMIT;
+  return FILE_LIMIT;
 }
 
 /** Текст ошибки для пользователя; null — файл можно отправлять. */
 export function validateFile(file: File): string | null {
   const kind = kindOf(file.type);
-  const limit = kind === 'image' ? IMAGE_LIMIT : FILE_LIMIT;
+  const limit = kind === 'image' ? IMAGE_LIMIT : kind === 'audio' ? AUDIO_LIMIT : FILE_LIMIT;
 
   if (!supportedType(file.type)) return 'Тип файла не поддерживается';
   if (file.size === 0) return 'Файл пустой';
   if (file.size > limit) {
-    const name = kind === 'image' ? 'Картинка' : 'Файл';
+    const name = kind === 'image' ? 'Картинка' : kind === 'audio' ? 'Аудиофайл' : 'Файл';
     return `${name} больше ${formatSize(limit)}: ${formatSize(file.size)}`;
   }
 
@@ -78,6 +90,7 @@ export function attachmentLabel(attachment: Attachment): string {
   if (attachment.expired) return 'Файл больше не хранится';
   if (attachment.kind === 'image') return 'Фото';
   if (attachment.kind === 'video') return 'Видео';
+  if (attachment.kind === 'audio') return 'Голосовое сообщение';
   return `Файл: ${attachment.name}`;
 }
 
@@ -93,6 +106,7 @@ export interface AttachmentTransport {
   uploadAttachment(
     file: File,
     onProgress?: (sent: number, total: number) => void,
+    meta?: UploadMeta,
   ): Promise<unknown>;
   attachmentPath(sha: string): Maybe<string | null>;
   attachmentDownload(sha: string): Promise<unknown>;
@@ -151,10 +165,19 @@ export function toAttachment(raw: unknown): Attachment | null {
     name: typeof source.name === 'string' ? source.name : 'файл',
     mime: typeof source.mime === 'string' ? source.mime : 'application/octet-stream',
     size: typeof source.size === 'number' ? source.size : 0,
-    kind: kind === 'image' || kind === 'video' || kind === 'file' ? kind : 'file',
+    kind:
+      kind === 'image' || kind === 'video' || kind === 'audio' || kind === 'file'
+        ? kind
+        : 'file',
     width: typeof source.width === 'number' ? source.width : null,
     height: typeof source.height === 'number' ? source.height : null,
     durationMs: typeof source.duration_ms === 'number' ? source.duration_ms : null,
+    waveform: Array.isArray(source.waveform)
+      ? source.waveform
+          .filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
+          .slice(0, 80)
+          .map((value) => Math.max(0, Math.min(100, Math.round(value))))
+      : null,
     sha,
     thumb: typeof source.thumb === 'string' ? source.thumb : null,
     expired: source.expired === true,
@@ -202,14 +225,31 @@ export function attachmentsLabel(attachments: Attachment[]): string {
   const count = attachments.length;
   if (attachments.every((item) => item.kind === 'image')) return `Фото: ${count}`;
   if (attachments.every((item) => item.kind === 'video')) return `Видео: ${count}`;
+  if (attachments.every((item) => item.kind === 'audio')) return 'Голосовые сообщения';
   return `Вложения: ${count}`;
+}
+
+/** M21: метаданные голосового, уходят в `complete` вместе с байтами. */
+export interface UploadMeta {
+  /** 0–300000 мс. */
+  durationMs?: number;
+  /** До 80 сэмплов 0–100. */
+  waveform?: number[];
+}
+
+/** M21: результат записи до загрузки. */
+export interface RecordedVoice {
+  file: File;
+  durationMs: number;
+  waveform: number[];
 }
 
 export async function uploadFile(
   file: File,
   onProgress?: (sent: number, total: number) => void,
+  meta?: UploadMeta,
 ): Promise<Attachment> {
-  const raw = await requireApi().uploadAttachment(file, onProgress);
+  const raw = await requireApi().uploadAttachment(file, onProgress, meta);
   const attachment = toAttachment(raw);
   if (!attachment) throw new Error('Сервер не вернул вложение');
   return attachment;

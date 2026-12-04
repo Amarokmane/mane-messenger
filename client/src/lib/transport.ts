@@ -15,6 +15,13 @@ import type {
   BackgroundPreset,
   PushConfig,
   PushSubscriptionInput,
+  PrivacyEffect,
+  PrivacyException,
+  PrivacyRuleName,
+  PrivacyRules,
+  PrivacyView,
+  StickerDto,
+  StickerPackDto,
   StreamEvent,
   UserDto,
 } from './api-types';
@@ -31,7 +38,10 @@ import type {
   ResetToken,
 } from './admin/types';
 import { hasTauriBridge, invoke } from './ipc';
+import type { DeviceInfo } from './device';
 import type {
+  AttendanceState,
+  AttendanceStatus,
   AuthConfig,
   AuthSession,
   CreatedInvite,
@@ -42,6 +52,8 @@ import type {
   SearchOptions,
   SearchResults,
   SettingsView,
+  Sticker,
+  StickerPack,
   User,
 } from './types';
 import { WebTransport } from './web-transport';
@@ -107,8 +119,8 @@ export type UploadProgressHandler = (sent: number, total: number) => void;
 export interface Transport {
   // auth
   authConfig(): Promise<AuthConfig>;
-  authLogin(email: string, password: string): Promise<User>;
-  authRegister(input: AuthRegisterInput): Promise<User>;
+  authLogin(email: string, password: string, device?: DeviceInfo): Promise<User>;
+  authRegister(input: AuthRegisterInput, device?: DeviceInfo): Promise<User>;
   resetPassword(email: string, token: string, newPassword: string): Promise<void>;
   authMe(): Promise<User>;
   updateMe(input: ProfileUpdate): Promise<User>;
@@ -121,6 +133,16 @@ export interface Transport {
   // settings
   settingsGet(): Promise<SettingsView>;
   settingsSetServerUrl(url: string): Promise<SettingsView>;
+
+  // privacy (контракт §5 «Конфиденциальность», M28)
+  getPrivacy(): Promise<PrivacyView>;
+  updatePrivacy(rules: Partial<PrivacyRules>): Promise<PrivacyRules>;
+  setPrivacyException(
+    subjectId: string,
+    rule: PrivacyRuleName,
+    effect: PrivacyEffect,
+  ): Promise<PrivacyException>;
+  deletePrivacyException(subjectId: string, rule: PrivacyRuleName): Promise<void>;
 
   // appearance (контракт §5 «Внешний вид»)
   appearanceGet(): Promise<AppearanceEnvelope>;
@@ -172,15 +194,29 @@ export interface Transport {
   ): Promise<MessageDto[]>;
   /** `POST /api/v1/messages/{id}/vote`: заменить свой набор голосов. */
   votePoll(messageId: string, options: number[]): Promise<PollState>;
+  /** M27: `POST /api/v1/messages/{id}/attend`; `none` снимает голос. */
+  attendEvent(messageId: string, status: AttendanceStatus | 'none'): Promise<AttendanceState>;
   markRead(conversationId: string, upTo: string): Promise<void>;
   deleteConversation(conversationId: string): Promise<void>;
   deleteMessage(messageId: string, scope: DeleteScope): Promise<void>;
+  /** `PATCH /api/v1/messages/{id}`: автор меняет текст (M20). */
+  editMessage(messageId: string, body: string): Promise<MessageDto>;
+  /** `PATCH /api/v1/conversations/{id}/pin`: null открепляет (M20). */
+  pinConversation(
+    conversationId: string,
+    messageId: string | null,
+  ): Promise<MessageDto | null>;
   sendDelivered(ids: string[]): Promise<void>;
   sendTyping(conversationId: string): Promise<void>;
   uploadAvatar(bytes: Uint8Array, contentType: string): Promise<string | null>;
 
   // files (SPEC-FILES §4, §8)
-  uploadAttachment(file: File, onProgress?: UploadProgressHandler): Promise<AttachmentDto>;
+  /** M21: `meta` — длительность и волна голосового для `complete`. */
+  uploadAttachment(
+    file: File,
+    onProgress?: UploadProgressHandler,
+    meta?: { durationMs?: number; waveform?: number[] },
+  ): Promise<AttachmentDto>;
   attachmentPath(sha: string): Promise<string | null>;
   attachmentDownload(sha: string): Promise<unknown>;
   attachmentOpen(sha: string): Promise<unknown>;
@@ -193,6 +229,23 @@ export interface Transport {
   gifToAttachment(id: string): Promise<AttachmentDto>;
   /** Превью: в браузере object URL, в Tauri — `data:` URL из Rust. */
   gifPreview(id: string): Promise<string>;
+
+  // stickers (M24)
+  stickerPacks(): Promise<StickerPack[]>;
+  createStickerPack(title: string): Promise<StickerPack>;
+  updateStickerPack(
+    id: string,
+    patch: { title?: string; hidden?: boolean },
+  ): Promise<StickerPack>;
+  deleteStickerPack(id: string): Promise<void>;
+  addSticker(packId: string, blobSha: string): Promise<Sticker>;
+  deleteSticker(id: string): Promise<void>;
+  /** Отправка стикера сообщением `kind='sticker'`. */
+  sendSticker(
+    conversationId: string,
+    stickerId: string,
+    clientId?: string,
+  ): Promise<MessageDto[]>;
 
   // links (контракт §5 «Превью ссылок»)
   /** Браузер — новая вкладка, Tauri — системный браузер. */
@@ -323,6 +376,25 @@ function withSha(raw: AttachmentDto): AttachmentDto {
   return { ...raw, sha: raw.sha ?? raw.blob_sha };
 }
 
+/** M24: DTO стикера → camelCase для UI. */
+export function toSticker(raw: StickerDto): Sticker {
+  return {
+    id: raw.id,
+    blobSha: raw.blob_sha,
+    url: raw.url,
+    createdAt: raw.created_at,
+  };
+}
+
+export function toStickerPack(raw: StickerPackDto): StickerPack {
+  return {
+    id: raw.id,
+    title: raw.title,
+    hidden: raw.hidden,
+    stickers: (raw.stickers ?? []).map(toSticker),
+  };
+}
+
 /** Подписка на событие окна; возвращает функцию отписки. Без Tauri — no-op. */
 function subscribe<T>(event: string, handler: (payload: T) => void): () => void {
   let unlisten: (() => void) | null = null;
@@ -352,16 +424,23 @@ class TauriTransport implements Transport {
     return invoke<AuthConfig>('auth_config');
   }
 
-  authLogin(email: string, password: string): Promise<User> {
-    return invoke<User>('auth_login', { email, password });
+  authLogin(email: string, password: string, device?: DeviceInfo): Promise<User> {
+    return invoke<User>('auth_login', {
+      email,
+      password,
+      deviceId: device?.id,
+      deviceName: device?.name,
+    });
   }
 
-  authRegister(input: AuthRegisterInput): Promise<User> {
+  authRegister(input: AuthRegisterInput, device?: DeviceInfo): Promise<User> {
     return invoke<User>('auth_register', {
       email: input.email.trim(),
       password: input.password,
       displayName: input.displayName.trim(),
       code: input.code?.trim() || undefined,
+      deviceId: device?.id,
+      deviceName: device?.name,
     });
   }
 
@@ -411,6 +490,31 @@ class TauriTransport implements Transport {
 
   settingsSetServerUrl(url: string): Promise<SettingsView> {
     return invoke<SettingsView>('settings_set_server_url', { url });
+  }
+
+  getPrivacy(): Promise<PrivacyView> {
+    return invoke<PrivacyView>('privacy_get');
+  }
+
+  async updatePrivacy(rules: Partial<PrivacyRules>): Promise<PrivacyRules> {
+    const raw = await invoke<{ rules: PrivacyRules }>('privacy_update', { rules });
+    return raw.rules;
+  }
+
+  async setPrivacyException(
+    subjectId: string,
+    rule: PrivacyRuleName,
+    effect: PrivacyEffect,
+  ): Promise<PrivacyException> {
+    const raw = await invoke<{ exception: PrivacyException } | PrivacyException>(
+      'privacy_set_exception',
+      { subjectId, rule, effect },
+    );
+    return 'exception' in raw ? raw.exception : raw;
+  }
+
+  async deletePrivacyException(subjectId: string, rule: PrivacyRuleName): Promise<void> {
+    await invoke<null>('privacy_delete_exception', { subjectId, rule });
   }
 
   appearanceGet(): Promise<AppearanceEnvelope> {
@@ -632,6 +736,17 @@ class TauriTransport implements Transport {
     return 'poll' in raw ? raw.poll : raw;
   }
 
+  async attendEvent(
+    messageId: string,
+    status: AttendanceStatus | 'none',
+  ): Promise<AttendanceState> {
+    const raw = await invoke<AttendanceState | { attendance: AttendanceState }>(
+      'message_attend',
+      { messageId, status },
+    );
+    return 'attendance' in raw ? raw.attendance : raw;
+  }
+
   async markRead(conversationId: string, upTo: string): Promise<void> {
     await invoke<null>('conversation_read', { conversationId, upTo });
   }
@@ -642,6 +757,28 @@ class TauriTransport implements Transport {
 
   async deleteMessage(messageId: string, scope: DeleteScope): Promise<void> {
     await invoke<null>('message_delete', { messageId, scope });
+  }
+
+  async editMessage(messageId: string, body: string): Promise<MessageDto> {
+    const raw = await invoke<MessageDto | { message: MessageDto }>('message_edit', {
+      messageId,
+      body,
+    });
+    return 'message' in raw ? raw.message : raw;
+  }
+
+  async pinConversation(
+    conversationId: string,
+    messageId: string | null,
+  ): Promise<MessageDto | null> {
+    const raw = await invoke<MessageDto | null | { pinned_message: MessageDto | null }>(
+      'conversation_pin',
+      { conversationId, messageId },
+    );
+    if (raw !== null && typeof raw === 'object' && 'pinned_message' in raw) {
+      return raw.pinned_message;
+    }
+    return raw;
   }
 
   async sendDelivered(ids: string[]): Promise<void> {
@@ -671,6 +808,7 @@ class TauriTransport implements Transport {
   async uploadAttachment(
     file: File,
     onProgress?: UploadProgressHandler,
+    meta?: { durationMs?: number; waveform?: number[] },
   ): Promise<AttachmentDto> {
     let uploadId: string | null = null;
     const stop = onProgress
@@ -697,6 +835,8 @@ class TauriTransport implements Transport {
           path,
           name: file.name,
           mime,
+          durationMs: meta?.durationMs,
+          waveform: meta?.waveform,
         });
         return withSha(raw);
       }
@@ -706,6 +846,8 @@ class TauriTransport implements Transport {
         name: file.name,
         mime,
         base64: toBase64(bytes),
+        durationMs: meta?.durationMs,
+        waveform: meta?.waveform,
       });
       return withSha(raw);
     } finally {
@@ -761,6 +903,65 @@ class TauriTransport implements Transport {
 
   gifPreview(id: string): Promise<string> {
     return cachedGifPreview(id, () => invoke<string>('gif_preview', { id }));
+  }
+
+  async stickerPacks(): Promise<StickerPack[]> {
+    const raw = await invoke<StickerPackDto[] | ItemsResponse<StickerPackDto>>(
+      'sticker_packs',
+    );
+    return itemsOf(raw).map(toStickerPack);
+  }
+
+  async createStickerPack(title: string): Promise<StickerPack> {
+    const raw = await invoke<StickerPackDto | { pack: StickerPackDto }>(
+      'sticker_pack_create',
+      { title },
+    );
+    return toStickerPack(unwrap<StickerPackDto>(raw, 'pack'));
+  }
+
+  async updateStickerPack(
+    id: string,
+    patch: { title?: string; hidden?: boolean },
+  ): Promise<StickerPack> {
+    const raw = await invoke<StickerPackDto | { pack: StickerPackDto }>(
+      'sticker_pack_update',
+      { packId: id, title: patch.title, hidden: patch.hidden },
+    );
+    return toStickerPack(unwrap<StickerPackDto>(raw, 'pack'));
+  }
+
+  async deleteStickerPack(id: string): Promise<void> {
+    await invoke<null>('sticker_pack_delete', { packId: id });
+  }
+
+  async addSticker(packId: string, blobSha: string): Promise<Sticker> {
+    const raw = await invoke<StickerDto | { sticker: StickerDto }>('sticker_add', {
+      packId,
+      blobSha,
+    });
+    return toSticker(unwrap<StickerDto>(raw, 'sticker'));
+  }
+
+  async deleteSticker(id: string): Promise<void> {
+    await invoke<null>('sticker_delete', { stickerId: id });
+  }
+
+  async sendSticker(
+    conversationId: string,
+    stickerId: string,
+    clientId?: string,
+  ): Promise<MessageDto[]> {
+    return this.sendMessage(
+      conversationId,
+      '',
+      [],
+      null,
+      [],
+      clientId,
+      'sticker' as unknown as ObjectKind,
+      { sticker_id: stickerId } as unknown as ObjectPayload,
+    );
   }
 
   async openUrl(url: string): Promise<void> {

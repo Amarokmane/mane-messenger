@@ -33,7 +33,9 @@ use ulid::Ulid;
 use crate::{
     auth,
     config::{Config, LogFormat, RegistrationMode},
-    db, http,
+    db,
+    error::RequestId,
+    http,
     metrics::{MetricsHistory, Sample},
 };
 
@@ -594,6 +596,136 @@ async fn sessions_list_marks_current_and_revokes_by_id() {
 }
 
 #[tokio::test]
+async fn device_fields_are_saved_and_exposed_in_sessions() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/auth/register",
+            Some(json!({
+                "email": "a@b.c",
+                "password": PASSWORD,
+                "display_name": "Test",
+                "code": INVITE,
+                "device_id": "dev-0",
+                "device_name": "Windows · приложение",
+            })),
+            None,
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Тело приоритетнее заголовков.
+    let mut req = request(
+        Method::POST,
+        "/api/v1/auth/login",
+        Some(json!({
+            "email": "a@b.c",
+            "password": PASSWORD,
+            "device_id": "dev-1",
+            "device_name": "Windows · приложение",
+        })),
+        None,
+        true,
+    );
+    req.headers_mut()
+        .insert("x-device-id", HeaderValue::from_static("ignored"));
+    let (status, headers, _) = send(&server.app, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie = cookie_from(&headers);
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/auth/sessions",
+            None,
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let current = body["items"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["current"] == Value::Bool(true))
+        })
+        .expect("current session");
+    assert_eq!(current["device_id"], "dev-1");
+    assert_eq!(current["device_name"], "Windows · приложение");
+
+    // Только заголовки: тело без полей устройства.
+    let mut req = request(
+        Method::POST,
+        "/api/v1/auth/login",
+        Some(json!({ "email": "a@b.c", "password": PASSWORD })),
+        None,
+        true,
+    );
+    req.headers_mut()
+        .insert("x-device-id", HeaderValue::from_static("dev-2"));
+    req.headers_mut()
+        .insert("x-device-name", HeaderValue::from_static("Chrome web"));
+    let (status, headers, _) = send(&server.app, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie = cookie_from(&headers);
+
+    let (_, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/auth/sessions",
+            None,
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    let current = body["items"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["current"] == Value::Bool(true))
+        })
+        .expect("current session");
+    assert_eq!(current["device_id"], "dev-2");
+    assert_eq!(current["device_name"], "Chrome web");
+
+    // Вход без устройства не ломается, поля остаются null.
+    let (status, cookie) = login(&server, "a@b.c", PASSWORD).await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie = cookie.expect("cookie");
+    let (_, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/auth/sessions",
+            None,
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    let current = body["items"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["current"] == Value::Bool(true))
+        })
+        .expect("current session");
+    assert_eq!(current["device_id"], Value::Null);
+    assert_eq!(current["device_name"], Value::Null);
+}
+
+#[tokio::test]
 async fn csrf_header_is_required_for_post() {
     let server = setup(RegistrationMode::Open, None).await;
     let (status, _, body) = send(
@@ -969,6 +1101,7 @@ async fn saved_conversation_is_idempotent_and_unreadless() {
         .expect("saved conversation");
     assert_eq!(saved["saved"], true);
     assert_eq!(saved["unread"], 0);
+    assert!(saved["first_unread_id"].is_null());
 
     let (status, body) = messages_page(&server, &cookie, &conversation_id, "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -2627,12 +2760,21 @@ async fn complete_upload(
     cookie: &str,
     upload_id: &str,
 ) -> (StatusCode, Value) {
+    complete_upload_with(server, cookie, upload_id, None).await
+}
+
+async fn complete_upload_with(
+    server: &TestServer,
+    cookie: &str,
+    upload_id: &str,
+    metadata: Option<Value>,
+) -> (StatusCode, Value) {
     let (status, _, body) = send(
         &server.app,
         request(
             Method::POST,
             &format!("/api/v1/uploads/{upload_id}/complete"),
-            None,
+            metadata,
             Some(cookie),
             true,
         ),
@@ -2746,6 +2888,123 @@ async fn upload_chunks_complete_attachment_and_preview() {
     let thumb = image::load_from_memory(&thumb).expect("thumb decodes");
     assert_eq!(thumb.width().max(thumb.height()), 320);
     assert_eq!((thumb.width(), thumb.height()), (320, 240));
+}
+
+const AUDIO_BYTES: &[u8] = b"\x1A\x45\xDF\xA3\x01voice";
+
+async fn upload_audio(
+    server: &TestServer,
+    cookie: &str,
+    name: &str,
+    metadata: Option<Value>,
+) -> (StatusCode, Value) {
+    let (status, created) =
+        create_upload(server, cookie, AUDIO_BYTES.len(), "audio/webm", name).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let upload_id = created["upload_id"]
+        .as_str()
+        .expect("upload id")
+        .to_string();
+    let (status, body) = put_chunk(server, cookie, &upload_id, 0, AUDIO_BYTES).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    complete_upload_with(server, cookie, &upload_id, metadata).await
+}
+
+#[tokio::test]
+async fn audio_upload_stores_duration_and_waveform() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a, cookie) = new_user(&server, "voice@b.c", Some(INVITE)).await;
+
+    let (status, body) = upload_audio(
+        &server,
+        &cookie,
+        "voice.webm",
+        Some(json!({ "duration_ms": 4200, "waveform": [0, 35, 100, 12] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let attachment = &body["attachment"];
+    assert_eq!(attachment["kind"], "audio");
+    assert_eq!(attachment["mime"], "audio/webm");
+    assert_eq!(attachment["duration_ms"], 4200);
+    assert_eq!(attachment["waveform"], json!([0, 35, 100, 12]));
+
+    let (status, body) = upload_audio(&server, &cookie, "empty.webm", None).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["attachment"]["kind"], "audio");
+    assert!(body["attachment"]["duration_ms"].is_null());
+    assert!(body["attachment"]["waveform"].is_null());
+
+    let (status, _, meta) = send(
+        &server.app,
+        request(
+            Method::GET,
+            &format!(
+                "/api/v1/attachments/{}",
+                body["attachment"]["id"].as_str().expect("attachment id")
+            ),
+            None,
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{meta}");
+    assert!(meta["attachment"]["waveform"].is_null());
+}
+
+#[tokio::test]
+async fn audio_metadata_validation_rejects_out_of_range() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a, cookie) = new_user(&server, "badvoice@b.c", Some(INVITE)).await;
+
+    let (status, body) = upload_audio(
+        &server,
+        &cookie,
+        "edge.webm",
+        Some(json!({ "duration_ms": 300_000, "waveform": [0, 100] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    for metadata in [
+        json!({ "duration_ms": -1 }),
+        json!({ "duration_ms": 300_001 }),
+        json!({ "waveform": [0, 1, 101] }),
+        json!({ "waveform": vec![50; 81] }),
+        json!({ "waveform": ["loud"] }),
+    ] {
+        let (status, body) = upload_audio(&server, &cookie, "bad.webm", Some(metadata)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn audio_metadata_ignored_for_non_audio_and_old_rows_are_null() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a, cookie) = new_user(&server, "old@b.c", Some(INVITE)).await;
+
+    let bytes = png_bytes(8, 8);
+    let (status, created) =
+        create_upload(&server, &cookie, bytes.len(), "image/png", "pic.png").await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let upload_id = created["upload_id"]
+        .as_str()
+        .expect("upload id")
+        .to_string();
+    let (status, _) = put_chunk(&server, &cookie, &upload_id, 0, &bytes).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = complete_upload_with(
+        &server,
+        &cookie,
+        &upload_id,
+        Some(json!({ "duration_ms": 5000, "waveform": [50] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["attachment"]["kind"], "image");
+    assert!(body["attachment"]["duration_ms"].is_null());
+    assert!(body["attachment"]["waveform"].is_null());
 }
 
 /// Минимальный «mp4»: сигнатура `ftyp` на месте, декодируемого потока нет.
@@ -5830,6 +6089,137 @@ async fn group_unread_uses_member_cursor_and_ignores_system() {
     assert_eq!(items[1]["kind"], "text");
 }
 
+/// M19: `first_unread_id` — первый чужой не-системный id после курсора
+/// участника, обнуляется mark_read и сдвигается на новое сообщение.
+#[tokio::test]
+async fn first_unread_id_tracks_cursor_for_direct_and_group() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_, a_cookie) = new_user(&server, "fa@b.c", Some(INVITE)).await;
+    let (b_id, b_cookie) = new_user(&server, "fb@b.c", None).await;
+
+    let direct_id = open_conversation(&server, &a_cookie, "fb@b.c").await;
+
+    let first_unread_for = |cookie: &str, conversation_id: &str| {
+        let app = server.app.clone();
+        let cookie = cookie.to_string();
+        let conversation_id = conversation_id.to_string();
+        async move {
+            let (_, _, body) = send(
+                &app,
+                request(
+                    Method::GET,
+                    "/api/v1/conversations",
+                    None,
+                    Some(&cookie),
+                    false,
+                ),
+            )
+            .await;
+            let items = body["items"].as_array().expect("items");
+            let item = items
+                .iter()
+                .find(|item| item["id"] == conversation_id.as_str())
+                .expect("conversation");
+            item["first_unread_id"].clone()
+        }
+    };
+
+    let (status, body) = send_text(
+        &server,
+        &a_cookie,
+        &direct_id,
+        &Ulid::new().to_string(),
+        "d1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let direct_first = body["message"]["id"].as_str().expect("mid").to_string();
+    assert_eq!(
+        first_unread_for(&b_cookie, &direct_id).await,
+        json!(direct_first)
+    );
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            &format!("/api/v1/conversations/{direct_id}/read"),
+            Some(json!({ "up_to": direct_first })),
+            Some(&b_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(first_unread_for(&b_cookie, &direct_id).await.is_null());
+
+    let (status, body) = send_text(
+        &server,
+        &a_cookie,
+        &direct_id,
+        &Ulid::new().to_string(),
+        "d2",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let direct_second = body["message"]["id"].as_str().expect("mid").to_string();
+    assert_eq!(
+        first_unread_for(&b_cookie, &direct_id).await,
+        json!(direct_second)
+    );
+
+    let (status, body) = create_group(&server, &a_cookie, "Непрочитанное", &[&b_id]).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let group_id = body["conversation"]["id"].as_str().expect("id").to_string();
+
+    let (status, body) = send_text(
+        &server,
+        &a_cookie,
+        &group_id,
+        &Ulid::new().to_string(),
+        "g1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let group_first = body["message"]["id"].as_str().expect("mid").to_string();
+    // Системное сообщение о создании группы не становится первым непрочитанным.
+    assert_eq!(
+        first_unread_for(&b_cookie, &group_id).await,
+        json!(group_first)
+    );
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            &format!("/api/v1/conversations/{group_id}/read"),
+            Some(json!({ "up_to": group_first })),
+            Some(&b_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(first_unread_for(&b_cookie, &group_id).await.is_null());
+
+    let (status, body) = send_text(
+        &server,
+        &a_cookie,
+        &group_id,
+        &Ulid::new().to_string(),
+        "g2",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let group_second = body["message"]["id"].as_str().expect("mid").to_string();
+    assert_eq!(
+        first_unread_for(&b_cookie, &group_id).await,
+        json!(group_second)
+    );
+    // Собственные сообщения и для автора не создают непрочитанных.
+    assert!(first_unread_for(&a_cookie, &group_id).await.is_null());
+}
+
 #[tokio::test]
 async fn group_member_rights_add_remove_and_rename() {
     let server = setup(RegistrationMode::Open, None).await;
@@ -6920,6 +7310,247 @@ async fn poll_vote_broadcasts_message_poll() {
     assert_eq!(frame["poll"]["my_vote"], json!([]));
 }
 
+// --- M27: события, участие и напоминания ---
+
+async fn attend(
+    server: &TestServer,
+    cookie: &str,
+    message_id: &str,
+    status: &str,
+) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            &format!("/api/v1/messages/{message_id}/attend"),
+            Some(json!({ "status": status })),
+            Some(cookie),
+            true,
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+async fn post_event(
+    server: &TestServer,
+    cookie: &str,
+    conversation_id: &str,
+    title: &str,
+    starts_at: i64,
+) -> Value {
+    let (status, body) = post_message(
+        server,
+        cookie,
+        conversation_id,
+        json!({
+            "client_id": Ulid::new().to_string(),
+            "kind": "event",
+            "payload": { "title": title, "starts_at": starts_at }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["message"].clone()
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as i64)
+}
+
+#[tokio::test]
+async fn event_attendance_counts_and_returns_dto() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "ea@b.c", Some(INVITE)).await;
+    let (b_id, b_cookie) = new_user(&server, "eb@b.c", None).await;
+    let (_c_id, c_cookie) = new_user(&server, "ec@b.c", None).await;
+    let conversation_id = open_conversation(&server, &a_cookie, "eb@b.c").await;
+
+    let event = post_event(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        "Встреча",
+        now_ms() + 3_600_000,
+    )
+    .await;
+    let event_id = event["id"].as_str().expect("event id").to_string();
+    assert_eq!(event["attendance"]["count"], 0);
+    assert!(event["attendance"]["my_status"].is_null());
+
+    let (status, body) = attend(&server, &b_cookie, &event_id, "going").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["attendance"]["count"], 1);
+    assert_eq!(body["attendance"]["my_status"], "going");
+
+    let (status, page) = messages_page(&server, &b_cookie, &conversation_id, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let dto = page["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["id"] == event_id.as_str())
+        .expect("event dto");
+    assert_eq!(dto["attendance"]["count"], 1);
+    assert_eq!(dto["attendance"]["my_status"], "going");
+
+    let (status, page) = messages_page(&server, &a_cookie, &conversation_id, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let dto = page["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["id"] == event_id.as_str())
+        .expect("event dto");
+    assert_eq!(dto["attendance"]["count"], 1);
+    assert!(dto["attendance"]["my_status"].is_null());
+
+    let (status, body) = attend(&server, &b_cookie, &event_id, "declined").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["attendance"]["count"], 0);
+    assert_eq!(body["attendance"]["my_status"], "declined");
+
+    let (status, body) = attend(&server, &b_cookie, &event_id, "none").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["attendance"]["count"], 0);
+    assert!(body["attendance"]["my_status"].is_null());
+
+    // Чужой для беседы не может голосовать; текст — не событие.
+    let (status, _) = attend(&server, &c_cookie, &event_id, "going").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, text) = send_text(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &Ulid::new().to_string(),
+        "не событие",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let text_id = text["message"]["id"].as_str().expect("text id");
+    let (status, _) = attend(&server, &b_cookie, text_id, "going").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // b — участник: id нужен только для проверки, что голосов больше нет.
+    let _ = b_id;
+}
+
+#[tokio::test]
+async fn event_attend_broadcasts_personalized_frame() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "ewa@b.c", Some(INVITE)).await;
+    let (_b_id, b_cookie) = new_user(&server, "ewb@b.c", None).await;
+    let conversation_id = open_conversation(&server, &a_cookie, "ewb@b.c").await;
+    let event = post_event(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        "Созвон",
+        now_ms() + 600_000,
+    )
+    .await;
+    let event_id = event["id"].as_str().expect("event id").to_string();
+
+    let addr = ws_addr(&server).await;
+    let mut client = WsClient::connect(addr, &b_cookie).await;
+    assert_eq!(client.recv_json().await["t"], "hello");
+
+    let (status, _) = attend(&server, &a_cookie, &event_id, "going").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let frame = client.recv_json().await;
+            if frame["t"] == "message.event" {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("message.event frame");
+    assert_eq!(frame["id"], event_id.as_str());
+    assert_eq!(frame["attendance"]["count"], 1);
+    assert!(frame["attendance"]["my_status"].is_null());
+
+    let (status, _) = attend(&server, &b_cookie, &event_id, "going").await;
+    assert_eq!(status, StatusCode::OK);
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let frame = client.recv_json().await;
+            if frame["t"] == "message.event" && frame["attendance"]["count"] == 2 {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("second message.event frame");
+    assert_eq!(frame["attendance"]["my_status"], "going");
+}
+
+#[tokio::test]
+async fn event_reminders_select_going_members_and_deduplicate() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (a_id, a_cookie) = new_user(&server, "ra@b.c", Some(INVITE)).await;
+    let (b_id, b_cookie) = new_user(&server, "rb@b.c", None).await;
+    let (c_id, c_cookie) = new_user(&server, "rc@b.c", None).await;
+    let (status, group) = create_group(&server, &a_cookie, "События", &[&b_id, &c_id]).await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    let conversation_id = group["conversation"]["id"]
+        .as_str()
+        .expect("group id")
+        .to_string();
+
+    let now = now_ms();
+    let starts_at = now + 10 * 60 * 1000;
+    let event = post_event(&server, &a_cookie, &conversation_id, "Планёрка", starts_at).await;
+    let event_id = event["id"].as_str().expect("event id").to_string();
+
+    for (cookie, status) in [
+        (&a_cookie, "going"),
+        (&b_cookie, "going"),
+        (&c_cookie, "declined"),
+    ] {
+        let (code, body) = attend(&server, cookie, &event_id, status).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+    }
+
+    let dispatches = crate::events::run_reminders_once(&server.pool, now)
+        .await
+        .expect("first reminder pass");
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].message_id, event_id);
+    assert_eq!(dispatches[0].body, "Планёрка начнётся через 15 минут");
+    let mut recipients: Vec<String> = dispatches[0]
+        .recipients
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    recipients.sort();
+    let mut expected = vec![a_id, b_id];
+    expected.sort();
+    assert_eq!(recipients, expected);
+
+    let again = crate::events::run_reminders_once(&server.pool, now)
+        .await
+        .expect("dedup pass");
+    assert!(again.is_empty());
+
+    let dispatches = crate::events::run_reminders_once(&server.pool, starts_at)
+        .await
+        .expect("start pass");
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].body, "Планёрка начинается");
+    assert_eq!(dispatches[0].recipients.len(), 2);
+
+    let again = crate::events::run_reminders_once(&server.pool, starts_at)
+        .await
+        .expect("start dedup pass");
+    assert!(again.is_empty());
+}
+
 // --- M15: приём приглашений и групповые ссылки ---
 
 async fn group_invite(
@@ -7753,4 +8384,1429 @@ async fn group_text_message_reports_only_member_mentions() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["message"]["mentions"], json!([]));
+}
+
+async fn edit_message(
+    server: &TestServer,
+    cookie: &str,
+    message_id: &str,
+    body: &str,
+) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::PATCH,
+            &format!("/api/v1/messages/{message_id}"),
+            Some(json!({ "body": body })),
+            Some(cookie),
+            true,
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+async fn pin_message(
+    server: &TestServer,
+    cookie: &str,
+    conversation_id: &str,
+    message_id: Option<&str>,
+) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::PATCH,
+            &format!("/api/v1/conversations/{conversation_id}/pin"),
+            Some(json!({ "message_id": message_id })),
+            Some(cookie),
+            true,
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+#[tokio::test]
+async fn message_edit_author_only_validation_and_fts() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_, a_cookie) = new_user(&server, "ea@b.c", Some(INVITE)).await;
+    let (_, b_cookie) = new_user(&server, "eb@b.c", None).await;
+    let conversation_id = open_conversation(&server, &a_cookie, "eb@b.c").await;
+
+    let (status, body) = send_text(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &Ulid::new().to_string(),
+        "old needle text",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let message_id = body["message"]["id"].as_str().expect("id").to_string();
+
+    let (status, body) = edit_message(&server, &a_cookie, &message_id, "new needle text").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["message"]["body"], "new needle text");
+    assert!(body["message"]["edited_at"].as_i64().is_some());
+
+    // Чужой участник править не может.
+    let (status, _) = edit_message(&server, &b_cookie, &message_id, "взлом").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Пустой текст и слишком длинный — 400.
+    let (status, _) = edit_message(&server, &a_cookie, &message_id, "   ").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let long = "я".repeat(4097);
+    let (status, _) = edit_message(&server, &a_cookie, &message_id, &long).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // FTS: новый текст находится, старый — нет.
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/messages/search?q=needle",
+            None,
+            Some(&a_cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["items"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .any(|item| item["id"] == message_id));
+    let (_, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/messages/search?q=old",
+            None,
+            Some(&a_cookie),
+            false,
+        ),
+    )
+    .await;
+    assert!(!body["items"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .any(|item| item["id"] == message_id));
+
+    // Объект M9 редактировать нельзя.
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            &format!("/api/v1/conversations/{conversation_id}/messages"),
+            Some(json!({
+                "client_id": Ulid::new().to_string(),
+                "kind": "poll",
+                "payload": { "question": "Куда?", "options": ["A", "B"] }
+            })),
+            Some(&a_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let poll_id = body["message"]["id"].as_str().expect("poll id").to_string();
+    let (status, _) = edit_message(&server, &a_cookie, &poll_id, "нельзя").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Системное сообщение тоже нельзя (автор — создатель группы после rename).
+    let (b_id, _b_cookie2) = new_user(&server, "ec@b.c", None).await;
+    let (status, body) = create_group(&server, &a_cookie, "Правка", &[&b_id]).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let group_id = body["conversation"]["id"]
+        .as_str()
+        .expect("group")
+        .to_string();
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::PATCH,
+            &format!("/api/v1/conversations/{group_id}"),
+            Some(json!({ "title": "Новое имя" })),
+            Some(&a_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            &format!("/api/v1/conversations/{group_id}/messages"),
+            None,
+            Some(&a_cookie),
+            false,
+        ),
+    )
+    .await;
+    let system_id = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["kind"] == "system")
+        .and_then(|item| item["id"].as_str())
+        .expect("system message")
+        .to_string();
+    let (status, _) = edit_message(&server, &a_cookie, &system_id, "нельзя").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn conversation_pin_rights_and_validation() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_, a_cookie) = new_user(&server, "pa@b.c", Some(INVITE)).await;
+    let (b_id, b_cookie) = new_user(&server, "pb@b.c", None).await;
+    let (c_id, _c_cookie) = new_user(&server, "pc@b.c", None).await;
+
+    // Direct: закрепить может любой участник.
+    let direct_id = open_conversation(&server, &a_cookie, "pb@b.c").await;
+    let (status, body) = send_text(
+        &server,
+        &a_cookie,
+        &direct_id,
+        &Ulid::new().to_string(),
+        "закрепи меня",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let direct_message_id = body["message"]["id"].as_str().expect("id").to_string();
+
+    let (status, body) =
+        pin_message(&server, &b_cookie, &direct_id, Some(&direct_message_id)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pinned_message"]["id"], direct_message_id);
+    assert!(body["pinned_message"]["sender"].is_object());
+
+    let (status, body) = group_conversation(&server, &a_cookie, &direct_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["conversation"]["pinned_message_id"], direct_message_id);
+    assert_eq!(
+        body["conversation"]["pinned_message"]["id"],
+        direct_message_id
+    );
+
+    let (status, body) = pin_message(&server, &b_cookie, &direct_id, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["pinned_message"].is_null());
+    let (_, body) = group_conversation(&server, &a_cookie, &direct_id).await;
+    assert!(body["conversation"]["pinned_message_id"].is_null());
+
+    // Группа: member не может, owner может.
+    let (status, body) = create_group(&server, &a_cookie, "Закреп", &[&b_id, &c_id]).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let group_id = body["conversation"]["id"]
+        .as_str()
+        .expect("group")
+        .to_string();
+    let (status, body) = send_text(
+        &server,
+        &b_cookie,
+        &group_id,
+        &Ulid::new().to_string(),
+        "сообщение участника",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let group_message_id = body["message"]["id"].as_str().expect("id").to_string();
+
+    let (status, _) = pin_message(&server, &b_cookie, &group_id, Some(&group_message_id)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = pin_message(&server, &a_cookie, &group_id, Some(&group_message_id)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pinned_message"]["id"], group_message_id);
+
+    // Чужое сообщение из другой беседы закрепить нельзя.
+    let (status, _) = pin_message(&server, &a_cookie, &group_id, Some(&direct_message_id)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Удалённое «у всех» закрепить нельзя.
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::DELETE,
+            &format!("/api/v1/messages/{group_message_id}"),
+            Some(json!({ "scope": "all" })),
+            Some(&b_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = pin_message(&server, &a_cookie, &group_id, Some(&group_message_id)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+// --- M24: стикеры ---
+
+async fn create_sticker_pack(server: &TestServer, cookie: &str, title: &str) -> Value {
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/sticker-packs",
+            Some(json!({ "title": title })),
+            Some(cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["pack"].clone()
+}
+
+async fn add_sticker_to_pack(
+    server: &TestServer,
+    cookie: &str,
+    pack_id: &str,
+    sha: &str,
+) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            &format!("/api/v1/sticker-packs/{pack_id}/stickers"),
+            Some(json!({ "blob_sha": sha })),
+            Some(cookie),
+            true,
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+async fn upload_sticker_png(server: &TestServer, cookie: &str) -> (String, Vec<u8>) {
+    let bytes = png_bytes(64, 64);
+    let (status, body) = upload_file(server, cookie, "image/png", "sticker.png", &bytes).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    (
+        body["attachment"]["blob_sha"]
+            .as_str()
+            .expect("blob sha")
+            .to_string(),
+        bytes,
+    )
+}
+
+async fn send_sticker_message(
+    server: &TestServer,
+    cookie: &str,
+    conversation_id: &str,
+    sticker_id: &str,
+) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            &format!("/api/v1/conversations/{conversation_id}/messages"),
+            Some(json!({
+                "client_id": Ulid::new().to_string(),
+                "kind": "sticker",
+                "payload": { "sticker_id": sticker_id },
+            })),
+            Some(cookie),
+            true,
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+#[tokio::test]
+async fn sticker_packs_crud_and_foreign_isolation() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (a_id, a_cookie) = new_user(&server, "sticker-a@b.c", Some(INVITE)).await;
+    let (_b_id, b_cookie) = new_user(&server, "sticker-b@b.c", None).await;
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/sticker-packs",
+            None,
+            Some(&a_cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["items"].as_array().expect("items").is_empty());
+
+    // title обрезается, пустой и слишком длинный — 400.
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/sticker-packs",
+            Some(json!({ "title": "   " })),
+            Some(&a_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/sticker-packs",
+            Some(json!({ "title": "x".repeat(65) })),
+            Some(&a_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let pack = create_sticker_pack(&server, &a_cookie, "  Cats  ").await;
+    assert_eq!(pack["title"], "Cats");
+    assert_eq!(pack["hidden"], false);
+    assert!(pack["stickers"].as_array().expect("stickers").is_empty());
+    let pack_id = pack["id"].as_str().expect("pack id").to_string();
+
+    // Переименование и скрытие.
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::PATCH,
+            &format!("/api/v1/sticker-packs/{pack_id}"),
+            Some(json!({ "title": "Dogs", "hidden": true })),
+            Some(&a_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pack"]["title"], "Dogs");
+    assert_eq!(body["pack"]["hidden"], true);
+
+    // Пустой PATCH — 400.
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::PATCH,
+            &format!("/api/v1/sticker-packs/{pack_id}"),
+            Some(json!({})),
+            Some(&a_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Чужие наборы не видны и не меняются.
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/sticker-packs",
+            None,
+            Some(&b_cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["items"].as_array().expect("items").is_empty());
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::PATCH,
+            &format!("/api/v1/sticker-packs/{pack_id}"),
+            Some(json!({ "title": "Hacked" })),
+            Some(&b_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (sha, _bytes) = upload_sticker_png(&server, &a_cookie).await;
+    let (status, _) = add_sticker_to_pack(&server, &b_cookie, &pack_id, &sha).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, body) = add_sticker_to_pack(&server, &a_cookie, &pack_id, &sha).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let sticker_id = body["sticker"]["id"]
+        .as_str()
+        .expect("sticker id")
+        .to_string();
+    assert_eq!(body["sticker"]["blob_sha"], sha);
+    assert_eq!(body["sticker"]["url"], format!("/api/v1/blobs/{sha}"));
+
+    // Дубликат блоба в наборе — 409.
+    let (status, body) = add_sticker_to_pack(&server, &a_cookie, &pack_id, &sha).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(error_code(&body), "sticker_duplicate");
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/sticker-packs",
+            None,
+            Some(&a_cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let packs = body["items"].as_array().expect("items");
+    assert_eq!(packs.len(), 1);
+    assert_eq!(packs[0]["hidden"], true);
+    assert_eq!(packs[0]["stickers"][0]["id"], sticker_id);
+
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::DELETE,
+            &format!("/api/v1/stickers/{sticker_id}"),
+            None,
+            Some(&a_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Чужой стикер удалить нельзя.
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::DELETE,
+            &format!("/api/v1/stickers/{sticker_id}"),
+            None,
+            Some(&b_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::DELETE,
+            &format!("/api/v1/sticker-packs/{pack_id}"),
+            None,
+            Some(&b_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::DELETE,
+            &format!("/api/v1/sticker-packs/{pack_id}"),
+            None,
+            Some(&a_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/sticker-packs",
+            None,
+            Some(&a_cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["items"].as_array().expect("items").is_empty());
+    let _ = a_id;
+}
+
+#[tokio::test]
+async fn sticker_add_rejects_foreign_blob_wrong_mime_and_size() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "sticker-mime-a@b.c", Some(INVITE)).await;
+    let (_b_id, b_cookie) = new_user(&server, "sticker-mime-b@b.c", None).await;
+    let pack = create_sticker_pack(&server, &a_cookie, "Checks").await;
+    let pack_id = pack["id"].as_str().expect("pack id").to_string();
+
+    // GIF загружается как файл, но стикером быть не может.
+    let (status, body) =
+        upload_file(&server, &a_cookie, "image/gif", "anim.gif", MINIMAL_GIF).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let gif_sha = body["attachment"]["blob_sha"]
+        .as_str()
+        .expect("gif sha")
+        .to_string();
+    let (status, _) = add_sticker_to_pack(&server, &a_cookie, &pack_id, &gif_sha).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Больше 512 КиБ.
+    let mut big = png_bytes(16, 16);
+    big.resize(512 * 1024 + 1, 0);
+    let (status, body) = upload_file(&server, &a_cookie, "image/png", "big.png", &big).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let big_sha = body["attachment"]["blob_sha"]
+        .as_str()
+        .expect("big sha")
+        .to_string();
+    let (status, _) = add_sticker_to_pack(&server, &a_cookie, &pack_id, &big_sha).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Блоб загружен другим пользователем.
+    let (foreign_sha, _) = upload_sticker_png(&server, &b_cookie).await;
+    let (status, _) = add_sticker_to_pack(&server, &a_cookie, &pack_id, &foreign_sha).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Несуществующий блоб и мусорный sha.
+    let (status, _) = add_sticker_to_pack(&server, &a_cookie, &pack_id, &"a".repeat(64)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = add_sticker_to_pack(&server, &a_cookie, &pack_id, "not-a-sha").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn sticker_limits_are_enforced() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (a_id, a_cookie) = new_user(&server, "sticker-limits@b.c", Some(INVITE)).await;
+    let pack = create_sticker_pack(&server, &a_cookie, "Full").await;
+    let pack_id = pack["id"].as_str().expect("pack id").to_string();
+
+    for index in 0..120 {
+        sqlx::query(
+            "INSERT INTO stickers (id, pack_id, blob_sha, created_at, sort_order) \
+             VALUES (?, ?, ?, 1, ?)",
+        )
+        .bind(Ulid::new().to_string())
+        .bind(&pack_id)
+        .bind(format!("{index:064x}"))
+        .bind(index)
+        .execute(&server.pool)
+        .await
+        .expect("seed sticker");
+    }
+    let (sha, _) = upload_sticker_png(&server, &a_cookie).await;
+    let (status, _) = add_sticker_to_pack(&server, &a_cookie, &pack_id, &sha).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 50 наборов включая уже созданный.
+    for _ in 0..49 {
+        sqlx::query(
+            "INSERT INTO sticker_packs (id, user_id, title, hidden, created_at, updated_at) \
+             VALUES (?, ?, 'Extra', 0, 1, 1)",
+        )
+        .bind(Ulid::new().to_string())
+        .bind(&a_id)
+        .execute(&server.pool)
+        .await
+        .expect("seed pack");
+    }
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/sticker-packs",
+            Some(json!({ "title": "One more" })),
+            Some(&a_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
+async fn sticker_message_in_direct_is_visible_to_recipient() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (a_id, a_cookie) = new_user(&server, "sticker-direct-a@b.c", Some(INVITE)).await;
+    let (_b_id, b_cookie) = new_user(&server, "sticker-direct-b@b.c", None).await;
+    let conversation_id = open_conversation(&server, &a_cookie, "sticker-direct-b@b.c").await;
+
+    let (sha, bytes) = upload_sticker_png(&server, &a_cookie).await;
+    let pack = create_sticker_pack(&server, &a_cookie, "Direct").await;
+    let pack_id = pack["id"].as_str().expect("pack id").to_string();
+    let (status, body) = add_sticker_to_pack(&server, &a_cookie, &pack_id, &sha).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let sticker_id = body["sticker"]["id"]
+        .as_str()
+        .expect("sticker id")
+        .to_string();
+
+    let (status, body) =
+        send_sticker_message(&server, &a_cookie, &conversation_id, &sticker_id).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let message = &body["message"];
+    assert_eq!(message["kind"], "sticker");
+    assert!(message["body"].is_null());
+    assert_eq!(message["payload"]["sticker"]["id"], sticker_id);
+    assert_eq!(message["payload"]["sticker"]["blob_sha"], sha);
+    assert_eq!(
+        message["payload"]["sticker"]["url"],
+        format!("/api/v1/blobs/{sha}")
+    );
+    assert_eq!(message["payload"]["sticker"]["width"], 64);
+    assert_eq!(message["payload"]["sticker"]["height"], 64);
+    assert_eq!(message["excerpt"], "Стикер");
+    let message_id = message["id"].as_str().expect("message id").to_string();
+
+    // Получатель видит тот же payload и получает картинку по ACL вложения.
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            &format!("/api/v1/conversations/{conversation_id}/messages"),
+            None,
+            Some(&b_cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let received = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["id"] == message_id)
+        .expect("sticker message");
+    assert_eq!(received["kind"], "sticker");
+    assert_eq!(received["payload"]["sticker"]["id"], sticker_id);
+
+    let (status, headers, blob) = send_bytes(
+        &server.app,
+        request(
+            Method::GET,
+            &format!("/api/v1/blobs/{sha}"),
+            None,
+            Some(&b_cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[CONTENT_TYPE], "image/png");
+    assert_eq!(blob, bytes);
+
+    // Посторонний пользователь картинку не получает.
+    let (_c_id, c_cookie) = new_user(&server, "sticker-direct-c@b.c", None).await;
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::GET,
+            &format!("/api/v1/blobs/{sha}"),
+            None,
+            Some(&c_cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Пересылка сохраняет kind и payload.
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            &format!("/api/v1/conversations/{conversation_id}/messages"),
+            Some(json!({
+                "client_id": Ulid::new().to_string(),
+                "forward_ids": [message_id],
+            })),
+            Some(&a_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let forwarded = &body["messages"][0];
+    assert_eq!(forwarded["kind"], "sticker");
+    assert_eq!(forwarded["payload"]["sticker"]["id"], sticker_id);
+    assert_eq!(
+        forwarded["payload"]["sticker"]["blob_sha"], sha,
+        "blob copied with attachment"
+    );
+    assert_eq!(forwarded["forwarded_from"]["id"], a_id);
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            &format!("/api/v1/conversations/{conversation_id}/messages"),
+            None,
+            Some(&b_cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let forwarded_id = forwarded["id"].as_str().expect("forwarded id");
+    let seen = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["id"] == forwarded_id)
+        .expect("forwarded sticker");
+    assert_eq!(seen["kind"], "sticker");
+    assert_eq!(seen["payload"]["sticker"]["id"], sticker_id);
+}
+
+#[tokio::test]
+async fn sticker_message_in_group_is_visible_to_members() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "sticker-group-a@b.c", Some(INVITE)).await;
+    let (b_id, b_cookie) = new_user(&server, "sticker-group-b@b.c", None).await;
+    let (c_id, _c_cookie) = new_user(&server, "sticker-group-c@b.c", None).await;
+
+    let (status, body) = create_group(&server, &a_cookie, "Stickers", &[&b_id, &c_id]).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let conversation_id = body["conversation"]["id"]
+        .as_str()
+        .expect("group id")
+        .to_string();
+
+    let (sha, bytes) = upload_sticker_png(&server, &a_cookie).await;
+    let pack = create_sticker_pack(&server, &a_cookie, "Group").await;
+    let pack_id = pack["id"].as_str().expect("pack id").to_string();
+    let (status, body) = add_sticker_to_pack(&server, &a_cookie, &pack_id, &sha).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let sticker_id = body["sticker"]["id"]
+        .as_str()
+        .expect("sticker id")
+        .to_string();
+
+    let (status, body) =
+        send_sticker_message(&server, &a_cookie, &conversation_id, &sticker_id).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["message"]["kind"], "sticker");
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            &format!("/api/v1/conversations/{conversation_id}/messages"),
+            None,
+            Some(&b_cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let received = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["kind"] == "sticker")
+        .expect("sticker message");
+    assert_eq!(received["payload"]["sticker"]["id"], sticker_id);
+
+    let (status, _headers, blob) = send_bytes(
+        &server.app,
+        request(
+            Method::GET,
+            &format!("/api/v1/blobs/{sha}"),
+            None,
+            Some(&b_cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(blob, bytes);
+}
+
+#[tokio::test]
+async fn sticker_send_rejects_foreign_and_deleted_sticker() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "sticker-own-a@b.c", Some(INVITE)).await;
+    let (_b_id, b_cookie) = new_user(&server, "sticker-own-b@b.c", None).await;
+    let conversation_id = open_conversation(&server, &a_cookie, "sticker-own-b@b.c").await;
+
+    let (sha, _) = upload_sticker_png(&server, &a_cookie).await;
+    let pack = create_sticker_pack(&server, &a_cookie, "Own").await;
+    let pack_id = pack["id"].as_str().expect("pack id").to_string();
+    let (status, body) = add_sticker_to_pack(&server, &a_cookie, &pack_id, &sha).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let sticker_id = body["sticker"]["id"]
+        .as_str()
+        .expect("sticker id")
+        .to_string();
+
+    // Чужой стикер отправить нельзя.
+    let (status, body) =
+        send_sticker_message(&server, &b_cookie, &conversation_id, &sticker_id).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Удалённый стикер исчезает и для владельца.
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::DELETE,
+            &format!("/api/v1/stickers/{sticker_id}"),
+            None,
+            Some(&a_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) =
+        send_sticker_message(&server, &a_cookie, &conversation_id, &sticker_id).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // payload без sticker_id и kind=sticker с вложением — 400.
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::POST,
+            &format!("/api/v1/conversations/{conversation_id}/messages"),
+            Some(json!({
+                "client_id": Ulid::new().to_string(),
+                "kind": "sticker",
+            })),
+            Some(&a_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+// --- M28: конфиденциальность и исключения ---
+
+async fn privacy_get(server: &TestServer, cookie: &str) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        &server.app,
+        request(Method::GET, "/api/v1/me/privacy", None, Some(cookie), false),
+    )
+    .await;
+    (status, body)
+}
+
+async fn privacy_patch(server: &TestServer, cookie: &str, rules: Value) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::PATCH,
+            "/api/v1/me/privacy",
+            Some(json!({ "rules": rules })),
+            Some(cookie),
+            true,
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+async fn privacy_put_exception(
+    server: &TestServer,
+    cookie: &str,
+    subject_id: &str,
+    rule: &str,
+    effect: &str,
+) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::PUT,
+            &format!("/api/v1/me/privacy/exceptions/{subject_id}"),
+            Some(json!({ "rule": rule, "effect": effect })),
+            Some(cookie),
+            true,
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+async fn privacy_delete_exception(
+    server: &TestServer,
+    cookie: &str,
+    subject_id: &str,
+    rule: &str,
+) -> StatusCode {
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::DELETE,
+            &format!("/api/v1/me/privacy/exceptions/{subject_id}/{rule}"),
+            None,
+            Some(cookie),
+            true,
+        ),
+    )
+    .await;
+    status
+}
+
+async fn list_messages_value(server: &TestServer, cookie: &str, conversation_id: &str) -> Value {
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            &format!("/api/v1/conversations/{conversation_id}/messages"),
+            None,
+            Some(cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+#[tokio::test]
+async fn privacy_defaults_allow_everything_and_can_forward() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_, a_cookie) = new_user(&server, "pa@b.c", Some(INVITE)).await;
+    let (_, b_cookie) = new_user(&server, "pb@b.c", None).await;
+
+    let (status, body) = privacy_get(&server, &a_cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for rule in ["messages", "groups", "presence", "invites", "forward"] {
+        assert_eq!(body["rules"][rule], "all", "{body}");
+    }
+    assert_eq!(body["exceptions"].as_array().expect("exceptions").len(), 0);
+
+    let conversation_id = open_conversation(&server, &a_cookie, "pb@b.c").await;
+    let (status, body) = send_text(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &Ulid::new().to_string(),
+        "по умолчанию пересылать можно",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let message_id = body["message"]["id"].as_str().expect("id").to_string();
+    assert_eq!(body["message"]["can_forward"], true);
+
+    let page = list_messages_value(&server, &b_cookie, &conversation_id).await;
+    let message = page["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["id"] == message_id.as_str())
+        .expect("message");
+    assert_eq!(message["can_forward"], true);
+}
+
+#[tokio::test]
+async fn forward_deny_exception_blocks_and_hides_can_forward() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (a_id, a_cookie) = new_user(&server, "fa@b.c", Some(INVITE)).await;
+    let (b_id, b_cookie) = new_user(&server, "fb@b.c", None).await;
+    let (_, _c_cookie) = new_user(&server, "fc@b.c", None).await;
+    let ab = open_conversation(&server, &a_cookie, "fb@b.c").await;
+    let bc = open_conversation(&server, &b_cookie, "fc@b.c").await;
+
+    let (status, body) = send_text(
+        &server,
+        &a_cookie,
+        &ab,
+        &Ulid::new().to_string(),
+        "не пересылай",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let message_id = body["message"]["id"].as_str().expect("id").to_string();
+
+    let (status, body) = privacy_put_exception(&server, &a_cookie, &b_id, "forward", "deny").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["exception"]["rule"], "forward");
+    assert_eq!(body["exception"]["effect"], "deny");
+
+    let (status, body) = post_message(
+        &server,
+        &b_cookie,
+        &bc,
+        json!({
+            "client_id": Ulid::new().to_string(),
+            "forward_ids": [message_id.clone()],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(error_code(&body), "forward_denied");
+
+    let page = list_messages_value(&server, &b_cookie, &ab).await;
+    let message = page["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["id"] == message_id.as_str())
+        .expect("message");
+    assert_eq!(message["can_forward"], false);
+    let page = list_messages_value(&server, &a_cookie, &ab).await;
+    let message = page["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["id"] == message_id.as_str())
+        .expect("message");
+    assert_eq!(message["can_forward"], true);
+
+    // allow-исключение перекрывает правило и снимает запрет.
+    let (status, body) = privacy_put_exception(&server, &a_cookie, &b_id, "forward", "allow").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post_message(
+        &server,
+        &b_cookie,
+        &bc,
+        json!({
+            "client_id": Ulid::new().to_string(),
+            "forward_ids": [message_id],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["message"]["forwarded_from"]["id"], a_id.as_str());
+}
+
+#[tokio::test]
+async fn messages_rule_blocks_first_contact_and_exceptions_override() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (a_id, a_cookie) = new_user(&server, "ma@b.c", Some(INVITE)).await;
+    let (b_id, b_cookie) = new_user(&server, "mb@b.c", None).await;
+    let (c_id, c_cookie) = new_user(&server, "mc@b.c", None).await;
+
+    // У a и b уже есть беседа: для b это контакт.
+    open_conversation(&server, &a_cookie, "mb@b.c").await;
+
+    let (status, body) = privacy_patch(&server, &b_cookie, json!({ "messages": "contacts" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rules"]["messages"], "contacts");
+    assert_eq!(body["rules"]["groups"], "all");
+
+    assert!(
+        crate::privacy::is_allowed(&server.pool, &b_id, &a_id, "messages", &RequestId::new())
+            .await
+            .expect("privacy check")
+    );
+    assert!(
+        !crate::privacy::is_allowed(&server.pool, &b_id, &c_id, "messages", &RequestId::new())
+            .await
+            .expect("privacy check")
+    );
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/conversations",
+            Some(json!({ "peer_email": "mb@b.c" })),
+            Some(&c_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(error_code(&body), "forbidden");
+
+    // Персональное allow перекрывает contacts.
+    let (status, body) =
+        privacy_put_exception(&server, &b_cookie, &c_id, "messages", "allow").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/conversations",
+            Some(json!({ "peer_email": "mb@b.c" })),
+            Some(&c_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn messages_nobody_and_deny_exception() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "na@b.c", Some(INVITE)).await;
+    let (b_id, b_cookie) = new_user(&server, "nb@b.c", None).await;
+    let (c_id, c_cookie) = new_user(&server, "nc@b.c", None).await;
+    let (d_id, _d_cookie) = new_user(&server, "nd@b.c", None).await;
+
+    let (status, body) = privacy_patch(&server, &b_cookie, json!({ "messages": "nobody" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/conversations",
+            Some(json!({ "peer_email": "nb@b.c" })),
+            Some(&c_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (status, body) =
+        privacy_put_exception(&server, &b_cookie, &c_id, "messages", "allow").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/conversations",
+            Some(json!({ "peer_email": "nb@b.c" })),
+            Some(&c_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Правило all + deny-исключение блокирует конкретного пользователя.
+    let (status, body) = privacy_patch(&server, &b_cookie, json!({ "messages": "all" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = privacy_put_exception(&server, &b_cookie, &d_id, "messages", "deny").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !crate::privacy::is_allowed(&server.pool, &b_id, &d_id, "messages", &RequestId::new())
+            .await
+            .expect("privacy check")
+    );
+    // У a уже есть беседа, поэтому правило не ломает существующую историю.
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/conversations",
+            Some(json!({ "peer_email": "nb@b.c" })),
+            Some(&a_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn groups_rule_blocks_add_and_exception_allows() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "ga@b.c", Some(INVITE)).await;
+    let (b_id, b_cookie) = new_user(&server, "gb@b.c", None).await;
+
+    let (status, body) = privacy_patch(&server, &b_cookie, json!({ "groups": "nobody" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/groups",
+            Some(json!({ "title": "Тайная", "member_ids": [b_id.clone()] })),
+            Some(&a_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(error_code(&body), "forbidden");
+
+    let a_id = a_id_of(&server, "ga@b.c").await;
+    let (status, body) = privacy_put_exception(&server, &b_cookie, &a_id, "groups", "allow").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/groups",
+            Some(json!({ "title": "Можно", "member_ids": [b_id] })),
+            Some(&a_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+async fn a_id_of(server: &TestServer, email: &str) -> String {
+    sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
+        .bind(email)
+        .fetch_one(&server.pool)
+        .await
+        .expect("user id")
+}
+
+#[tokio::test]
+async fn presence_rule_masks_online_and_last_seen() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (a_id, a_cookie) = new_user(&server, "pra@b.c", Some(INVITE)).await;
+    let (_, b_cookie) = new_user(&server, "prb@b.c", None).await;
+    let conversation_id = open_conversation(&server, &a_cookie, "prb@b.c").await;
+
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            Method::PATCH,
+            "/api/v1/me",
+            Some(json!({ "username": "privat" })),
+            Some(&a_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = privacy_patch(&server, &a_cookie, json!({ "presence": "nobody" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            &format!("/api/v1/conversations/{conversation_id}"),
+            None,
+            Some(&b_cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["conversation"]["peer"]["online"], false);
+    assert_eq!(body["conversation"]["peer"]["last_seen"], Value::Null);
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/users/search?q=%40privat",
+            None,
+            Some(&b_cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"][0]["last_seen"], Value::Null);
+
+    let (status, body) = privacy_put_exception(
+        &server,
+        &a_cookie,
+        &a_id_of(&server, "prb@b.c").await,
+        "presence",
+        "allow",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            &format!("/api/v1/conversations/{conversation_id}"),
+            None,
+            Some(&b_cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["conversation"]["peer"]["last_seen"].is_number(),
+        "{body}"
+    );
+    let _ = a_id;
+}
+
+#[tokio::test]
+async fn privacy_patch_validates_and_exceptions_are_private() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (a_id, a_cookie) = new_user(&server, "va@b.c", Some(INVITE)).await;
+    let (b_id, b_cookie) = new_user(&server, "vb@b.c", None).await;
+
+    let (status, body) = privacy_patch(&server, &a_cookie, json!({ "messages": "everyone" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "validation_failed");
+    let (status, body) = privacy_patch(&server, &a_cookie, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, body) = privacy_patch(&server, &a_cookie, json!({ "messages": "nobody" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = privacy_get(&server, &a_cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rules"]["messages"], "nobody");
+    assert_eq!(body["rules"]["presence"], "all");
+
+    let (status, _) = privacy_put_exception(&server, &a_cookie, &b_id, "typo", "deny").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = privacy_put_exception(&server, &a_cookie, &b_id, "forward", "maybe").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) =
+        privacy_put_exception(&server, &a_cookie, "not-a-user", "forward", "deny").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, body) = privacy_put_exception(&server, &a_cookie, &b_id, "messages", "deny").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["exception"]["display_name"], "Test");
+
+    // Чужой пользователь не видит и не удаляет моё исключение.
+    let (status, body) = privacy_get(&server, &b_cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["exceptions"].as_array().expect("exceptions").len(), 0);
+    let status = privacy_delete_exception(&server, &b_cookie, &b_id, "messages").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, body) = privacy_get(&server, &a_cookie).await;
+    assert_eq!(body["exceptions"].as_array().expect("exceptions").len(), 1);
+
+    let status = privacy_delete_exception(&server, &a_cookie, &b_id, "messages").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, body) = privacy_get(&server, &a_cookie).await;
+    assert_eq!(body["exceptions"].as_array().expect("exceptions").len(), 0);
+    let _ = a_id;
+}
+
+#[tokio::test]
+async fn invites_rule_blocks_accept_and_exception_allows() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_, a_cookie) = new_user(&server, "ia@b.c", Some(INVITE)).await;
+    let (b_id, b_cookie) = new_user(&server, "ib@b.c", None).await;
+
+    let (status, _, body) = send(
+        &server.app,
+        request(Method::POST, "/api/v1/invites", None, Some(&a_cookie), true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let code = body["invite"]["code"].as_str().expect("code").to_string();
+
+    let (status, body) = privacy_patch(&server, &a_cookie, json!({ "invites": "nobody" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            &format!("/api/v1/invites/{code}/accept"),
+            None,
+            Some(&b_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (status, body) = privacy_put_exception(&server, &a_cookie, &b_id, "invites", "allow").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            &format!("/api/v1/invites/{code}/accept"),
+            None,
+            Some(&b_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["conversation_id"].is_string());
 }

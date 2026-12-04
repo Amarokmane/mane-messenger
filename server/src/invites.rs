@@ -27,7 +27,7 @@ use crate::{
     chat,
     error::{AppError, RequestId},
     http::{AppState, ClientAddr},
-    users,
+    privacy, users,
 };
 
 /// Длина кода инвайта.
@@ -342,9 +342,26 @@ async fn accept_invite(
     }
 
     let conversation_id = match row.conversation_id.as_deref() {
-        Some(conversation_id) => accept_group_invite(&state, &auth, conversation_id, now).await?,
+        Some(conversation_id) => {
+            accept_group_invite(
+                &state,
+                &auth,
+                conversation_id,
+                row.created_by.as_deref(),
+                now,
+            )
+            .await?
+        }
         None => {
-            accept_direct_invite(&state, &auth, &code, row.created_by, row.used_by, now).await?
+            accept_direct_invite(
+                &state,
+                &auth,
+                &code,
+                row.created_by.clone(),
+                row.used_by,
+                now,
+            )
+            .await?
         }
     };
 
@@ -372,6 +389,21 @@ async fn accept_direct_invite(
         if used_by != auth.user.id {
             return Err(AppError::invalid_invite(request_id.clone()));
         }
+    }
+
+    // M28: создатель ссылки может ограничить, кто ей может пользоваться.
+    // Уже погашенный своим же пользователем код не перепроверяется.
+    if used_by.as_deref() != Some(auth.user.id.as_str())
+        && !privacy::is_allowed(
+            &state.pool,
+            &inviter_id,
+            &auth.user.id,
+            privacy::RULE_INVITES,
+            request_id,
+        )
+        .await?
+    {
+        return Err(AppError::forbidden(request_id.clone()));
     }
 
     let inviter_active: Option<i64> = sqlx::query_scalar(
@@ -424,6 +456,7 @@ async fn accept_group_invite(
     state: &AppState,
     auth: &AuthUser,
     conversation_id: &str,
+    creator: Option<&str>,
     now: i64,
 ) -> Result<String, AppError> {
     let request_id = &auth.request_id;
@@ -447,6 +480,21 @@ async fn accept_group_invite(
     .map_err(|err| db_error(err, request_id, "accept group member lookup"))?;
     if member.is_some() {
         return Ok(conversation_id.to_string());
+    }
+
+    // M28: создатель ссылки может ограничить, кто ей может пользоваться.
+    if let Some(creator) = creator {
+        if !privacy::is_allowed(
+            &state.pool,
+            creator,
+            &auth.user.id,
+            privacy::RULE_INVITES,
+            request_id,
+        )
+        .await?
+        {
+            return Err(AppError::forbidden(request_id.clone()));
+        }
     }
 
     let mut tx = state

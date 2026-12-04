@@ -88,6 +88,15 @@ pub struct Conversation {
     pub last_message: Option<Message>,
     #[serde(default)]
     pub unread: u32,
+    /// M19: id первого непрочитанного сообщения; `None` — непрочитанных нет.
+    #[serde(default)]
+    pub first_unread_id: Option<String>,
+    /// M20: id закреплённого сообщения; `None` — ничего не закреплено.
+    #[serde(default)]
+    pub pinned_message_id: Option<String>,
+    /// M20: полное закреплённое сообщение (в списке бесед может отсутствовать).
+    #[serde(default)]
+    pub pinned_message: Option<Message>,
     /// M18: личная беседа «Избранное» (direct с самим собой).
     #[serde(default)]
     pub saved: bool,
@@ -102,7 +111,11 @@ pub enum MessageKind {
     Text,
     Image,
     Video,
+    Audio,
     File,
+    Sticker,
+    #[serde(other)]
+    Other,
 }
 
 /// Состояние сообщения.
@@ -132,6 +145,9 @@ pub struct Attachment {
     pub height: Option<i64>,
     #[serde(default)]
     pub duration_ms: Option<i64>,
+    /// M21: сэмплы громкости 0–100 для голосового.
+    #[serde(default)]
+    pub waveform: Option<Vec<i64>>,
     /// sha256 содержимого: адрес блоба.
     pub blob_sha: String,
     #[serde(default)]
@@ -178,6 +194,9 @@ pub struct Message {
     pub client_id: String,
     pub status: MessageStatus,
     pub sent_at: i64,
+    /// M20: время последнего редактирования, мс; `None` — не редактировалось.
+    #[serde(default)]
+    pub edited_at: Option<i64>,
     #[serde(default)]
     pub delivered_at: Option<i64>,
     #[serde(default)]
@@ -205,6 +224,13 @@ pub struct Message {
     /// Общий ULID пачки пересылки; у обычных сообщений `None`.
     #[serde(default)]
     pub forward_batch_id: Option<String>,
+    /// M28: автор разрешил пересылку текущему зрителю.
+    #[serde(default = "forward_allowed")]
+    pub can_forward: bool,
+}
+
+fn forward_allowed() -> bool {
+    true
 }
 
 /// Сессия пользователя.
@@ -216,6 +242,12 @@ pub struct Session {
     pub ua: Option<String>,
     #[serde(default)]
     pub ip: Option<String>,
+    /// M23: стабильный id устройства; `None` — сессия до v16.
+    #[serde(default)]
+    pub device_id: Option<String>,
+    /// M23: «Windows · приложение»; `None` — сессия до v16.
+    #[serde(default)]
+    pub device_name: Option<String>,
     pub created_at: i64,
     pub expires_at: i64,
     #[serde(default)]
@@ -226,6 +258,58 @@ pub struct Session {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionList {
     pub items: Vec<Session>,
+}
+
+/// M28: правила конфиденциальности. Отсутствующее поле — `all`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivacyRules {
+    #[serde(default = "default_privacy_rule")]
+    pub messages: String,
+    #[serde(default = "default_privacy_rule")]
+    pub groups: String,
+    #[serde(default = "default_privacy_rule")]
+    pub presence: String,
+    #[serde(default = "default_privacy_rule")]
+    pub invites: String,
+    #[serde(default = "default_privacy_rule")]
+    pub forward: String,
+}
+
+impl Default for PrivacyRules {
+    fn default() -> Self {
+        Self {
+            messages: default_privacy_rule(),
+            groups: default_privacy_rule(),
+            presence: default_privacy_rule(),
+            invites: default_privacy_rule(),
+            forward: default_privacy_rule(),
+        }
+    }
+}
+
+fn default_privacy_rule() -> String {
+    "all".to_string()
+}
+
+/// M28: персональное исключение для одного правила.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivacyException {
+    pub subject_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    pub rule: String,
+    pub effect: String,
+}
+
+/// M28: `GET /api/v1/me/privacy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivacyView {
+    #[serde(default)]
+    pub rules: PrivacyRules,
+    #[serde(default)]
+    pub exceptions: Vec<PrivacyException>,
 }
 
 /// Страница сообщений (`GET /conversations/{id}/messages`).
@@ -718,6 +802,20 @@ impl Client {
         display_name: &str,
         code: Option<&str>,
     ) -> Result<User, Error> {
+        self.register_with_device(email, password, display_name, code, None, None)
+            .await
+    }
+
+    /// `POST /api/v1/auth/register` с идентификацией устройства (M23).
+    pub async fn register_with_device(
+        &self,
+        email: &str,
+        password: &str,
+        display_name: &str,
+        code: Option<&str>,
+        device_id: Option<&str>,
+        device_name: Option<&str>,
+    ) -> Result<User, Error> {
         #[derive(Serialize)]
         struct Body<'a> {
             email: &'a str,
@@ -725,6 +823,10 @@ impl Client {
             display_name: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
             code: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            device_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            device_name: Option<&'a str>,
         }
 
         let body = Body {
@@ -732,6 +834,8 @@ impl Client {
             password,
             display_name,
             code,
+            device_id,
+            device_name,
         };
         let reply = self
             .send(
@@ -750,16 +854,36 @@ impl Client {
 
     /// `POST /api/v1/auth/login`. Токен из `Set-Cookie` сохраняется в клиенте.
     pub async fn login(&self, email: &str, password: &str) -> Result<User, Error> {
+        self.login_with_device(email, password, None, None).await
+    }
+
+    /// `POST /api/v1/auth/login` с идентификацией устройства (M23).
+    pub async fn login_with_device(
+        &self,
+        email: &str,
+        password: &str,
+        device_id: Option<&str>,
+        device_name: Option<&str>,
+    ) -> Result<User, Error> {
         #[derive(Serialize)]
         struct Body<'a> {
             email: &'a str,
             password: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            device_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            device_name: Option<&'a str>,
         }
 
         let reply = self
             .send(
                 self.request(Method::POST, &format!("{API_PREFIX}/auth/login"))
-                    .json(&Body { email, password }),
+                    .json(&Body {
+                        email,
+                        password,
+                        device_id,
+                        device_name,
+                    }),
             )
             .await?;
         let envelope: UserEnvelope = decode(&reply)?;
@@ -845,6 +969,82 @@ impl Client {
         Ok(envelope.user)
     }
 
+    /// `GET /api/v1/me/privacy` — правила и исключения.
+    pub async fn privacy(&self) -> Result<PrivacyView, Error> {
+        let reply = self
+            .send(self.request(Method::GET, &format!("{API_PREFIX}/me/privacy")))
+            .await?;
+        decode(&reply)
+    }
+
+    /// `PATCH /api/v1/me/privacy` — обновление правил.
+    pub async fn update_privacy(&self, rules: &PrivacyRules) -> Result<PrivacyRules, Error> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            rules: &'a PrivacyRules,
+        }
+
+        #[derive(Deserialize)]
+        struct Envelope {
+            rules: PrivacyRules,
+        }
+
+        let reply = self
+            .send(
+                self.request(Method::PATCH, &format!("{API_PREFIX}/me/privacy"))
+                    .json(&Body { rules }),
+            )
+            .await?;
+        let envelope: Envelope = decode(&reply)?;
+        Ok(envelope.rules)
+    }
+
+    /// `PUT /api/v1/me/privacy/exceptions/{subject_id}` — upsert исключения.
+    pub async fn set_privacy_exception(
+        &self,
+        subject_id: &str,
+        rule: &str,
+        effect: &str,
+    ) -> Result<PrivacyException, Error> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            rule: &'a str,
+            effect: &'a str,
+        }
+
+        #[derive(Deserialize)]
+        struct Envelope {
+            #[serde(alias = "exception")]
+            exception: PrivacyException,
+        }
+
+        let reply = self
+            .send(
+                self.request(
+                    Method::PUT,
+                    &format!("{API_PREFIX}/me/privacy/exceptions/{subject_id}"),
+                )
+                .json(&Body { rule, effect }),
+            )
+            .await?;
+        let envelope: Envelope = decode(&reply)?;
+        Ok(envelope.exception)
+    }
+
+    /// `DELETE /api/v1/me/privacy/exceptions/{subject_id}/{rule}`.
+    pub async fn delete_privacy_exception(
+        &self,
+        subject_id: &str,
+        rule: &str,
+    ) -> Result<(), Error> {
+        self.send(self.request(
+            Method::DELETE,
+            &format!("{API_PREFIX}/me/privacy/exceptions/{subject_id}/{rule}"),
+        ))
+        .await
+        .map(|_| ())
+    }
+
     /// `POST /api/v1/me/avatar` — сырые байты картинки и её `Content-Type`.
     ///
     /// JSON не используется: тело запроса — сам файл. Сервер проверяет и
@@ -911,12 +1111,34 @@ impl Client {
     }
 
     /// `POST /api/v1/uploads/{id}/complete` — сервер собирает блоб.
-    pub async fn upload_complete(&self, upload_id: &str) -> Result<Attachment, Error> {
+    ///
+    /// M21: для голосового передаются длительность (0–300000 мс) и волна
+    /// (до 80 сэмплов 0–100); для остальных файлов — `None`.
+    pub async fn upload_complete(
+        &self,
+        upload_id: &str,
+        duration_ms: Option<i64>,
+        waveform: Option<&[i64]>,
+    ) -> Result<Attachment, Error> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            duration_ms: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            waveform: Option<&'a [i64]>,
+        }
+
         let reply = self
-            .send(self.request(
-                Method::POST,
-                &format!("{API_PREFIX}/uploads/{upload_id}/complete"),
-            ))
+            .send(
+                self.request(
+                    Method::POST,
+                    &format!("{API_PREFIX}/uploads/{upload_id}/complete"),
+                )
+                .json(&Body {
+                    duration_ms,
+                    waveform,
+                }),
+            )
             .await?;
         let envelope: AttachmentEnvelope = decode(&reply)?;
         Ok(envelope.attachment)
@@ -1106,6 +1328,60 @@ impl Client {
             .await?;
         let envelope: MessageEnvelope = decode(&reply)?;
         envelope.into_messages()
+    }
+
+    /// `PATCH /api/v1/messages/{id}` (M20): автор меняет текст.
+    pub async fn message_edit(&self, id: &str, body: &str) -> Result<Message, Error> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            body: &'a str,
+        }
+
+        #[derive(Deserialize)]
+        struct Envelope {
+            message: Message,
+        }
+
+        let reply = self
+            .send(
+                self.request(Method::PATCH, &format!("{API_PREFIX}/messages/{id}"))
+                    .json(&Body { body }),
+            )
+            .await?;
+        let envelope: Envelope = decode(&reply)?;
+        Ok(envelope.message)
+    }
+
+    /// `PATCH /api/v1/conversations/{id}/pin` (M20): закрепить/открепить.
+    ///
+    /// `None` — открепить. Возвращает закреплённое сообщение или `None`.
+    pub async fn conversation_pin(
+        &self,
+        id: &str,
+        message_id: Option<&str>,
+    ) -> Result<Option<Message>, Error> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            message_id: Option<&'a str>,
+        }
+
+        #[derive(Deserialize)]
+        struct Envelope {
+            #[serde(default)]
+            pinned_message: Option<Message>,
+        }
+
+        let reply = self
+            .send(
+                self.request(
+                    Method::PATCH,
+                    &format!("{API_PREFIX}/conversations/{id}/pin"),
+                )
+                .json(&Body { message_id }),
+            )
+            .await?;
+        let envelope: Envelope = decode(&reply)?;
+        Ok(envelope.pinned_message)
     }
 
     /// `POST /api/v1/conversations/{id}/read`.

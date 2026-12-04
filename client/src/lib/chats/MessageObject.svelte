@@ -47,6 +47,44 @@
     return `${start} — ${end}`;
   }
 
+  const attendance = $derived(message.attendance);
+  const myAttendance = $derived(attendance?.my_status ?? null);
+  const goingCount = $derived(attendance?.count ?? 0);
+  const canAttend = $derived(
+    message.status !== 'sending' && message.status !== 'failed' && !message.deleted,
+  );
+  let attending = $state(false);
+  let attendError = $state('');
+
+  /** «1 идёт», «2 идут», «11 идут», «21 идёт». */
+  function goingLabel(count: number): string {
+    if (count <= 0) return 'Пока никто не идёт';
+    const word = count % 10 === 1 && count % 100 !== 11 ? 'идёт' : 'идут';
+    return `${count} ${word}`;
+  }
+
+  function eventEnded(event: EventPayload): boolean {
+    return (event.ends_at ?? event.starts_at) < Date.now();
+  }
+
+  /**
+   * Повторный клик по активной кнопке снимает голос (`none`).
+   * «Не смогу» необязательно, но сервер поддерживает оба статуса.
+   */
+  async function attend(event: EventPayload, next: 'going' | 'declined'): Promise<void> {
+    if (attending || !canAttend || eventEnded(event)) return;
+    const target = myAttendance === next ? 'none' : next;
+    attending = true;
+    attendError = '';
+    try {
+      await chats.attendEvent(message.id, target);
+    } catch (error) {
+      attendError = toAppError(error).message;
+    } finally {
+      attending = false;
+    }
+  }
+
   function icsEscape(value: string): string {
     return value.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/[,;]/g, (match) => `\\${match}`);
   }
@@ -192,7 +230,7 @@
           <path d="M16 3v4M8 3v4M3 11h18" />
         </svg>
       </span>
-      <span class="card-label">Событие</span>
+      <span class="card-label">Событие{message.own ? ' · вы организатор' : ''}</span>
     </div>
     <p class="card-title">{event.title}</p>
     <p class="card-meta">{eventRange(event)}</p>
@@ -202,6 +240,40 @@
     {#if event.note}
       <p class="card-note">{event.note}</p>
     {/if}
+
+    <div class="event-attend">
+      <p class="card-meta attend-count">{goingLabel(goingCount)}</p>
+      {#if eventEnded(event)}
+        <p class="card-meta">Событие завершено</p>
+      {:else}
+        <div class="attend-row">
+          <button
+            type="button"
+            class="card-action attend"
+            class:active={myAttendance === 'going'}
+            aria-pressed={myAttendance === 'going'}
+            disabled={attending || !canAttend}
+            onclick={() => void attend(event, 'going')}
+          >
+            {myAttendance === 'going' ? 'Вы участвуете' : 'Участвую'}
+          </button>
+          <button
+            type="button"
+            class="card-action attend secondary"
+            class:active={myAttendance === 'declined'}
+            aria-pressed={myAttendance === 'declined'}
+            disabled={attending || !canAttend}
+            onclick={() => void attend(event, 'declined')}
+          >
+            {myAttendance === 'declined' ? 'Вы не сможете' : 'Не смогу'}
+          </button>
+        </div>
+      {/if}
+      {#if attendError}
+        <p class="card-error" role="alert">{attendError}</p>
+      {/if}
+    </div>
+
     <button type="button" class="card-action" onclick={() => downloadIcs(event)}>
       Скачать .ics
     </button>
@@ -408,6 +480,54 @@
   .card-action:disabled {
     opacity: 0.55;
     cursor: default;
+  }
+
+  .event-attend {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 2px;
+  }
+
+  .attend-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .attend-row .card-action {
+    margin-top: 0;
+  }
+
+  .card-action.attend.active {
+    border-color: color-mix(in srgb, var(--accent) 70%, transparent);
+    background: color-mix(in srgb, var(--accent) 24%, transparent);
+  }
+
+  .card-action.secondary {
+    border-color: color-mix(in srgb, var(--text) 18%, transparent);
+    background: transparent;
+  }
+
+  .card-action.secondary:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--text) 8%, transparent);
+  }
+
+  .card-action.secondary.active {
+    border-color: color-mix(in srgb, var(--text) 35%, transparent);
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+  }
+
+  .attend-count {
+    margin: 0;
+  }
+
+  .card-error {
+    margin: 0;
+    color: var(--danger, #d9534f);
+    font-size: 12px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
   }
 
   .poll-options {

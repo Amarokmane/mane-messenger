@@ -18,7 +18,14 @@
    * максимум четыре плитки, на четвёртой — «+N». Одиночное вложение
    * рендерит AttachmentView, сюда не попадает.
    */
-  let { attachments }: { attachments: Attachment[] } = $props();
+  let {
+    attachments,
+    onopen,
+  }: {
+    attachments: Attachment[];
+    /** M25: открыть полноэкранный просмотрщик на выбранном вложении. */
+    onopen?: (attachment: Attachment) => void;
+  } = $props();
 
   interface ViewerState {
     src: string;
@@ -50,7 +57,13 @@
     initTransfers();
 
     for (const attachment of visible) {
-      if (attachment.expired || attachment.kind === 'file') continue;
+      if (
+        attachment.expired ||
+        attachment.kind === 'file' ||
+        attachment.kind === 'audio'
+      ) {
+        continue;
+      }
 
       const sha = attachment.sha;
       if (requested.has(sha)) continue;
@@ -89,8 +102,13 @@
 
   async function openViewer(attachment: Attachment): Promise<void> {
     if (attachment.expired) return;
-    if (attachment.kind === 'file') {
+    if (attachment.kind === 'file' || attachment.kind === 'audio') {
       await openFile(attachment);
+      return;
+    }
+
+    if (onopen) {
+      onopen(attachment);
       return;
     }
 
@@ -130,7 +148,9 @@
       {:else}
         <span class="glyph">
           <AttachmentGlyph
-            name={attachment.expired || attachment.kind === 'file' ? 'file' : attachment.kind}
+            name={attachment.expired || attachment.kind === 'file' || attachment.kind === 'audio'
+              ? 'file'
+              : attachment.kind}
             size={24}
           />
         </span>

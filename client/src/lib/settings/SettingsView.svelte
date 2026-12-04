@@ -9,18 +9,26 @@
   import { updates } from '../updates.svelte';
   import AppearanceSettings from '../appearance/AppearanceSettings.svelte';
   import PushSettings from '../notifications/PushSettings.svelte';
+  import PrivacySettings from './PrivacySettings.svelte';
 
   /** Автозапуск существует только в десктопном приложении. */
   const isDesktop = hasTauriBridge();
 
   /** Секции аккордеона: одновременно раскрыта максимум одна. */
-  type SectionId = 'appearance' | 'notifications' | 'account' | 'updates' | 'about';
+  type SectionId =
+    | 'appearance'
+    | 'notifications'
+    | 'account'
+    | 'privacy'
+    | 'updates'
+    | 'about';
 
   const SECTION_KEY = 'mane.settings.section';
   const SECTION_IDS: readonly SectionId[] = [
     'appearance',
     'notifications',
     'account',
+    'privacy',
     'updates',
     'about',
   ];
@@ -257,6 +265,26 @@
             </button>
           </div>
         </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <h2 class="section-head">
+        <button
+          type="button"
+          class="section-label section-toggle"
+          aria-expanded={openSection === 'privacy'}
+          aria-controls="settings-privacy"
+          onclick={() => toggleSection('privacy')}
+        >
+          <span>Конфиденциальность</span>
+          <svg class="chevron" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M4 6l4 4 4-4" />
+          </svg>
+        </button>
+      </h2>
+      <div id="settings-privacy" class="section-body" hidden={openSection !== 'privacy'}>
+        <PrivacySettings />
       </div>
     </section>
 
