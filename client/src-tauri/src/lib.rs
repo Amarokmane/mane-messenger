@@ -63,6 +63,7 @@ pub fn run() {
             commands::open_url,
             commands::conversations_list,
             commands::conversation_open,
+            commands::conversation_self,
             commands::conversation_get,
             commands::conversation_mute,
             commands::group_create,

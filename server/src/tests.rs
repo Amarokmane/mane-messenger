@@ -844,6 +844,7 @@ async fn conversation_create_is_idempotent() {
     assert!(body["conversation"]["peer"].get("email").is_none());
     assert!(body["conversation"]["last_message"].is_null());
     assert_eq!(body["conversation"]["unread"], 0);
+    assert_eq!(body["conversation"]["saved"], false);
 
     let (status, _, body) = send(
         &server.app,
@@ -901,6 +902,78 @@ async fn conversation_create_is_idempotent() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(error_code(&body), "not_found");
+}
+
+#[tokio::test]
+async fn saved_conversation_is_idempotent_and_unreadless() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (user_id, cookie) = new_user(&server, "saved@b.c", Some(INVITE)).await;
+
+    let mut conversation_id = String::new();
+    for attempt in 0..2 {
+        let (status, _, body) = send(
+            &server.app,
+            request(
+                Method::POST,
+                "/api/v1/conversations/self",
+                None,
+                Some(&cookie),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["conversation"]["saved"], true);
+        assert_eq!(body["conversation"]["kind"], "direct");
+        assert_eq!(body["conversation"]["members_count"], 1);
+        assert_eq!(body["conversation"]["unread"], 0);
+        assert_eq!(body["conversation"]["peer"]["id"], user_id.as_str());
+        let id = body["conversation"]["id"]
+            .as_str()
+            .expect("conversation id");
+        if attempt == 0 {
+            conversation_id = id.to_string();
+        } else {
+            assert_eq!(id, conversation_id);
+        }
+    }
+
+    let (status, body) = send_text(
+        &server,
+        &cookie,
+        &conversation_id,
+        "01J00000000000000000000001",
+        "заметка себе",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body["message"]["failed_at"].is_null());
+
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            "/api/v1/conversations",
+            None,
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let saved = body["items"]
+        .as_array()
+        .expect("conversations")
+        .iter()
+        .find(|item| item["id"] == conversation_id.as_str())
+        .expect("saved conversation");
+    assert_eq!(saved["saved"], true);
+    assert_eq!(saved["unread"], 0);
+
+    let (status, body) = messages_page(&server, &cookie, &conversation_id, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"][0]["body"], "заметка себе");
+    assert!(body["items"][0]["failed_at"].is_null());
 }
 
 #[tokio::test]

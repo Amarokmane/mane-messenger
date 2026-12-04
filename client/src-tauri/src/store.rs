@@ -1087,6 +1087,7 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         })
     };
 
+    let members_count = row.get::<_, i64>(10)?.clamp(0, i64::from(u32::MAX)) as u32;
     Ok(Conversation {
         id: row.get(0)?,
         kind,
@@ -1094,10 +1095,11 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         title: row.get(8)?,
         avatar_url: None,
         role: parse_group_role(&row.get::<_, Option<String>>(9)?.unwrap_or_default()),
-        members_count: row.get::<_, i64>(10)?.clamp(0, i64::from(u32::MAX)) as u32,
+        members_count,
         last_message: None,
         unread: row.get::<_, i64>(7)?.clamp(0, i64::from(u32::MAX)) as u32,
         muted: row.get::<_, i64>(11)? != 0,
+        saved: kind == ConversationKind::Direct && members_count == 1,
         updated_at: row.get(6)?,
     })
 }
@@ -1335,6 +1337,7 @@ mod tests {
             last_message: None,
             unread: 0,
             muted: false,
+            saved: false,
             updated_at: 1,
         }
     }

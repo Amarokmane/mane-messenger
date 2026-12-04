@@ -82,6 +82,7 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/conversations",
             get(list_conversations).post(create_conversation),
         )
+        .route("/api/v1/conversations/self", post(open_saved))
         .route(
             "/api/v1/conversations/{id}/messages",
             get(list_messages).post(send_message),
@@ -307,6 +308,8 @@ pub(crate) struct Conversation {
     unread: i64,
     /// Web Push и клиентские уведомления выключены для текущего пользователя.
     muted: bool,
+    /// M18: личная беседа «Избранное» — direct с самим собой.
+    saved: bool,
     updated_at: i64,
 }
 
@@ -319,6 +322,7 @@ pub(crate) struct ConversationRow {
     updated_at: i64,
     role: String,
     muted: bool,
+    saved: bool,
     members_count: i64,
     peer_id: Option<String>,
     peer_display_name: Option<String>,
@@ -344,7 +348,7 @@ impl ConversationRow {
                     display_name: self.peer_display_name.unwrap_or_default(),
                     username: self.peer_username,
                     avatar_url,
-                    online,
+                    online: online && !self.saved,
                     last_seen: self.peer_last_seen,
                 })
             }
@@ -357,6 +361,7 @@ impl ConversationRow {
         } else {
             None
         };
+        let saved = self.saved;
         Conversation {
             id: self.id,
             kind: self.kind,
@@ -368,6 +373,7 @@ impl ConversationRow {
             last_message,
             unread,
             muted: self.muted,
+            saved,
             updated_at: self.updated_at,
         }
     }
@@ -376,6 +382,8 @@ impl ConversationRow {
 const CONVERSATION_SELECT: &str = "SELECT c.id AS id, c.kind AS kind, c.title AS title, \
      c.avatar_updated_at AS avatar_updated_at, c.updated_at AS updated_at, \
      me.role AS role, me.muted AS muted, \
+     CASE WHEN c.kind = 'direct' AND (SELECT COUNT(*) FROM conversation_members sc \
+       WHERE sc.conversation_id = c.id) = 1 THEN 1 ELSE 0 END AS saved, \
      (SELECT COUNT(*) FROM conversation_members mc \
       WHERE mc.conversation_id = c.id) AS members_count, \
      u.id AS peer_id, u.display_name AS peer_display_name, u.username AS peer_username, \
@@ -386,7 +394,8 @@ const CONVERSATION_SELECT: &str = "SELECT c.id AS id, c.kind AS kind, c.title AS
       AND other.conversation_id = c.id AND other.user_id = \
       (SELECT MIN(m.user_id) FROM conversation_members m \
        WHERE m.conversation_id = c.id AND m.user_id <> me.user_id) \
-     LEFT JOIN users u ON u.id = other.user_id";
+     LEFT JOIN users u ON u.id = COALESCE(other.user_id, \
+       CASE WHEN c.kind = 'direct' THEN me.user_id END)";
 
 const MESSAGE_SELECT: &str = "SELECT messages.id AS id, \
      messages.conversation_id AS conversation_id, messages.sender_id AS sender_id, \
@@ -471,6 +480,41 @@ struct CreateConversationRequest {
     peer_id: Option<String>,
     #[serde(default)]
     peer_email: Option<String>,
+}
+
+/// `POST /api/v1/conversations/self` (M18): идемпотентно открывает личную
+/// беседу «Избранное» — direct-диалог пользователя с самим собой.
+async fn open_saved(State(state): State<AppState>, auth: AuthUser) -> Result<Response, AppError> {
+    let request_id = &auth.request_id;
+    let now = now_ms();
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|err| db_error(err, request_id, "saved conversation begin"))?;
+    let (conversation_id, _created) =
+        ensure_direct_conversation(&mut tx, &auth.user.id, &auth.user.id, now, request_id).await?;
+    tx.commit()
+        .await
+        .map_err(|err| db_error(err, request_id, "saved conversation commit"))?;
+
+    let online = |id: &str| state.hub.is_online(id);
+    let conversation = conversation_for_user(
+        &state.pool,
+        &state.storage,
+        &conversation_id,
+        &auth.user.id,
+        request_id,
+        &online,
+    )
+    .await?
+    .ok_or_else(|| AppError::internal(request_id.clone()))?;
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "conversation": conversation })),
+    )
+        .into_response())
 }
 
 /// `POST /api/v1/conversations`
@@ -2670,9 +2714,12 @@ async fn send_message(
 
     let conversation_kind = conversation_kind(&state.pool, &conversation_id, request_id).await?;
     let is_group = conversation_kind == "group";
+    let is_saved = !is_group
+        && is_saved_conversation(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
     // У группы получателей много и статус доставки общий: failed не ставим.
     // У direct сохраняем прежнюю семантику одного собеседника.
-    let (recipient_id, fail_reason) = if is_group {
+    // M18: в «Избранном» получатель — сам отправитель, failed не нужен.
+    let (recipient_id, fail_reason) = if is_group || is_saved {
         (None, None)
     } else {
         let recipient: Option<(String, Option<i64>, bool)> = sqlx::query_as(
@@ -2980,6 +3027,10 @@ async fn recipient_and_failure(
 ) -> Result<(Option<String>, Option<&'static str>), AppError> {
     // У группы статус доставки общий: отдельного получателя и failed нет.
     if conversation_kind(pool, conversation_id, request_id).await? == "group" {
+        return Ok((None, None));
+    }
+    // M18: в «Избранном» собеседник — сам отправитель.
+    if is_saved_conversation(pool, conversation_id, sender_id, request_id).await? {
         return Ok((None, None));
     }
     let row: Option<(String, Option<i64>, bool)> = sqlx::query_as(
@@ -3836,6 +3887,10 @@ pub(crate) async fn unread_count(
         .await
         .map_err(|err| db_error(err, request_id, "unread count"));
     }
+    // M18: в «Избранном» непрочитанных не бывает — собеседник ты сам.
+    if is_saved_conversation(pool, conversation_id, user_id, request_id).await? {
+        return Ok(0);
+    }
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM messages \
          WHERE conversation_id = ? AND sender_id <> ? AND read_at IS NULL \
@@ -4045,6 +4100,25 @@ fn direct_key(a: &str, b: &str) -> String {
     } else {
         format!("{b}:{a}")
     }
+}
+
+/// M18: личная беседа «Избранное» — direct с ключом `id:id`.
+pub(crate) async fn is_saved_conversation(
+    pool: &SqlitePool,
+    conversation_id: &str,
+    user_id: &str,
+    request_id: &RequestId,
+) -> Result<bool, AppError> {
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM conversations c \
+         WHERE c.id = ? AND c.kind = 'direct' AND c.direct_key = ?",
+    )
+    .bind(conversation_id)
+    .bind(direct_key(user_id, user_id))
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "saved conversation check"))?;
+    Ok(found.is_some())
 }
 
 fn parse_cursor(raw: &str, request_id: &RequestId) -> Result<String, AppError> {

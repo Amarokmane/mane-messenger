@@ -614,6 +614,21 @@ pub async fn conversation_open(
     Ok(conversation)
 }
 
+/// M18: открывает (или создаёт) личную беседу «Избранное».
+#[tauri::command]
+pub async fn conversation_self(state: State<'_, AppState>) -> Result<Conversation, AppError> {
+    let client = state.client();
+    let conversation = state.http().conversation_self(&client).await?;
+
+    if let Ok(cache) = state.cache()
+        && let Err(err) = cache.upsert_conversation(&conversation)
+    {
+        log::warn!("cache conversation: {}", err.error.message);
+    }
+
+    Ok(conversation)
+}
+
 /// Текущее состояние беседы: нужно после `conversation.updated`.
 #[tauri::command]
 pub async fn conversation_get(
@@ -1330,22 +1345,27 @@ pub fn prepare_update_restart() -> Result<bool, AppError> {
         let script = r#"$ErrorActionPreference = 'SilentlyContinue'
 $waitedPid = __PID__
 $exe = '__EXE__'
+$beforeTime = (Get-Item -LiteralPath $exe).LastWriteTimeUtc
+$beforeSize = (Get-Item -LiteralPath $exe).Length
 $exitDeadline = (Get-Date).AddMinutes(2)
 while ((Get-Process -Id $waitedPid -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $exitDeadline)) { Start-Sleep -Milliseconds 400 }
 if (Get-Process -Id $waitedPid -ErrorAction SilentlyContinue) { exit 0 }
 Start-Sleep -Seconds 4
-$deadline = (Get-Date).AddMinutes(6)
+$deadline = (Get-Date).AddMinutes(5)
 while ((Get-Date) -lt $deadline) {
-  $busy = Get-Process | Where-Object { $_.ProcessName -eq 'msiexec' -or $_.ProcessName -like '*setup*' }
-  if (-not $busy) {
-    try {
-      $fs = [IO.File]::Open($exe, 'Open', 'ReadWrite', 'None')
-      $fs.Close()
-      Start-Sleep -Seconds 2
-      break
-    } catch { }
-  }
+  $nowTime = (Get-Item -LiteralPath $exe).LastWriteTimeUtc
+  $nowSize = (Get-Item -LiteralPath $exe).Length
+  if ($nowTime -ne $beforeTime -or $nowSize -ne $beforeSize) { break }
   Start-Sleep -Seconds 2
+}
+Start-Sleep -Seconds 3
+$unlock = (Get-Date).AddSeconds(60)
+while ((Get-Date) -lt $unlock) {
+  try {
+    $fs = [IO.File]::Open($exe, 'Open', 'ReadWrite', 'None')
+    $fs.Close()
+    break
+  } catch { Start-Sleep -Seconds 1 }
 }
 if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe }
 "#

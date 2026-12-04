@@ -63,7 +63,7 @@
     folderMenuPos = null;
     addMenuPos = open
       ? null
-      : placeMenu(event.currentTarget as HTMLElement, 184, 78);
+      : placeMenu(event.currentTarget as HTMLElement, 184, 116);
   }
 
   function openContacts(): void {
@@ -272,6 +272,18 @@
         <Icon name="user" size={14} />
         Добавить контакт
       </button>
+      <button
+        type="button"
+        class="menu-item"
+        role="menuitem"
+        onclick={() => {
+          closeMenus();
+          void chats.openSaved();
+        }}
+      >
+        <Icon name="bookmark" size={14} />
+        Избранное
+      </button>
       <button type="button" class="menu-item" role="menuitem" onclick={openInvite}>
         <Icon name="plus" size={14} />
         Пригласить друга
@@ -402,7 +414,13 @@
             aria-current={chats.activeId === conversation.id ? 'true' : undefined}
             onclick={() => chats.select(conversation.id)}
           >
-            <Avatar initials={conversation.initials} size={36} src={conversation.avatarUrl} />
+            {#if conversation.saved}
+              <span class="avatar-saved" aria-hidden="true">
+                <Icon name="bookmark" size={18} />
+              </span>
+            {:else}
+              <Avatar initials={conversation.initials} size={36} src={conversation.avatarUrl} />
+            {/if}
             <span class="body">
               <span class="top">
                 {#if conversation.kind === 'group'}
@@ -421,7 +439,7 @@
                 {:else}
                   <span class="preview">{conversation.preview}</span>
                 {/if}
-                {#if conversation.unread > 0}
+                {#if conversation.unread > 0 && !conversation.saved}
                   <span class="badge num">{conversation.unread}</span>
                 {/if}
               </span>
@@ -830,6 +848,19 @@
     padding: 0 16px;
     color: var(--text);
     text-align: left;
+  }
+
+  .avatar-saved {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+    color: var(--accent);
   }
 
   .body {

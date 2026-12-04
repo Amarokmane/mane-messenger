@@ -138,6 +138,8 @@ export interface Transport {
   // chat
   listConversations(): Promise<ConversationDto[]>;
   getConversation(conversationId: string): Promise<ConversationDto>;
+  /** M18: личная беседа «Избранное» — direct с самим собой. */
+  openSaved(): Promise<ConversationDto>;
   openConversation(peer: string): Promise<ConversationDto>;
   pageMessages(conversationId: string, options?: PageOptions): Promise<MessagePage>;
   /** Поиск по сообщениям (контракт v10, M16). */
@@ -462,6 +464,13 @@ class TauriTransport implements Transport {
     const raw = await invoke<ConversationDto | { conversation: ConversationDto }>(
       'conversation_open',
       { peerEmail: peer },
+    );
+    return unwrap<ConversationDto>(raw, 'conversation');
+  }
+
+  async openSaved(): Promise<ConversationDto> {
+    const raw = await invoke<ConversationDto | { conversation: ConversationDto }>(
+      'conversation_self',
     );
     return unwrap<ConversationDto>(raw, 'conversation');
   }

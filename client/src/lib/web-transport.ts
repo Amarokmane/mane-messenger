@@ -83,6 +83,7 @@ interface ServerConversation {
   last_message?: MessageDto | null;
   unread?: number;
   muted?: boolean;
+  saved?: boolean;
   updated_at: number;
 }
 
@@ -205,6 +206,7 @@ function toConversationDto(raw: ServerConversation): ConversationDto {
     last_message: raw.last_message ?? null,
     unread: raw.unread ?? 0,
     muted: raw.muted === true,
+    saved: raw.saved === true,
     updated_at: raw.updated_at,
   };
 }
@@ -554,6 +556,14 @@ export class WebTransport implements Transport {
       { conversation: ServerConversation } | ServerConversation
     >('POST', '/api/v1/conversations', { body });
 
+    return toConversationDto(unwrap<ServerConversation>(raw, 'conversation'));
+  }
+
+  /** M18: личная беседа «Избранное» (idempotent `POST /conversations/self`). */
+  async openSaved(): Promise<ConversationDto> {
+    const raw = await this.request<
+      { conversation: ServerConversation } | ServerConversation
+    >('POST', '/api/v1/conversations/self');
     return toConversationDto(unwrap<ServerConversation>(raw, 'conversation'));
   }
 

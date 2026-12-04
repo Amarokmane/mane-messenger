@@ -196,12 +196,19 @@
 
   /** Клик по заголовку: direct — профиль, группа — панель участников. */
   function openHeaderPanel(): void {
+    if (chats.active?.saved) return;
     if (chats.active?.kind === 'group') {
       if (chats.membersOpen) chats.closeMembers();
       else chats.openMembers();
       return;
     }
     toggleProfile();
+  }
+
+  /** M18: «В избранное» — пересылка в self-беседу без выбора получателя. */
+  function saveToSaved(ids: string[]): void {
+    msgMenu = null;
+    void chats.saveToSaved(ids);
   }
 
   function writeMessage(): void {
@@ -658,22 +665,40 @@
       <button
         type="button"
         class="chat-identity"
-        title={chats.active.kind === 'group' ? 'Участники группы' : 'Профиль собеседника'}
-        aria-label={chats.active.kind === 'group'
-          ? 'Открыть участников группы: ' + chats.active.name
-          : 'Открыть профиль: ' + chats.active.name}
-        aria-expanded={chats.active.kind === 'group' ? chats.membersOpen : chats.profileOpen}
+        title={chats.active.saved
+          ? 'Избранное'
+          : chats.active.kind === 'group'
+            ? 'Участники группы'
+            : 'Профиль собеседника'}
+        aria-label={chats.active.saved
+          ? 'Избранное'
+          : chats.active.kind === 'group'
+            ? 'Открыть участников группы: ' + chats.active.name
+            : 'Открыть профиль: ' + chats.active.name}
+        aria-expanded={chats.active.saved
+          ? false
+          : chats.active.kind === 'group'
+            ? chats.membersOpen
+            : chats.profileOpen}
         onclick={openHeaderPanel}
       >
-        <Avatar
-          initials={chats.active.initials}
-          size={layout.isMobile ? 24 : 28}
-          src={chats.active.avatarUrl}
-        />
+        {#if chats.active.saved}
+          <span class="avatar-saved" aria-hidden="true">
+            <Icon name="bookmark" size={layout.isMobile ? 14 : 16} />
+          </span>
+        {:else}
+          <Avatar
+            initials={chats.active.initials}
+            size={layout.isMobile ? 24 : 28}
+            src={chats.active.avatarUrl}
+          />
+        {/if}
         <span class="who">
           <span class="name">{chats.active.name}</span>
           <span class="presence" class:typing={chats.active.typing}>
-            {#if chats.active.kind === 'group'}
+            {#if chats.active.saved}
+              Личные заметки
+            {:else if chats.active.kind === 'group'}
               {chats.active.membersCount}
               {chats.active.membersCount === 1 ? 'участник' : 'участников'}
             {:else}
@@ -867,6 +892,7 @@
         onreply={replyToMessage}
         oncopy={() => copyMessages(msgMenu?.messages ?? [])}
         onforward={openForward}
+        onsave={saveToSaved}
         ondelete={askDeleteMessage}
         onselect={startSelection}
       />
@@ -998,6 +1024,26 @@
     min-width: 0;
     color: var(--text);
     text-align: left;
+  }
+
+  .avatar-saved {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+    color: var(--accent);
+  }
+
+  @media (max-width: 720px) {
+    .avatar-saved {
+      width: 24px;
+      height: 24px;
+    }
   }
 
   .who {

@@ -336,6 +336,22 @@ impl Http {
         Ok(conversation)
     }
 
+    /// M18: `POST /api/v1/conversations/self` — личная беседа «Избранное».
+    pub async fn conversation_self(&self, client: &Client) -> Result<Conversation, AppError> {
+        #[derive(serde::Deserialize)]
+        struct ConversationEnvelope {
+            conversation: Conversation,
+        }
+
+        let envelope: ConversationEnvelope = self
+            .post_json(client, "/api/v1/conversations/self", None)
+            .await?;
+        Ok(absolute_conversation(
+            client.base_url(),
+            envelope.conversation,
+        ))
+    }
+
     /// `POST /api/v1/groups`: создатель становится owner.
     pub async fn group_create(
         &self,

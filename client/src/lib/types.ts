@@ -19,7 +19,8 @@ export type IconName =
   | 'plus'
   | 'search'
   | 'down'
-  | 'copy';
+  | 'copy'
+  | 'bookmark';
 
 export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
 
@@ -257,6 +258,8 @@ export interface Conversation {
   unread: number;
   /** M17: уведомления по беседе выключены текущим пользователем. */
   muted: boolean;
+  /** M18: личная беседа «Избранное» — direct с самим собой. */
+  saved: boolean;
   online: boolean;
   /** Unix-время последнего входа, мс; null — сервер не знает. */
   lastSeen: number | null;

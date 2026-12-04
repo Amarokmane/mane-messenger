@@ -334,12 +334,24 @@ function mergeMessages(existing: Message[], incoming: Message[]): Message[] {
   return sortMessages([...byId.values()]);
 }
 
+/** M18: self-беседа. Сервер отдаёт `saved`, но direct с `peer.id == me.id`
+ *  тоже считаем «Избранным» — на случай старого сервера/кэша. */
+function isSavedDto(dto: ConversationDto, myId: string): boolean {
+  return (
+    dto.saved === true ||
+    (dto.kind === 'direct' && myId.length > 0 && dto.peer?.id === myId)
+  );
+}
+
 function toConversation(dto: ConversationDto, myId: string): Conversation {
   const group = dto.kind === 'group';
+  const saved = isSavedDto(dto, myId);
   const peer = dto.peer;
-  const name = group
-    ? (dto.title?.trim() || 'Группа')
-    : (peer?.display_name || peer?.email || 'Собеседник');
+  const name = saved
+    ? 'Избранное'
+    : group
+      ? (dto.title?.trim() || 'Группа')
+      : (peer?.display_name || peer?.email || 'Собеседник');
   const last = dto.last_message;
 
   return {
@@ -347,22 +359,23 @@ function toConversation(dto: ConversationDto, myId: string): Conversation {
     kind: group ? 'group' : 'direct',
     title: group ? (dto.title ?? null) : null,
     role: dto.role ?? 'member',
-    membersCount: group ? dto.members_count : 2,
-    peerId: peer?.id ?? null,
-    peerEmail: peer?.email ?? null,
-    avatarUrl: group ? (dto.avatar_url ?? null) : (peer?.avatar_url ?? null),
-    username: group ? null : (peer?.username ?? null),
+    membersCount: saved ? 1 : group ? dto.members_count : 2,
+    peerId: saved ? myId || null : (peer?.id ?? null),
+    peerEmail: saved ? null : (peer?.email ?? null),
+    avatarUrl: saved ? null : group ? (dto.avatar_url ?? null) : (peer?.avatar_url ?? null),
+    username: saved ? null : group ? null : (peer?.username ?? null),
     name,
     initials: initialsOf(name),
     preview: last ? previewOf(last, group, myId) : '',
-    unread: dto.unread,
+    unread: saved ? 0 : dto.unread,
     muted: dto.muted === true,
-    online: group ? false : peer?.online === true,
-    lastSeen: group ? null : (peer?.last_seen ?? null),
+    saved,
+    online: saved ? false : group ? false : peer?.online === true,
+    lastSeen: saved ? null : group ? null : (peer?.last_seen ?? null),
     folderId: null,
     archived: false,
     deleteName: name,
-    memberSince: group ? 0 : (peer?.created_at ?? 0),
+    memberSince: saved ? 0 : group ? 0 : (peer?.created_at ?? 0),
     sharedChats: 1,
     messages: [],
     updatedAt: dto.updated_at,
@@ -374,7 +387,7 @@ function toConversation(dto: ConversationDto, myId: string): Conversation {
     loadingOlder: false,
     typing: false,
     lastReadUpTo: null,
-    peerDeleted: group ? false : peer?.deleted_at != null,
+    peerDeleted: saved ? false : group ? false : peer?.deleted_at != null,
   };
 }
 
@@ -1136,10 +1149,41 @@ class ChatsStore {
 
   /** Открыть (или создать) direct-беседу по id пользователя. */
   async openWithId(userId: string): Promise<void> {
+    if (userId === this.myId()) {
+      await this.openSaved();
+      return;
+    }
     const dto = await transport.openConversation(userId);
     this.mergeOne(dto);
     this.select(dto.id);
     await this.open(dto.id);
+  }
+
+  /** M18: открыть личную беседу «Избранное». */
+  async openSaved(): Promise<void> {
+    const conversation = await this.ensureSaved();
+    this.select(conversation.id);
+    await this.open(conversation.id);
+  }
+
+  /** Создать/найти «Избранное», не переключая активную беседу. */
+  private async ensureSaved(): Promise<Conversation> {
+    const dto = await transport.openSaved();
+    this.mergeOne(dto);
+    const conversation = this.find(dto.id);
+    if (!conversation) throw new Error('Не удалось открыть «Избранное».');
+    return conversation;
+  }
+
+  /** M18: переслать сообщения в «Избранное» без выбора получателя. */
+  async saveToSaved(messageIds: string[]): Promise<void> {
+    const ids = [...new Set(messageIds.filter(Boolean))]
+      .filter((id) => !id.startsWith('pending-'))
+      .slice(0, 20);
+    if (ids.length === 0) return;
+
+    const conversation = await this.ensureSaved();
+    await this.forward(conversation.id, ids);
   }
 
   /** Открыть (или создать) чат с найденным пользователем. */
@@ -1253,31 +1297,41 @@ class ChatsStore {
 
   private applyDto(conversation: Conversation, dto: ConversationDto): void {
     const group = dto.kind === 'group';
+    const saved = isSavedDto(dto, this.myId());
     const peer = dto.peer;
-    const name = group
-      ? (dto.title?.trim() || conversation.title?.trim() || 'Группа')
-      : (peer?.display_name || peer?.email || 'Собеседник');
+    const name = saved
+      ? 'Избранное'
+      : group
+        ? (dto.title?.trim() || conversation.title?.trim() || 'Группа')
+        : (peer?.display_name || peer?.email || 'Собеседник');
 
-    conversation.kind = group ? 'group' : 'direct';
+    conversation.kind = saved ? 'direct' : group ? 'group' : 'direct';
     conversation.title = group ? (dto.title ?? null) : null;
     conversation.role = dto.role ?? 'member';
-    conversation.membersCount = group ? dto.members_count : 2;
-    conversation.peerId = peer?.id ?? null;
-    conversation.peerEmail = peer?.email ?? null;
-    conversation.avatarUrl = group ? (dto.avatar_url ?? null) : (peer?.avatar_url ?? null);
-    conversation.username = group ? null : (peer?.username ?? null);
+    conversation.membersCount = saved ? 1 : group ? dto.members_count : 2;
+    conversation.peerId = saved ? this.myId() || null : (peer?.id ?? null);
+    conversation.peerEmail = saved ? null : (peer?.email ?? null);
+    conversation.avatarUrl = saved
+      ? null
+      : group
+        ? (dto.avatar_url ?? null)
+        : (peer?.avatar_url ?? null);
+    conversation.username = saved ? null : group ? null : (peer?.username ?? null);
     conversation.muted = dto.muted === true;
-    conversation.online = group ? false : peer?.online === true;
-    conversation.lastSeen = group ? null : (peer?.last_seen ?? null);
+    conversation.saved = saved;
+    conversation.online = saved ? false : group ? false : peer?.online === true;
+    conversation.lastSeen = saved ? null : group ? null : (peer?.last_seen ?? null);
     conversation.name = name;
     conversation.initials = initialsOf(name);
     conversation.deleteName = name;
-    conversation.peerDeleted = group ? false : peer?.deleted_at != null;
-    conversation.memberSince = group ? 0 : (peer?.created_at ?? 0);
+    conversation.peerDeleted = saved ? false : group ? false : peer?.deleted_at != null;
+    conversation.memberSince = saved ? 0 : group ? 0 : (peer?.created_at ?? 0);
     // Локальное время могло уйти вперёд после отправки — меньшим не перезаписываем.
     conversation.updatedAt = Math.max(conversation.updatedAt, dto.updated_at);
 
-    if (conversation.id !== this.activeId) {
+    if (saved) {
+      conversation.unread = 0;
+    } else if (conversation.id !== this.activeId) {
       conversation.unread = dto.unread;
     }
 

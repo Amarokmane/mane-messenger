@@ -10,6 +10,7 @@
     onreply,
     oncopy,
     onforward,
+    onsave,
     ondelete,
     onselect,
     onretry,
@@ -22,6 +23,7 @@
     onreply?: (message: Message) => void;
     oncopy?: () => void;
     onforward?: (ids: string[]) => void;
+    onsave?: (ids: string[]) => void;
     ondelete?: (messages: Message[], scope: 'me' | 'all') => void;
     onselect?: (messages: Message[]) => void;
     onretry?: (message: Message) => void;
@@ -145,6 +147,12 @@
     onforward?.(messages.map((message) => message.id));
   }
 
+  /** M18: пересылка в «Избранное» без диалога выбора получателя. */
+  function save(): void {
+    if (!canForward) return;
+    onsave?.(messages.map((message) => message.id));
+  }
+
   function remove(scope: 'me' | 'all'): void {
     if (scope === 'all' && !canDeleteAll) return;
     ondelete?.(messages, scope);
@@ -199,6 +207,15 @@
       onclick={forward}
     >
       Переслать
+    </button>
+    <button
+      type="button"
+      role="menuitem"
+      class="item"
+      disabled={!canForward}
+      onclick={save}
+    >
+      В избранное
     </button>
     <button type="button" role="menuitem" class="item" onclick={() => remove('me')}>
       Удалить у себя

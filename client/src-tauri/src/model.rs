@@ -467,6 +467,9 @@ pub struct Conversation {
     /// M17: уведомления по беседе выключены.
     #[serde(default)]
     pub muted: bool,
+    /// M18: личная беседа «Избранное» (direct с самим собой).
+    #[serde(default)]
+    pub saved: bool,
     pub updated_at: i64,
 }
 

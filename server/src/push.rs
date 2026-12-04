@@ -119,6 +119,12 @@ pub fn preview(kind: &str, body: &str, forwarded: bool) -> String {
     }
 }
 
+/// M18: self-беседа «Избранное» — direct из одного участника. Push по ней
+/// не отправляется: второй стороны нет.
+pub(crate) fn is_saved_conversation(kind: &str, members_count: i64) -> bool {
+    kind == "direct" && members_count == 1
+}
+
 /// Кому отправлять push: офлайн-участники, но замьюченные — только если их
 /// упомянули. Упоминание важнее mute (M17).
 pub(crate) fn push_recipients<I, F>(
@@ -372,6 +378,21 @@ pub async fn notify_conversation(
     let Some(push) = state.push.as_ref() else {
         return;
     };
+
+    // M18: «Избранное» — беседа с самим собой, уведомлять некого.
+    let saved: Option<(String, i64)> = sqlx::query_as(
+        "SELECT c.kind, (SELECT COUNT(*) FROM conversation_members m \
+         WHERE m.conversation_id = c.id) FROM conversations c WHERE c.id = ?",
+    )
+    .bind(&conversation_id)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+    if let Some((kind, members_count)) = saved {
+        if is_saved_conversation(&kind, members_count) {
+            return;
+        }
+    }
 
     let members: Vec<(String, bool)> = match sqlx::query_as(
         "SELECT cm.user_id, cm.muted FROM conversation_members cm \
@@ -733,6 +754,13 @@ mod tests {
             preview("text", &"я".repeat(200), false).chars().count(),
             120
         );
+    }
+
+    #[test]
+    fn saved_conversation_has_no_push() {
+        assert!(is_saved_conversation("direct", 1));
+        assert!(!is_saved_conversation("direct", 2));
+        assert!(!is_saved_conversation("group", 3));
     }
 
     #[test]

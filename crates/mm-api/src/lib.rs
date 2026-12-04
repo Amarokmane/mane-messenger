@@ -88,6 +88,9 @@ pub struct Conversation {
     pub last_message: Option<Message>,
     #[serde(default)]
     pub unread: u32,
+    /// M18: личная беседа «Избранное» (direct с самим собой).
+    #[serde(default)]
+    pub saved: bool,
     pub updated_at: i64,
 }
 

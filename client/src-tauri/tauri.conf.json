@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Mane Messenger",
-  "version": "1.0.17",
+  "version": "1.0.18",
   "identifier": "com.amarokmane.manemessenger",
   "build": {
     "frontendDist": "../dist",

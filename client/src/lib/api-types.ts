@@ -145,6 +145,8 @@ export interface ConversationDto {
   unread: number;
   /** M17: Web Push и клиентские уведомления выключены. */
   muted?: boolean;
+  /** M18: личная беседа «Избранное» (direct с самим собой). */
+  saved?: boolean;
   updated_at: number;
 }
 
