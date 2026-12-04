@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import type { Message } from '../types';
   import { copyTextOf } from './message-meta';
 
@@ -46,6 +46,15 @@
   let menu = $state<HTMLDivElement | null>(null);
   let top = $state(0);
   let left = $state(0);
+
+  onMount(() => {
+    const onBack = (event: Event): void => {
+      event.preventDefault();
+      onclose?.();
+    };
+    window.addEventListener('mm-back', onBack);
+    return () => window.removeEventListener('mm-back', onBack);
+  });
 
   const single = $derived(messages.length === 1 ? messages[0] : null);
   const failed = $derived(single !== null && single.status === 'failed');

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, tick } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import Icon from '../Icon.svelte';
   import { chats } from '../chats.svelte';
   import { drafts as draftStore, type DraftAttachment } from '../drafts.svelte';
@@ -697,6 +697,33 @@
 
   $effect(() => {
     if (focusSignal > 0) field?.focus();
+  });
+
+  onMount(() => {
+    const onBack = (event: Event): void => {
+      if (voiceOpen) {
+        voiceOpen = false;
+        event.preventDefault();
+        return;
+      }
+      if (pickerOpen) {
+        closePicker();
+        event.preventDefault();
+        return;
+      }
+      if (plusOpen) {
+        plusOpen = false;
+        event.preventDefault();
+        return;
+      }
+      if (mentionOpen) {
+        closeMentions();
+        event.preventDefault();
+      }
+    };
+
+    window.addEventListener('mm-back', onBack);
+    return () => window.removeEventListener('mm-back', onBack);
   });
 
   onDestroy(() => {

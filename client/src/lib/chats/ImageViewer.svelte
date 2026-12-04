@@ -3,6 +3,7 @@
   import Icon from '../Icon.svelte';
   import AttachmentGlyph from './AttachmentGlyph.svelte';
   import { saveAttachment } from './attachments';
+  import VideoPlayer from './VideoPlayer.svelte';
 
   let {
     src,
@@ -49,7 +50,14 @@
     document.body.style.overflow = 'hidden';
     closeButton?.focus();
 
+    const onBack = (event: Event): void => {
+      event.preventDefault();
+      onclose();
+    };
+    window.addEventListener('mm-back', onBack);
+
     return () => {
+      window.removeEventListener('mm-back', onBack);
       document.body.style.overflow = previous;
     };
   });
@@ -60,8 +68,9 @@
 <div class="overlay" role="dialog" aria-modal="true" aria-label={alt}>
   <button type="button" class="backdrop" aria-label="Закрыть просмотр" onclick={onclose}></button>
   {#if kind === 'video'}
-    <!-- svelte-ignore a11y_media_has_caption -->
-    <video class="image" {src} controls playsinline aria-label={alt}></video>
+    <div class="video-view">
+      <VideoPlayer {src} name={alt} />
+    </div>
   {:else}
     <img class="image" {src} {alt} />
   {/if}
@@ -112,6 +121,15 @@
     max-height: 100%;
     border-radius: var(--radius);
     object-fit: contain;
+  }
+
+  .video-view {
+    position: relative;
+    width: min(100%, 1280px);
+    height: 100%;
+    max-height: 100%;
+    border-radius: var(--radius);
+    overflow: hidden;
   }
 
   .save-wrap {

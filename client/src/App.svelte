@@ -121,6 +121,36 @@
     notifications.init();
     pendingChat = chatFromUrl();
 
+    // Системная кнопка «Назад» на Android: сначала закрываем слои, потом
+    // возвращаемся к списку чатов, и только на корне уходим в фон.
+    (window as Window & { __mmBack?: () => string }).__mmBack = () => {
+      const back = new CustomEvent('mm-back', { cancelable: true });
+      window.dispatchEvent(back);
+      if (back.defaultPrevented) return 'handled';
+
+      if (chats.searchOpen) {
+        chats.searchOpen = false;
+        return 'handled';
+      }
+      if (chats.pendingDeleteId) {
+        chats.cancelDelete();
+        return 'handled';
+      }
+      if (chats.profileOpen) {
+        chats.profileOpen = false;
+        return 'handled';
+      }
+      if (chats.mobileOpen) {
+        chats.mobileOpen = false;
+        return 'handled';
+      }
+      if (layout.tab !== 'chats') {
+        layout.setTab('chats');
+        return 'handled';
+      }
+      return 'root';
+    };
+
     let disposed = false;
     let stopDeepLinks: (() => void) | null = null;
     void initDeepLinks().then((stop) => {

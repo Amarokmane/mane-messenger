@@ -5,6 +5,7 @@
   import AttachmentProgress from './AttachmentProgress.svelte';
   import FileCard from './FileCard.svelte';
   import ImageViewer from './ImageViewer.svelte';
+  import VideoPlayer from './VideoPlayer.svelte';
   import VoiceMessage from './VoiceMessage.svelte';
   import { downloadProgress, initTransfers, ratio } from './attachment-progress.svelte';
   import {
@@ -199,14 +200,7 @@
 {:else if attachment.kind === 'video'}
   {#if original}
     <div class="video-wrap">
-      <!-- svelte-ignore a11y_media_has_caption -->
-      <video
-        class="media video"
-        src={original}
-        controls
-        preload="metadata"
-        ondblclick={openViewer}
-      ></video>
+      <VideoPlayer src={original} name={attachment.name} poster={thumb ?? undefined} compact />
       <button
         type="button"
         class="expand"

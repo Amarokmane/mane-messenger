@@ -6,6 +6,7 @@
   import { formatSize, openAttachment, originalUrl, saveAttachment, thumbnailUrl } from './attachments';
   import { cachedGifUrl } from './media-cache';
   import { mediaItemsOf, mediaKey, type MediaItem } from './media-viewer';
+  import VideoPlayer from './VideoPlayer.svelte';
 
   /**
    * M25: полноэкранный просмотрщик фото и видео с перелистыванием.
@@ -46,7 +47,6 @@
   const mediaTransform = $derived(`translate3d(${tx}px, ${ty}px, 0) scale(${scale})`);
   let actionError = $state('');
   let busy = $state(false);
-  let videoEl = $state<HTMLVideoElement | null>(null);
   let closeButton = $state<HTMLButtonElement | null>(null);
 
   const index = $derived.by(() => {
@@ -125,13 +125,7 @@
     }
   }
 
-  function stopVideo(): void {
-    if (!videoEl) return;
-    videoEl.pause();
-  }
-
   function close(): void {
-    stopVideo();
     if (closing) return;
     closing = true;
     onclose();
@@ -140,7 +134,6 @@
   async function go(delta: number): Promise<void> {
     if (busy || items.length === 0) return;
 
-    stopVideo();
     resetZoom();
     actionError = '';
 
@@ -445,15 +438,21 @@
     document.body.style.overflow = 'hidden';
     closeButton?.focus();
 
+    const onBack = (event: Event): void => {
+      event.preventDefault();
+      close();
+    };
+    window.addEventListener('mm-back', onBack);
+
     return () => {
       alive = false;
+      window.removeEventListener('mm-back', onBack);
       document.body.style.overflow = previous;
     };
   });
 
   onDestroy(() => {
     alive = false;
-    stopVideo();
   });
 
   // Пустой список (сообщение удалили или беседу закрыли) — просмотрщик уходит.
@@ -492,11 +491,6 @@
     if (next) void loadThumb(next);
   });
 
-  // Смена кадра останавливает видео: звук не продолжается в фоне.
-  $effect(() => {
-    void current?.key;
-    return () => stopVideo();
-  });
 </script>
 
 <svelte:window onkeydown={onKeydown} />
@@ -599,16 +593,7 @@
       {@const source = sourceOf(current)}
       {#if current.attachment.kind === 'video'}
         {#if source?.full}
-          <!-- svelte-ignore a11y_media_has_caption -->
-          <video
-            bind:this={videoEl}
-            class="media"
-            src={source.full}
-            controls
-            playsinline
-            preload="metadata"
-            aria-label={current.attachment.name}
-          ></video>
+          <VideoPlayer src={source.full} name={current.attachment.name} />
         {:else}
           <div class="status" role="status">
             {#if source?.failed}
