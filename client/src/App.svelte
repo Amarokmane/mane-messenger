@@ -36,6 +36,7 @@
   }
 
   let autoCheckStarted = false;
+  let stopUpdateTimer: (() => void) | null = null;
 
   /** Беседа из `/?chat=` или из postMessage service worker'а. */
   let pendingChat = $state<string | null>(null);
@@ -83,11 +84,13 @@
     else if (auth.state === 'guest' || adminRoute) void chats.stop();
   });
 
-  // Тихая проверка обновлений — один раз после входа, не чаще раза в сутки.
+  // Проверка обновлений при каждом запуске — сразу, не дожидаясь входа.
+  // Если версия новее, она скачивается, ставится и приложение перезапускается.
   $effect(() => {
-    if (auth.state === 'authenticated' && !autoCheckStarted) {
+    if (!autoCheckStarted) {
       autoCheckStarted = true;
-      void updates.autoCheckIfDue();
+      void updates.autoUpdateOnStart();
+      stopUpdateTimer = updates.startPeriodicCheck();
     }
   });
 
@@ -144,7 +147,10 @@
     };
   });
 
-  onDestroy(() => void chats.stop());
+  onDestroy(() => {
+    stopUpdateTimer?.();
+    void chats.stop();
+  });
 </script>
 
 <svelte:head>

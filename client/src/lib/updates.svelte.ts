@@ -19,21 +19,31 @@ const RELAUNCH_DELAY_MS = 800;
 interface StoredPrefs {
   autoCheck: boolean;
   lastCheck: number;
+  /** Версия формата: старые записи не содержали её и отключали автопроверку. */
+  v?: number;
 }
 
+/** Версия формата настроек обновлений. */
+const PREFS_VERSION = 2;
+
 function readPrefs(): StoredPrefs {
-  const fallback: StoredPrefs = { autoCheck: false, lastCheck: 0 };
+  const fallback: StoredPrefs = { autoCheck: true, lastCheck: 0, v: PREFS_VERSION };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return fallback;
     const value: unknown = JSON.parse(raw);
-    // Старый формат — просто флаг автопроверки.
-    if (typeof value === 'boolean') return { autoCheck: value, lastCheck: 0 };
+    // Старый формат — просто флаг автопроверки: считаем включённой,
+    // пользователь сможет выключить заново.
+    if (typeof value === 'boolean') return fallback;
     if (!value || typeof value !== 'object') return fallback;
     const prefs = value as Partial<StoredPrefs>;
+    // Миграция: формат без версии писался с `autoCheck: false` по умолчанию,
+    // поэтому приложение ни разу не проверяло обновления. Сбрасываем один раз.
+    const migrated = prefs.v !== PREFS_VERSION;
     return {
-      autoCheck: prefs.autoCheck === true,
+      autoCheck: migrated ? true : prefs.autoCheck !== false,
       lastCheck: typeof prefs.lastCheck === 'number' ? prefs.lastCheck : 0,
+      v: PREFS_VERSION,
     };
   } catch {
     return fallback;
@@ -78,7 +88,7 @@ class UpdatesStore {
   notes = $state<string | null>(null);
   progress = $state(0);
   error = $state<string | null>(null);
-  autoCheck = $state(false);
+  autoCheck = $state(true);
   lastCheck = $state(0);
 
   private pending: Update | null = null;
@@ -214,6 +224,31 @@ class UpdatesStore {
     await this.check(true);
   }
 
+  /**
+   * Проверка при запуске приложения: без суточного ограничения.
+   * Если обновление есть — сразу скачиваем, ставим и перезапускаемся.
+   * `dev` пропускаем, чтобы не перезапускать рабочий стенд из-под HMR.
+   */
+  async autoUpdateOnStart(): Promise<void> {
+    if (!hasTauriBridge() || !this.autoCheck) return;
+    if (import.meta.env.DEV) return;
+
+    const state = await this.check(true);
+    if (state === 'available') await this.install();
+  }
+
+  /**
+   * Фоновая проверка для долго живущего окна: раз в 6 часов, но не чаще
+   * суток (ограничение внутри `autoCheckIfDue`). Установка — по кнопке.
+   */
+  startPeriodicCheck(): () => void {
+    if (!hasTauriBridge()) return () => {};
+    const timer = setInterval(() => {
+      void this.autoCheckIfDue();
+    }, CHECK_INTERVAL_MS / 4);
+    return () => clearInterval(timer);
+  }
+
   private async releasePending(): Promise<void> {
     const pending = this.pending;
     this.pending = null;
@@ -227,7 +262,11 @@ class UpdatesStore {
 
   private persist(): void {
     try {
-      const prefs: StoredPrefs = { autoCheck: this.autoCheck, lastCheck: this.lastCheck };
+      const prefs: StoredPrefs = {
+        autoCheck: this.autoCheck,
+        lastCheck: this.lastCheck,
+        v: PREFS_VERSION,
+      };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
     } catch {
       // localStorage недоступен — настройка живёт до перезапуска.
