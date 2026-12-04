@@ -1,4 +1,6 @@
 mod admin;
+#[cfg(target_os = "android")]
+mod android_files;
 mod api;
 mod auth;
 mod commands;
@@ -71,7 +73,9 @@ pub fn run() {
     // передаёт URL первому через уже поднятое приложение.
     #[cfg(target_os = "android")]
     {
-        builder = builder.plugin(secure_store::plugin());
+        builder = builder
+            .plugin(secure_store::plugin())
+            .plugin(android_files::plugin());
     }
 
     builder = builder

@@ -33,6 +33,14 @@ pub fn files_dir() -> PathBuf {
     crate::paths::local_dir().join("files")
 }
 
+#[cfg(target_os = "android")]
+fn mime_for(path: &Path) -> String {
+    mime_guess::from_path(path)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string()
+}
+
 fn valid_sha(sha: &str) -> bool {
     sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -558,11 +566,9 @@ pub async fn attachment_thumb(
 fn open_path(path: &Path) -> Result<(), AppError> {
     #[cfg(target_os = "android")]
     {
-        let _ = path;
-        // FileProvider и content:// появятся вместе с медиа в M30.
-        return Err(AppError::internal(
-            "Открытие файлов на Android появится в следующем этапе",
-        ));
+        let mime = mime_for(path);
+        crate::android_files::open_file(path.to_string_lossy().as_ref(), &mime)?;
+        return Ok(());
     }
 
     #[cfg(not(target_os = "android"))]
@@ -629,10 +635,9 @@ pub async fn attachment_save_dialog(
 ) -> Result<Option<String>, AppError> {
     #[cfg(target_os = "android")]
     {
-        let _ = (app, state, sha, name);
-        return Err(AppError::internal(
-            "Сохранение файлов на Android появится в следующем этапе",
-        ));
+        let path = ensure_cached(&app, state.inner(), &sha).await?;
+        let mime = mime_for(Path::new(&name));
+        return crate::android_files::save_downloads(path.to_string_lossy().as_ref(), &name, &mime);
     }
 
     #[cfg(not(target_os = "android"))]

@@ -49,6 +49,7 @@ open = "5"
 # Android: WebView, без трея и десктопных плагинов.
 [target.'cfg(target_os = "android")'.dependencies]
 tauri = { version = "2.13.0", features = ["protocol-asset"] }
+mime_guess = "2"
 
 # Экономия диска: без incremental и с сокращённым debug-инфо.
 [profile.dev]
