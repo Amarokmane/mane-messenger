@@ -68,10 +68,17 @@ jobs:
       - name: Android SDK packages
         run: |
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
-          test -x "$SDKMANAGER"
-          yes | "$SDKMANAGER" --licenses >/dev/null
-          "$SDKMANAGER" "platforms;android-37.0" "build-tools;37.0.0" "ndk;27.0.12077973"
+          CLI="$SDK/cmdline-tools/latest/bin/android"
+          if [ -x "$CLI" ]; then
+            "$CLI" --sdk="$SDK" sdk install platforms/android-37.0
+            "$CLI" --sdk="$SDK" sdk install build-tools/37.0.0
+            "$CLI" --sdk="$SDK" sdk install ndk/27.0.12077973
+          else
+            SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+            test -x "$SDKMANAGER"
+            yes | "$SDKMANAGER" --licenses >/dev/null
+            "$SDKMANAGER" "platforms;android-37.0" "build-tools;37.0.0" "ndk;27.0.12077973"
+          fi
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           echo "NDK_HOME=$SDK/ndk/27.0.12077973" >> "$GITHUB_ENV"
