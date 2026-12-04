@@ -39,6 +39,8 @@ import type {
   ObjectKind,
   ObjectPayload,
   PollState,
+  SearchOptions,
+  SearchResults,
   SettingsView,
   User,
 } from './types';
@@ -138,6 +140,8 @@ export interface Transport {
   getConversation(conversationId: string): Promise<ConversationDto>;
   openConversation(peer: string): Promise<ConversationDto>;
   pageMessages(conversationId: string, options?: PageOptions): Promise<MessagePage>;
+  /** Поиск по сообщениям (контракт v10, M16). */
+  searchMessages(query: string, options?: SearchOptions): Promise<SearchResults>;
   /** Группы (контракт §6). */
   createGroup(title: string, memberIds: string[]): Promise<ConversationDto>;
   groupMembers(conversationId: string): Promise<GroupMemberDto[]>;
@@ -529,6 +533,42 @@ class TauriTransport implements Transport {
     return {
       items: itemsOf(raw?.items),
       has_more: raw?.has_more === true,
+    };
+  }
+
+  async searchMessages(
+    query: string,
+    options: SearchOptions = {},
+  ): Promise<SearchResults> {
+    interface RawHit {
+      id: string;
+      conversation_id: string;
+      sent_at: number;
+      sender_id: string;
+      sender_name: string;
+      snippet: string;
+    }
+
+    const raw = await invoke<{ items?: RawHit[]; has_more?: boolean }>(
+      'messages_search',
+      {
+        q: query,
+        conversationId: options.conversationId,
+        before: options.before,
+        limit: Math.min(Math.max(options.limit ?? 20, 1), 50),
+      },
+    );
+
+    return {
+      items: (raw?.items ?? []).map((hit) => ({
+        id: hit.id,
+        conversationId: hit.conversation_id,
+        sentAt: hit.sent_at,
+        senderId: hit.sender_id,
+        senderName: hit.sender_name,
+        snippet: hit.snippet,
+      })),
+      hasMore: raw?.has_more === true,
     };
   }
 

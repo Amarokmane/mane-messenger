@@ -162,11 +162,21 @@ class UpdatesStore {
     };
 
     try {
-      // На Windows установщик завершает процесс сразу после запуска, поэтому
-      // перезапуск обязан делать он сам: `restartAfterInstall: true` добавляет
-      // `/R` для NSIS и `AUTOLAUNCHAPP=True` для MSI. С `false` приложение
-      // просто закрывалось и больше не поднималось.
-      await this.pending.downloadAndInstall(onEvent, { restartAfterInstall: true });
+      // На Windows установщик завершает процесс сразу после запуска, а MSI
+      // `AUTOLAUNCHAPP` на практике не поднимает приложение. Поэтому заранее
+      // запускаем скрытый помощник, который дождётся установки и откроет
+      // новую версию. Если помощник недоступен — просим это сделать установщик.
+      let helper = false;
+      try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        helper = await invoke<boolean>('prepare_update_restart');
+      } catch {
+        helper = false;
+      }
+
+      await this.pending.downloadAndInstall(onEvent, {
+        restartAfterInstall: !helper,
+      });
       // Сюда доходим только если платформа не завершила процесс сама.
       this.pending = null;
       this.progress = 100;

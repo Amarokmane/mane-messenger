@@ -392,6 +392,12 @@ class ChatsStore {
   conversations = $state<Conversation[]>([]);
   folders = $state<UserFolder[]>([]);
   activeId = $state<string | null>(null);
+  /** Оверлей поиска по сообщениям (M16). */
+  searchOpen = $state(false);
+  /** Сообщение, к которому перешли из поиска/цитаты: акцентная подсветка. */
+  highlightId = $state<string | null>(null);
+  /** Растёт при каждом запросе подсветки, даже если id тот же. */
+  highlightSeq = $state(0);
   /** 'all', 'archive' или id пользовательской папки. */
   folder = $state<string>('all');
   /** На узком окне список и чат показываются по очереди. */
@@ -421,6 +427,7 @@ class ChatsStore {
   private needsRefresh = new Set<string>();
   private readTimers = new Map<string, number>();
   private readQueue = new Map<string, string>();
+  private highlightTimer: number | null = null;
   /** Данные неудачной отправки для повторной попытки с тем же `client_id`. */
   private pendingSends = new Map<
     string,
@@ -553,6 +560,12 @@ class ChatsStore {
     this.pendingSends.clear();
     this.conversations = [];
     this.activeId = null;
+    this.searchOpen = false;
+    this.highlightId = null;
+    if (this.highlightTimer !== null) {
+      window.clearTimeout(this.highlightTimer);
+      this.highlightTimer = null;
+    }
     this.replyTo = null;
     this.mobileOpen = false;
     this.profileOpen = false;
@@ -1598,6 +1611,53 @@ class ChatsStore {
   back(): void {
     this.mobileOpen = false;
     this.profileOpen = false;
+  }
+
+  openSearch(): void {
+    this.searchOpen = true;
+  }
+
+  closeSearch(): void {
+    this.searchOpen = false;
+  }
+
+  /** Подсветить сообщение акцентом на ~2 секунды. */
+  flashMessage(messageId: string): void {
+    if (this.highlightTimer !== null) window.clearTimeout(this.highlightTimer);
+    this.highlightId = messageId;
+    this.highlightSeq += 1;
+    this.highlightTimer = window.setTimeout(() => {
+      this.highlightTimer = null;
+      if (this.highlightId === messageId) this.highlightId = null;
+    }, 2000);
+  }
+
+  /**
+   * Переход из поиска: открыть беседу, догрузить историю до сообщения,
+   * затем подсветить его. Возвращает `false`, если сообщение недоступно.
+   */
+  async revealMessage(conversationId: string, messageId: string): Promise<boolean> {
+    this.searchOpen = false;
+    if (!this.find(conversationId)) return false;
+
+    // Сначала открываем беседу, затем переключаем вид: ChatView не начнёт
+    // собственную догрузку и не обгонит поиск.
+    await this.open(conversationId);
+
+    this.activeId = conversationId;
+    this.mobileOpen = true;
+    this.profileOpen = false;
+    this.membersOpen = false;
+    this.members = [];
+    this.membersError = null;
+    this.replyTo = null;
+
+    const conversation = this.find(conversationId);
+    if (conversation) conversation.unread = 0;
+
+    const found = await this.ensureLoadedUntil(conversationId, messageId);
+    if (found) this.flashMessage(messageId);
+    return found;
   }
 
   toggleArchive(id: string): void {

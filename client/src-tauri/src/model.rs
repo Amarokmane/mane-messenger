@@ -477,6 +477,26 @@ pub struct MessagePage {
     pub has_more: bool,
 }
 
+/// Контракт v10: попадание поиска по сообщениям (M16).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub id: String,
+    pub conversation_id: String,
+    pub sent_at: i64,
+    pub sender_id: String,
+    #[serde(default)]
+    pub sender_name: String,
+    #[serde(default)]
+    pub snippet: String,
+}
+
+/// Ответ `GET /api/v1/messages/search`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchPage {
+    pub items: Vec<SearchHit>,
+    pub has_more: bool,
+}
+
 /// Ответ создания кода контакта.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContactCode {

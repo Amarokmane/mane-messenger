@@ -62,8 +62,6 @@
 
   let selectionMode = $state(false);
   let selectedIds = $state<string[]>([]);
-  let highlightId = $state<string | null>(null);
-  let highlightTimer: number | null = null;
 
   let jumpNotice = $state('');
   let jumpNoticeTimer: number | null = null;
@@ -439,13 +437,7 @@
     }
 
     target.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    highlightId = id;
-
-    if (highlightTimer !== null) window.clearTimeout(highlightTimer);
-    highlightTimer = window.setTimeout(() => {
-      highlightId = null;
-      highlightTimer = null;
-    }, 1200);
+    chats.flashMessage(id);
   }
 
   function nearBottom(): boolean {
@@ -550,6 +542,23 @@
     };
   });
 
+  // Переход из поиска: когда сообщение догружено и отрисовано — к нему.
+  $effect(() => {
+    const id = chats.highlightId;
+    void chats.highlightSeq;
+
+    if (!id) return;
+
+    void tick().then(() => {
+      const el = scroller;
+      if (!el || chats.highlightId !== id) return;
+      const target = el.querySelector<HTMLElement>(
+        `[data-message-id="${cssEscape(id)}"]`,
+      );
+      target?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    });
+  });
+
   $effect(() => {
     const conversation = chats.active;
     const messages = chats.activeMessages;
@@ -568,7 +577,6 @@
       newCount = 0;
       msgMenu = null;
       forward = null;
-      highlightId = null;
       pinnedBottom = true;
       jumpNotice = '';
       chats.clearReply();
@@ -621,7 +629,6 @@
 
   onDestroy(() => {
     chats.closeProfile();
-    if (highlightTimer !== null) window.clearTimeout(highlightTimer);
     if (jumpNoticeTimer !== null) window.clearTimeout(jumpNoticeTimer);
   });
 </script>
@@ -727,7 +734,7 @@
                 firstInGroup={startsPeerSeries(group.items, index)}
                 selectionMode={selectionMode}
                 selected={selectedIds.includes(item.message.id)}
-                highlight={highlightId === item.message.id}
+                highlight={chats.highlightId === item.message.id}
                 onmenu={openMessageMenu}
                 onselect={toggleSelected}
                 onjump={jumpTo}
@@ -746,7 +753,7 @@
                 firstInGroup={startsPeerSeries(group.items, index)}
                 selectionMode={selectionMode}
                 selected={item.messages.every((message) => selectedIds.includes(message.id))}
-                highlight={item.messages.some((message) => message.id === highlightId)}
+                highlight={item.messages.some((message) => message.id === chats.highlightId)}
                 onmenu={openMessageMenu}
                 onselect={toggleSelected}
                 onjump={jumpTo}

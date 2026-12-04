@@ -203,6 +203,30 @@ export interface Message {
   forwardBatchId?: string | null;
 }
 
+/** Контракт v10: попадание поиска по сообщениям (`GET /messages/search`). */
+export interface SearchHit {
+  id: string;
+  conversationId: string;
+  /** Unix-время отправки, мс. */
+  sentAt: number;
+  senderId: string;
+  senderName: string;
+  /** Фрагмент с маркерами совпадения (`<...>` или «...»). */
+  snippet: string;
+}
+
+export interface SearchOptions {
+  conversationId?: string;
+  /** ULID: искать до этого сообщения (пагинация). */
+  before?: string;
+  limit?: number;
+}
+
+export interface SearchResults {
+  items: SearchHit[];
+  hasMore: boolean;
+}
+
 export interface UserFolder {
   id: string;
   name: string;

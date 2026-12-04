@@ -14,7 +14,7 @@ use crate::api::{GifDto, Http, LinkPreviewDto, PushConfig};
 use crate::auth::{self, AppError};
 use crate::model::{
     ContactCode, Conversation, CreatedInvite, GroupMember, InviteInfo, Items, Message, MessagePage,
-    MessageStatus, Session, StreamState, UserPublic,
+    MessageStatus, SearchPage, Session, StreamState, UserPublic,
 };
 use crate::settings::{self, Settings, SettingsView};
 use crate::store::{Cache, MAX_SEND_ATTEMPTS, now_ms};
@@ -835,6 +835,41 @@ pub async fn messages_page(
     }
 }
 
+/// Поиск по сообщениям (контракт v10, M16): без кэша, только актуальный ответ.
+#[tauri::command]
+pub async fn messages_search(
+    state: State<'_, AppState>,
+    q: String,
+    conversation_id: Option<String>,
+    before: Option<String>,
+    limit: Option<u32>,
+) -> Result<SearchPage, AppError> {
+    let query = q.trim();
+
+    if query.chars().count() < 2 || query.chars().count() > 100 {
+        return Err(AppError::validation(
+            "Запрос должен быть от 2 до 100 символов",
+        ));
+    }
+
+    let limit = limit.unwrap_or(20);
+    if !(1..=50).contains(&limit) {
+        return Err(AppError::validation("limit должен быть от 1 до 50"));
+    }
+
+    let client = state.client();
+    state
+        .http()
+        .messages_search(
+            &client,
+            query,
+            conversation_id.as_deref(),
+            before.as_deref(),
+            limit,
+        )
+        .await
+}
+
 /// Отправка: сначала outbox, затем сеть. `client_id` не меняется при повторах.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
@@ -1248,4 +1283,75 @@ pub async fn session_revoke(
 ) -> Result<(), AppError> {
     let client = state.client();
     state.http().session_revoke(&client, &session_id).await
+}
+
+/// Подготовить перезапуск после установки обновления.
+///
+/// Windows-установщик завершает процесс сразу после запуска и не всегда
+/// поднимает приложение обратно (MSI `AUTOLAUNCHAPP` на практике не сработал).
+/// Скрытый помощник ждёт выхода процесса, завершения установщика и запускает
+/// новую версию. Возвращает `true`, если помощник запущен.
+#[tauri::command]
+pub fn prepare_update_restart() -> Result<bool, AppError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let exe = std::env::current_exe().map_err(|err| {
+            AppError::internal(format!("не удалось определить путь приложения: {err}"))
+        })?;
+        let exe = exe.to_string_lossy().replace('\'', "''");
+        let pid = std::process::id();
+
+        let script = r#"$ErrorActionPreference = 'SilentlyContinue'
+$waitedPid = __PID__
+$exe = '__EXE__'
+while (Get-Process -Id $waitedPid -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 400 }
+Start-Sleep -Seconds 4
+$deadline = (Get-Date).AddMinutes(6)
+while ((Get-Date) -lt $deadline) {
+  $busy = Get-Process | Where-Object { $_.ProcessName -eq 'msiexec' -or $_.ProcessName -like '*setup*' }
+  if (-not $busy) {
+    try {
+      $fs = [IO.File]::Open($exe, 'Open', 'ReadWrite', 'None')
+      $fs.Close()
+      Start-Sleep -Seconds 2
+      break
+    } catch { }
+  }
+  Start-Sleep -Seconds 2
+}
+if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe }
+"#
+        .replace("__PID__", &pid.to_string())
+        .replace("__EXE__", &exe);
+
+        let path = std::env::temp_dir().join(format!("mm-update-restart-{pid}.ps1"));
+        std::fs::write(&path, script).map_err(|err| {
+            AppError::internal(format!("не удалось записать помощник перезапуска: {err}"))
+        })?;
+
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+            ])
+            .arg(&path)
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|err| {
+                AppError::internal(format!("не удалось запустить помощник перезапуска: {err}"))
+            })?;
+
+        return Ok(true);
+    }
+
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
 }

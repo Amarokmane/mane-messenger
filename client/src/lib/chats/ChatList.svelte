@@ -224,6 +224,18 @@
       <span class="count num">{chats.filtered.length}</span>
       <button
         type="button"
+        class="search-open"
+        title="Поиск по сообщениям (Ctrl+K)"
+        aria-label="Поиск по сообщениям"
+        onclick={() => {
+          closeMenus();
+          chats.openSearch();
+        }}
+      >
+        <Icon name="search" size={16} />
+      </button>
+      <button
+        type="button"
         class="new-group"
         title="Новая группа"
         aria-label="Новая группа"
@@ -547,7 +559,8 @@
   }
 
   .add-contact,
-  .new-group {
+  .new-group,
+  .search-open {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -563,7 +576,8 @@
 
   .add-contact:hover,
   .add-contact.open,
-  .new-group:hover {
+  .new-group:hover,
+  .search-open:hover {
     background: var(--surface-2);
     color: var(--text);
   }

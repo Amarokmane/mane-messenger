@@ -46,6 +46,9 @@ import type {
   ObjectKind,
   ObjectPayload,
   PollState,
+  SearchHit,
+  SearchOptions,
+  SearchResults,
   SettingsView,
   User,
 } from './types';
@@ -665,6 +668,46 @@ export class WebTransport implements Transport {
       items: Array.isArray(raw?.items) ? raw.items : [],
       has_more: raw?.has_more === true,
     };
+  }
+
+  async searchMessages(
+    query: string,
+    options: SearchOptions = {},
+  ): Promise<SearchResults> {
+    interface ServerHit {
+      id: string;
+      conversation_id: string;
+      sent_at: number;
+      sender_id: string;
+      sender_name: string;
+      snippet: string;
+    }
+
+    const raw = await this.request<{ items?: ServerHit[]; has_more?: boolean }>(
+      'GET',
+      '/api/v1/messages/search',
+      {
+        query: {
+          q: query,
+          conversation_id: options.conversationId,
+          before: options.before,
+          limit: Math.min(Math.max(options.limit ?? 20, 1), 50),
+        },
+      },
+    );
+
+    const items: SearchHit[] = (Array.isArray(raw?.items) ? raw.items : []).map(
+      (hit) => ({
+        id: hit.id,
+        conversationId: hit.conversation_id,
+        sentAt: hit.sent_at,
+        senderId: hit.sender_id,
+        senderName: hit.sender_name,
+        snippet: hit.snippet,
+      }),
+    );
+
+    return { items, hasMore: raw?.has_more === true };
   }
 
   async sendMessage(

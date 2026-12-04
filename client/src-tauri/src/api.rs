@@ -21,7 +21,8 @@ use serde_json::{Value, json};
 use crate::auth::AppError;
 use crate::model::{
     Attachment, ContactCode, Conversation, ConversationKind, CreatedInvite, GroupMember,
-    InviteInfo, Items, Message, MessagePage, PollState, PublicUserEnvelope, Session, UserPublic,
+    InviteInfo, Items, Message, MessagePage, PollState, PublicUserEnvelope, SearchPage, Session,
+    UserPublic,
 };
 
 /// Таймаут одного запроса: UI не должен ждать дольше.
@@ -553,6 +554,27 @@ impl Http {
             }
         }
         Ok(page)
+    }
+
+    /// `GET /api/v1/messages/search` (контракт v10, M16).
+    pub async fn messages_search(
+        &self,
+        client: &Client,
+        query: &str,
+        conversation_id: Option<&str>,
+        before: Option<&str>,
+        limit: u32,
+    ) -> Result<SearchPage, AppError> {
+        let mut params = vec![("q", query.to_string()), ("limit", limit.to_string())];
+        if let Some(conversation_id) = conversation_id {
+            params.push(("conversation_id", conversation_id.to_string()));
+        }
+        if let Some(before) = before {
+            params.push(("before", before.to_string()));
+        }
+
+        self.get_json(client, "/api/v1/messages/search", &params)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
