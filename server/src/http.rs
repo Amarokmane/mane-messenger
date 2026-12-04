@@ -283,11 +283,21 @@ fn router_with_state(state: AppState) -> Router {
         // axum по умолчанию режет тело на 2 МиБ ещё до нашего слоя.
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY));
 
+    // Аватары групп — сырые байты до 2 МиБ: свой лимит тела, как у файлов.
+    let avatar_routes = chat::avatar_routes()
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            general_rate_limit,
+        ))
+        .layer(RequestBodyLimitLayer::new(MAX_UPLOAD_BODY))
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY));
+
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .merge(api)
-        .merge(file_routes);
+        .merge(file_routes)
+        .merge(avatar_routes);
 
     // Со статикой неизвестные пути уходят в SPA-fallback, но `/api/*`
     // внутри обработчика остаётся JSON-404.

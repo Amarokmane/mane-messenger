@@ -5,7 +5,18 @@
   import { transport } from '../transport';
   import type { AppErrorBody, CreatedInvite } from '../types';
 
-  let { onclose }: { onclose: () => void } = $props();
+  let {
+    onclose,
+    conversationId = null,
+    heading = 'Пригласить друга',
+  }: {
+    onclose: () => void;
+    /** Группа: ссылка многоразовая. `null` — личное одноразовое приглашение. */
+    conversationId?: string | null;
+    heading?: string;
+  } = $props();
+
+  const isGroup = $derived(conversationId !== null);
 
   let dialog = $state<HTMLDivElement | null>(null);
   let invite = $state<CreatedInvite | null>(null);
@@ -17,6 +28,16 @@
   const canShare = $derived(
     typeof navigator !== 'undefined' && typeof navigator.share === 'function',
   );
+
+  const expiresText = $derived.by(() => {
+    if (!invite) return '';
+    const date = new Date(invite.expires_at);
+    if (Number.isNaN(date.getTime())) return 'Ссылка действует 7 дней.';
+    return `Ссылка действует до ${date.toLocaleDateString('ru-RU', {
+      day: 'numeric',
+      month: 'long',
+    })}.`;
+  });
 
   /** Лимит приходит как `validation_failed` с текстом про invite. */
   const shownError = $derived(
@@ -32,7 +53,9 @@
     error = null;
 
     try {
-      invite = await transport.createInvite();
+      invite = conversationId
+        ? await transport.createGroupInvite(conversationId)
+        : await transport.createInvite();
     } catch (caught) {
       error = toAppError(caught);
     } finally {
@@ -62,7 +85,9 @@
     try {
       await navigator.share({
         title: 'Mane Messenger',
-        text: 'Присоединяйтесь к Mane Messenger',
+        text: isGroup
+          ? 'Присоединяйтесь к группе в Mane Messenger'
+          : 'Присоединяйтесь к Mane Messenger',
         url: invite.url,
       });
     } catch {
@@ -134,8 +159,12 @@
     aria-modal="true"
     aria-labelledby="invite-title"
   >
-    <h2 id="invite-title">Пригласить друга</h2>
-    <p class="dialog-text">Ссылка действует 7 дней и срабатывает один раз.</p>
+    <h2 id="invite-title">{heading}</h2>
+    <p class="dialog-text">
+      {isGroup
+        ? 'Ссылка действует 7 дней. Вступить может любой, у кого она есть.'
+        : 'Ссылка действует 7 дней и срабатывает один раз.'}
+    </p>
 
     {#if loading}
       <div class="link-skeleton" aria-hidden="true"></div>
@@ -147,6 +176,10 @@
           {copied ? 'Скопировано' : 'Скопировать'}
         </button>
       </div>
+
+      {#if expiresText}
+        <p class="dialog-expiry num">{expiresText}</p>
+      {/if}
 
       {#if canShare}
         <button type="button" class="action wide" onclick={() => void share()}>
@@ -204,6 +237,12 @@
     margin: 6px 0 0;
     color: var(--muted);
     font-size: 12px;
+  }
+
+  .dialog-expiry {
+    margin: 6px 0 0;
+    color: var(--muted);
+    font-size: 11px;
   }
 
   .link-row {

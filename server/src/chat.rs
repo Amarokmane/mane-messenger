@@ -5,11 +5,15 @@
 //! канал событий.
 
 use axum::{
+    body::{Body, Bytes},
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{
+        header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH},
+        HeaderMap, StatusCode,
+    },
     response::{IntoResponse, Response},
     routing::{delete, get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rand::{thread_rng, RngCore};
@@ -18,6 +22,7 @@ use serde_json::{json, Value};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{Mutex, OnceLock},
 };
 use ulid::{Generator, Ulid};
@@ -29,6 +34,7 @@ use crate::{
     files::{Attachment, AttachmentData, Storage},
     http::{ApiJson, AppState},
     push,
+    users::avatar_dir,
 };
 
 const MAX_TEXT_BODY: usize = 4096;
@@ -36,6 +42,13 @@ const MAX_REQUEST_BODY: usize = 64 * 1024;
 const MAX_KIND_LEN: usize = 16;
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 100;
+/// Поиск по истории: меньше выдача, запрос ограничен по длине.
+const SEARCH_DEFAULT_LIMIT: i64 = 20;
+const SEARCH_MAX_LIMIT: i64 = 50;
+const SEARCH_MIN_QUERY_CHARS: usize = 2;
+const SEARCH_MAX_QUERY_CHARS: usize = 100;
+/// Сколько токенов показывать в сниппете вокруг совпадения.
+const SEARCH_SNIPPET_TOKENS: usize = 12;
 const MAX_EMAIL: usize = 254;
 const ULID_LEN: usize = 26;
 /// Предел группы: 50 участников включая создателя.
@@ -44,6 +57,10 @@ const MAX_GROUP_MEMBERS: i64 = 50;
 const MAX_TITLE_CHARS: usize = 64;
 /// Сколько участников можно пригласить при создании: 49 + создатель.
 const MAX_GROUP_INVITES: usize = 49;
+/// Предел тела аватара группы: 2 МиБ, как у пользовательского.
+const GROUP_AVATAR_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Кэш аватара группы: URL версионирован через `avatar_updated_at`.
+const GROUP_AVATAR_CACHE_CONTROL: &str = "public, max-age=3600";
 /// Предел JSON-объекта сообщения (M9).
 const MAX_OBJECT_BODY: usize = 4096;
 const MAX_OBJECT_TITLE: usize = 128;
@@ -85,8 +102,19 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/v1/conversations/{id}/read", post(mark_read))
         .route("/api/v1/groups", post(create_group))
+        .route("/api/v1/messages/search", get(search_messages))
         .route("/api/v1/messages/{id}", delete(delete_message))
         .route("/api/v1/messages/{id}/vote", post(vote_poll))
+}
+
+/// Аватары групп: тело до 2 МиБ, поэтому отдельный роутер с большим лимитом.
+pub fn avatar_routes() -> Router<AppState> {
+    Router::new().route(
+        "/api/v1/conversations/{id}/avatar",
+        get(group_avatar)
+            .put(upload_group_avatar)
+            .delete(delete_group_avatar),
+    )
 }
 
 /// Собеседник в публичной форме: без email, роли, флагов и дат регистрации.
@@ -265,6 +293,8 @@ pub(crate) struct Conversation {
     peer: Option<Peer>,
     /// Название группы; у direct `null`.
     title: Option<String>,
+    /// Аватар группы с версией `?v=<avatar_updated_at>`; у direct `null`.
+    avatar_url: Option<String>,
     /// Роль текущего пользователя: owner/admin/member.
     role: String,
     members_count: i64,
@@ -278,6 +308,7 @@ pub(crate) struct ConversationRow {
     id: String,
     kind: String,
     title: Option<String>,
+    avatar_updated_at: Option<i64>,
     updated_at: i64,
     role: String,
     members_count: i64,
@@ -311,11 +342,19 @@ impl ConversationRow {
             }
             _ => None,
         };
+        // У групп аватар свой; версия в query сбрасывает кэш `<img>` после смены.
+        let avatar_url = if self.kind == "group" {
+            self.avatar_updated_at
+                .map(|version| format!("/api/v1/conversations/{}/avatar?v={version}", self.id))
+        } else {
+            None
+        };
         Conversation {
             id: self.id,
             kind: self.kind,
             peer,
             title: self.title,
+            avatar_url,
             role: self.role,
             members_count: self.members_count,
             last_message,
@@ -326,7 +365,8 @@ impl ConversationRow {
 }
 
 const CONVERSATION_SELECT: &str = "SELECT c.id AS id, c.kind AS kind, c.title AS title, \
-     c.updated_at AS updated_at, me.role AS role, \
+     c.avatar_updated_at AS avatar_updated_at, c.updated_at AS updated_at, \
+     me.role AS role, \
      (SELECT COUNT(*) FROM conversation_members mc \
       WHERE mc.conversation_id = c.id) AS members_count, \
      u.id AS peer_id, u.display_name AS peer_display_name, u.username AS peer_username, \
@@ -1043,6 +1083,251 @@ async fn rename_conversation(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// --- M14: аватар группы -----------------------------------------------------
+
+/// Итог проверки файла аватара группы.
+enum GroupAvatarError {
+    TooLarge,
+    Invalid,
+}
+
+/// Проверяет заголовок и магические байты; возвращает расширение файла.
+/// Формат тот же, что у пользовательского аватара, плюс WebP.
+fn check_group_avatar(content_type: &str, body: &[u8]) -> Result<&'static str, GroupAvatarError> {
+    let declared = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let expected = match declared.as_str() {
+        "image/png" => "png",
+        "image/jpeg" => "jpeg",
+        "image/webp" => "webp",
+        _ => return Err(GroupAvatarError::Invalid),
+    };
+
+    if body.len() > GROUP_AVATAR_MAX_BYTES {
+        return Err(GroupAvatarError::TooLarge);
+    }
+    if body.is_empty() {
+        return Err(GroupAvatarError::Invalid);
+    }
+
+    match detect_group_image(body) {
+        Some(detected) if detected == expected => Ok(expected),
+        _ => Err(GroupAvatarError::Invalid),
+    }
+}
+
+/// Сигнатуры PNG, JPEG и WebP (`RIFF....WEBP`).
+fn detect_group_image(body: &[u8]) -> Option<&'static str> {
+    const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if body.starts_with(&PNG) {
+        Some("png")
+    } else if body.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpeg")
+    } else if body.len() >= 12 && &body[0..4] == b"RIFF" && &body[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+/// Имя файла аватара группы: версия в имени, чтобы старые блобы перестали
+/// использоваться, но не удалялись сразу (чистка — по TTL вручную).
+fn group_avatar_path(state: &AppState, conversation_id: &str, version: i64, ext: &str) -> PathBuf {
+    avatar_dir(state).join(format!("group-{conversation_id}-{version}.{ext}"))
+}
+
+fn group_avatar_io_error(
+    err: std::io::Error,
+    request_id: &RequestId,
+    context: &'static str,
+) -> AppError {
+    tracing::error!(error = %err, context, "group avatar file error");
+    AppError::internal(request_id.clone())
+}
+
+/// `PUT /api/v1/conversations/{id}/avatar` — сырые байты картинки.
+///
+/// Только группы и только owner/admin. Ответ — `{conversation}` с уже
+/// обновлённым `avatar_url`; участникам уходит `conversation.updated`.
+async fn upload_group_avatar(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(conversation_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, AppError> {
+    let request_id = &auth.request_id;
+    ensure_group(&state.pool, &conversation_id, request_id).await?;
+    let role = member_role(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
+    if role != "owner" && role != "admin" {
+        return Err(AppError::forbidden(request_id.clone()));
+    }
+
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+
+    let ext = match check_group_avatar(content_type, &body) {
+        Ok(ext) => ext,
+        Err(GroupAvatarError::TooLarge) => {
+            return Err(AppError::payload_too_large(request_id.clone()));
+        }
+        Err(GroupAvatarError::Invalid) => {
+            return Err(AppError::validation_failed(request_id.clone()));
+        }
+    };
+
+    let previous: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT avatar_updated_at FROM conversations WHERE id = ?")
+            .bind(&conversation_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|err| db_error(err, request_id, "group avatar lookup"))?;
+    // Версия должна меняться даже при двух загрузках в одну миллисекунду.
+    let version = now_ms().max(previous.flatten().unwrap_or(0).saturating_add(1));
+
+    let dir = avatar_dir(&state);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|err| group_avatar_io_error(err, request_id, "group avatar dir"))?;
+
+    let path = group_avatar_path(&state, &conversation_id, version, ext);
+    let tmp = path.with_extension(format!("{ext}.tmp"));
+    tokio::fs::write(&tmp, &body)
+        .await
+        .map_err(|err| group_avatar_io_error(err, request_id, "group avatar write"))?;
+    tokio::fs::rename(&tmp, &path)
+        .await
+        .map_err(|err| group_avatar_io_error(err, request_id, "group avatar rename"))?;
+
+    sqlx::query("UPDATE conversations SET avatar_updated_at = ? WHERE id = ?")
+        .bind(version)
+        .bind(&conversation_id)
+        .execute(&state.pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "group avatar update"))?;
+
+    broadcast_conversation_updated(&state, &conversation_id, request_id).await?;
+
+    let online = |id: &str| state.hub.is_online(id);
+    let conversation = conversation_for_user(
+        &state.pool,
+        &state.storage,
+        &conversation_id,
+        &auth.user.id,
+        request_id,
+        &online,
+    )
+    .await?
+    .ok_or_else(|| AppError::not_found(request_id.clone()))?;
+
+    Ok(Json(json!({ "conversation": conversation })))
+}
+
+/// `DELETE /api/v1/conversations/{id}/avatar` — только owner/admin.
+///
+/// Сбрасывает `avatar_updated_at`; файл остаётся до TTL-чистки.
+async fn delete_group_avatar(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(conversation_id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    let request_id = &auth.request_id;
+    ensure_group(&state.pool, &conversation_id, request_id).await?;
+    let role = member_role(&state.pool, &conversation_id, &auth.user.id, request_id).await?;
+    if role != "owner" && role != "admin" {
+        return Err(AppError::forbidden(request_id.clone()));
+    }
+
+    sqlx::query("UPDATE conversations SET avatar_updated_at = NULL WHERE id = ?")
+        .bind(&conversation_id)
+        .execute(&state.pool)
+        .await
+        .map_err(|err| db_error(err, request_id, "group avatar delete"))?;
+
+    broadcast_conversation_updated(&state, &conversation_id, request_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/v1/conversations/{id}/avatar` — картинка группы с кэшем.
+///
+/// Доступ публичный, как у аватаров пользователей: `<img>` в Tauri не несёт
+/// cookie, а путь содержит ULID группы. Менять файл может только owner/admin.
+async fn group_avatar(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    Path(conversation_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let row: Option<(String, Option<i64>)> =
+        sqlx::query_as("SELECT kind, avatar_updated_at FROM conversations WHERE id = ?")
+            .bind(&conversation_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|err| db_error(err, &request_id, "group avatar read lookup"))?;
+
+    let Some((kind, Some(version))) = row else {
+        return Err(AppError::not_found(request_id));
+    };
+    if kind != "group" {
+        return Err(AppError::not_found(request_id));
+    }
+
+    let mut found: Option<(String, Vec<u8>)> = None;
+    for (ext, mime) in [
+        ("png", "image/png"),
+        ("jpeg", "image/jpeg"),
+        ("webp", "image/webp"),
+    ] {
+        let path = group_avatar_path(&state, &conversation_id, version, ext);
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => {
+                found = Some((mime.to_string(), bytes));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(group_avatar_io_error(err, &request_id, "group avatar read")),
+        }
+    }
+
+    let Some((mime, bytes)) = found else {
+        return Err(AppError::not_found(request_id));
+    };
+
+    let etag = format!("\"{version}\"");
+    if headers
+        .get(IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim() == etag)
+    {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(CACHE_CONTROL, GROUP_AVATAR_CACHE_CONTROL)
+            .header(ETAG, etag)
+            .body(Body::empty())
+            .map_err(|err| {
+                tracing::error!(error = %err, "group avatar response");
+                AppError::internal(request_id.clone())
+            });
+    }
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, mime)
+        .header(CACHE_CONTROL, GROUP_AVATAR_CACHE_CONTROL)
+        .header(ETAG, etag)
+        .body(Body::from(bytes))
+        .map_err(|err| {
+            tracing::error!(error = %err, "group avatar response");
+            AppError::internal(request_id.clone())
+        })
+}
+
 /// Групповые операции доступны только для `kind='group'`.
 async fn ensure_group(
     pool: &SqlitePool,
@@ -1192,6 +1477,218 @@ async fn list_messages(
         &online,
     )
     .await?;
+    Ok(Json(json!({ "items": items, "has_more": has_more })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    conversation_id: Option<String>,
+    #[serde(default)]
+    before: Option<String>,
+    #[serde(default)]
+    limit: Option<String>,
+}
+
+#[derive(Debug, FromRow)]
+struct SearchRow {
+    id: String,
+    conversation_id: String,
+    sent_at: i64,
+    sender_id: String,
+    sender_name: String,
+    body: Vec<u8>,
+}
+
+/// Фразовый запрос FTS5: кавычки внутри строки удваиваются. `None` — в
+/// запросе нет ни одного токена (только пунктуация), искать нечего.
+fn fts_phrase(raw: &str) -> Option<String> {
+    if !raw.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    Some(format!("\"{}\"", raw.replace('"', "\"\"")))
+}
+
+/// Байтовые границы слов: то же деление, что у токенизатора unicode61
+/// (буквы и цифры — токен, остальное — разделитель).
+fn word_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = None;
+    for (index, ch) in text.char_indices() {
+        if ch.is_alphanumeric() {
+            start.get_or_insert(index);
+        } else if let Some(begin) = start.take() {
+            ranges.push((begin, index));
+        }
+    }
+    if let Some(begin) = start {
+        ranges.push((begin, text.len()));
+    }
+    ranges
+}
+
+/// Аналог `snippet(messages_fts, ...)`: contentless-таблица не хранит текст,
+/// поэтому окно вокруг совпадения собирается из `messages.body`.
+fn search_snippet(body: &[u8], query: &str) -> String {
+    let text = String::from_utf8_lossy(body);
+    let ranges = word_ranges(&text);
+    if ranges.is_empty() {
+        return String::new();
+    }
+    let query_tokens: Vec<String> = word_ranges(query)
+        .iter()
+        .map(|(start, end)| query[*start..*end].to_lowercase())
+        .collect();
+    let lower: Vec<String> = ranges
+        .iter()
+        .map(|(start, end)| text[*start..*end].to_lowercase())
+        .collect();
+    let match_at = (0..ranges.len()).find(|&index| {
+        index + query_tokens.len() <= ranges.len()
+            && query_tokens
+                .iter()
+                .enumerate()
+                .all(|(offset, token)| lower[index + offset] == *token)
+    });
+
+    let (start, end) = match match_at {
+        Some(index) => {
+            let mut start = index.saturating_sub(SEARCH_SNIPPET_TOKENS / 2);
+            let mut end = (start + SEARCH_SNIPPET_TOKENS).min(ranges.len());
+            if index + query_tokens.len() > end {
+                end = (index + query_tokens.len()).min(ranges.len());
+                start = end.saturating_sub(SEARCH_SNIPPET_TOKENS);
+            }
+            (start, end)
+        }
+        None => (0, ranges.len().min(SEARCH_SNIPPET_TOKENS)),
+    };
+    let (match_start, match_end) =
+        match_at.map_or((0, 0), |index| (index, index + query_tokens.len()));
+
+    let mut snippet = String::new();
+    if start > 0 {
+        snippet.push('…');
+    }
+    for (index, (word_start, word_end)) in ranges.iter().enumerate().take(end).skip(start) {
+        if index > start {
+            snippet.push(' ');
+        }
+        let word = &text[*word_start..*word_end];
+        if index >= match_start && index < match_end {
+            snippet.push('«');
+            snippet.push_str(word);
+            snippet.push('»');
+        } else {
+            snippet.push_str(word);
+        }
+    }
+    if end < ranges.len() {
+        snippet.push('…');
+    }
+    snippet
+}
+
+/// `GET /api/v1/messages/search`
+///
+/// Ищет только по беседам, где пользователь участник. Сообщения из чужой
+/// беседы дают пустой результат, а не ошибку: поиск не подтверждает
+/// существование чужих бесед.
+async fn search_messages(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Value>, AppError> {
+    let request_id = &auth.request_id;
+    let raw = query.q.as_deref().unwrap_or_default().trim();
+    if !(SEARCH_MIN_QUERY_CHARS..=SEARCH_MAX_QUERY_CHARS).contains(&raw.chars().count()) {
+        return Err(AppError::validation_failed(request_id.clone()));
+    }
+
+    let limit = match query.limit.as_deref() {
+        None => SEARCH_DEFAULT_LIMIT,
+        Some(raw) => {
+            let parsed = raw
+                .parse::<i64>()
+                .map_err(|_| AppError::limit_out_of_range(request_id.clone()))?;
+            if !(1..=SEARCH_MAX_LIMIT).contains(&parsed) {
+                return Err(AppError::limit_out_of_range(request_id.clone()));
+            }
+            parsed
+        }
+    };
+
+    let conversation_id = query
+        .conversation_id
+        .as_deref()
+        .map(|raw| {
+            if is_ulid(raw) {
+                Ok(raw.to_string())
+            } else {
+                Err(AppError::validation_failed(request_id.clone()))
+            }
+        })
+        .transpose()?;
+    let before = query
+        .before
+        .as_deref()
+        .map(|raw| parse_cursor(raw, request_id))
+        .transpose()?;
+
+    let Some(fts) = fts_phrase(raw) else {
+        return Ok(Json(json!({ "items": [], "has_more": false })));
+    };
+
+    let fetch = limit + 1;
+    let mut rows: Vec<SearchRow> = sqlx::query_as(
+        "SELECT m.id AS id, m.conversation_id AS conversation_id, \
+         m.sent_at AS sent_at, m.sender_id AS sender_id, \
+         u.display_name AS sender_name, m.body AS body \
+         FROM messages_fts \
+         JOIN messages m ON m.rowid = messages_fts.rowid \
+         JOIN conversation_members cm ON cm.conversation_id = m.conversation_id \
+         JOIN users u ON u.id = m.sender_id \
+         WHERE messages_fts MATCH ? \
+           AND cm.user_id = ? \
+           AND m.kind NOT IN ('system', 'event', 'geo', 'poll', 'contact') \
+           AND m.deleted_at IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM message_hidden h \
+                           WHERE h.message_id = m.id AND h.user_id = ?) \
+           AND (? IS NULL OR m.conversation_id = ?) \
+           AND (? IS NULL OR m.id < ?) \
+         ORDER BY m.id DESC LIMIT ?",
+    )
+    .bind(&fts)
+    .bind(&auth.user.id)
+    .bind(&auth.user.id)
+    .bind(conversation_id.as_deref())
+    .bind(conversation_id.as_deref())
+    .bind(before.as_deref())
+    .bind(before.as_deref())
+    .bind(fetch)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|err| db_error(err, request_id, "message search"))?;
+
+    let has_more = rows.len() as i64 > limit;
+    if has_more {
+        rows.truncate(limit as usize);
+    }
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "conversation_id": row.conversation_id,
+                "sent_at": row.sent_at,
+                "sender_id": row.sender_id,
+                "sender_name": row.sender_name,
+                "snippet": search_snippet(&row.body, raw),
+            })
+        })
+        .collect();
     Ok(Json(json!({ "items": items, "has_more": has_more })))
 }
 
@@ -2284,7 +2781,7 @@ async fn insert_system_message(
 
 /// Рассылает `message.new` всем участникам беседы (системные сообщения —
 /// обычным кадром).
-async fn broadcast_message(
+pub(crate) async fn broadcast_message(
     state: &AppState,
     message_id: &str,
     request_id: &RequestId,
@@ -2302,7 +2799,7 @@ async fn broadcast_message(
 
 /// `conversation.updated` всем текущим участникам: клиент перезапросит
 /// беседу и список участников.
-async fn broadcast_conversation_updated(
+pub(crate) async fn broadcast_conversation_updated(
     state: &AppState,
     conversation_id: &str,
     request_id: &RequestId,
@@ -3247,6 +3744,84 @@ async fn find_by_client_id(
         .fetch_optional(pool)
         .await
         .map_err(|err| db_error(err, request_id, "message by client id"))
+}
+
+/// Добавляет участника в группу по приглашению: роль `member`, курсор
+/// прочтения на последнее сообщение (старая история не попадает в unread)
+/// и системное сообщение «X вступил по ссылке».
+///
+/// Возвращает id системного сообщения или `None`, если пользователь уже
+/// участник (идемпотентный повтор). Лимит группы проверяется здесь же,
+/// чтобы регистрация и `accept` не дублировали правило.
+pub(crate) async fn add_group_member_by_invite(
+    conn: &mut SqliteConnection,
+    conversation_id: &str,
+    user_id: &str,
+    display_name: &str,
+    now: i64,
+    request_id: &RequestId,
+) -> Result<Option<String>, AppError> {
+    let already: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?",
+    )
+    .bind(conversation_id)
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|err| db_error(err, request_id, "invite member lookup"))?;
+    if already.is_some() {
+        return Ok(None);
+    }
+
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM conversation_members WHERE conversation_id = ?")
+            .bind(conversation_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|err| db_error(err, request_id, "invite member count"))?;
+    if count >= MAX_GROUP_MEMBERS {
+        return Err(AppError::group_full(request_id.clone()));
+    }
+
+    let last_read_id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|err| db_error(err, request_id, "invite last message"))?;
+
+    sqlx::query(
+        "INSERT INTO conversation_members (conversation_id, user_id, last_read_id, role) \
+         VALUES (?, ?, ?, 'member')",
+    )
+    .bind(conversation_id)
+    .bind(user_id)
+    .bind(&last_read_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|err| db_error(err, request_id, "invite member insert"))?;
+
+    let system_id = new_ulid();
+    insert_system_message(
+        &mut *conn,
+        &system_id,
+        conversation_id,
+        user_id,
+        &format!("{display_name} вступил по ссылке"),
+        now,
+        request_id,
+    )
+    .await?;
+
+    sqlx::query("UPDATE conversations SET updated_at = ? WHERE id = ?")
+        .bind(now)
+        .bind(conversation_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| db_error(err, request_id, "invite group touch"))?;
+
+    Ok(Some(system_id))
 }
 
 /// Находит или создаёт direct-беседу пары в текущем соединении.

@@ -11,8 +11,10 @@ export type UpdateState =
   | 'error';
 
 const STORAGE_KEY = 'mm.updates';
-/** Тихая автопроверка не чаще раза в сутки. */
-const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+/** Как часто проверяем обновления, пока приложение открыто. */
+const CHECK_INTERVAL_MS = 15 * 60 * 1000;
+/** Не чаще одной проверки за этот интервал — защита от дребезга фокуса. */
+const MIN_CHECK_GAP_MS = 5 * 60 * 1000;
 /** Пауза перед самостоятельным перезапуском: даём установщику отпустить файлы. */
 const RELAUNCH_DELAY_MS = 800;
 
@@ -160,10 +162,12 @@ class UpdatesStore {
     };
 
     try {
-      // Установщик не перезапускает приложение сам: на Windows он завершает
-      // процесс, но не поднимает его обратно. Перезапуск делаем из JS.
-      await this.pending.downloadAndInstall(onEvent, { restartAfterInstall: false });
-      // Пакет установлен, ресурс обновления больше не нужен.
+      // На Windows установщик завершает процесс сразу после запуска, поэтому
+      // перезапуск обязан делать он сам: `restartAfterInstall: true` добавляет
+      // `/R` для NSIS и `AUTOLAUNCHAPP=True` для MSI. С `false` приложение
+      // просто закрывалось и больше не поднималось.
+      await this.pending.downloadAndInstall(onEvent, { restartAfterInstall: true });
+      // Сюда доходим только если платформа не завершила процесс сама.
       this.pending = null;
       this.progress = 100;
       this.state = 'ready';
@@ -207,12 +211,18 @@ class UpdatesStore {
   /** Тихая проверка: не чаще раза в сутки. */
   async checkIfDue(): Promise<void> {
     if (!hasTauriBridge() || import.meta.env.DEV) return;
-    if (Date.now() - this.lastCheck < CHECK_INTERVAL_MS) return;
+    if (Date.now() - this.lastCheck < MIN_CHECK_GAP_MS) return;
     await this.check(true);
   }
 
+  /** Проверка при возврате в окно: показывает баннер, если есть обновление. */
+  async checkOnResume(): Promise<void> {
+    if (document.hidden) return;
+    await this.checkIfDue();
+  }
+
   /**
-   * Проверка при запуске приложения: без суточного ограничения.
+   * Проверка при запуске приложения: без ограничения по времени.
    * Если обновление есть — сразу скачиваем, ставим и перезапускаемся.
    * `dev` пропускаем, чтобы не перезапускать рабочий стенд из-под HMR.
    */
@@ -224,15 +234,23 @@ class UpdatesStore {
   }
 
   /**
-   * Фоновая проверка для долго живущего окна: раз в 6 часов, но не чаще
-   * суток (ограничение внутри `checkIfDue`). Установка — по кнопке.
+   * Фоновая проверка для долго живущего окна.
+   * Если окно скрыто — можно спокойно установить и перезапуститься;
+   * если открыто — только проверяем и показываем баннер.
    */
   startPeriodicCheck(): () => void {
     if (!hasTauriBridge() || import.meta.env.DEV) return () => {};
     const timer = setInterval(() => {
-      void this.checkIfDue();
-    }, CHECK_INTERVAL_MS / 4);
+      if (document.hidden) void this.autoUpdateHidden();
+      else void this.checkIfDue();
+    }, CHECK_INTERVAL_MS);
     return () => clearInterval(timer);
+  }
+
+  private async autoUpdateHidden(): Promise<void> {
+    if (Date.now() - this.lastCheck < MIN_CHECK_GAP_MS) return;
+    const state = await this.check(true);
+    if (state === 'available') await this.install();
   }
 
   private async releasePending(): Promise<void> {

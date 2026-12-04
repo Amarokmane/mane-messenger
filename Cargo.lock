@@ -1414,7 +1414,7 @@ dependencies = [
 
 [[package]]
 name = "mm-api"
-version = "1.0.14"
+version = "1.0.15"
 dependencies = [
  "reqwest",
  "serde",
@@ -1425,7 +1425,7 @@ dependencies = [
 
 [[package]]
 name = "mm-cli"
-version = "1.0.14"
+version = "1.0.15"
 dependencies = [
  "clap",
  "futures-util",
@@ -1440,7 +1440,7 @@ dependencies = [
 
 [[package]]
 name = "mm-server"
-version = "1.0.14"
+version = "1.0.15"
 dependencies = [
  "aes-gcm",
  "argon2",

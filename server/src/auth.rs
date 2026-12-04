@@ -357,11 +357,23 @@ async fn register_inner(
     )
     .await
     {
-        Ok(user) => {
+        Ok((user, group_join)) => {
             sqlx::query("COMMIT")
                 .execute(&mut *conn)
                 .await
                 .map_err(|err| db_error(err, request_id, "register commit"))?;
+            // Регистрация уже зафиксирована: сбой рассылки не должен
+            // превращать успешный аккаунт в ошибку для клиента.
+            if let Some((conversation_id, message_id)) = group_join {
+                if let Err(err) = chat::broadcast_message(state, &message_id, request_id).await {
+                    tracing::warn!(error = %err, "register group message broadcast failed");
+                }
+                if let Err(err) =
+                    chat::broadcast_conversation_updated(state, &conversation_id, request_id).await
+                {
+                    tracing::warn!(error = %err, "register group update broadcast failed");
+                }
+            }
             Ok(user)
         }
         Err(err) => {
@@ -381,7 +393,7 @@ async fn register_in_tx(
     email: String,
     display_name: String,
     pass_hash: String,
-) -> Result<User, AppError> {
+) -> Result<(User, Option<(String, String)>), AppError> {
     let now = now_ms();
     let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
         .fetch_one(&mut *conn)
@@ -394,9 +406,10 @@ async fn register_in_tx(
         .map(str::trim)
         .filter(|value| !value.is_empty());
 
-    // Погашенный код и пригласивший нужны после вставки пользователя.
+    // Погашенный код, пригласивший и группа нужны после вставки пользователя.
     let mut redeemed_code: Option<String> = None;
     let mut inviter_id: Option<String> = None;
+    let mut invite_conversation_id: Option<String> = None;
 
     if users == 0 {
         if !code_matches(&state.config.invite, code.unwrap_or_default()) {
@@ -418,8 +431,8 @@ async fn register_in_tx(
             let Some(normalized) = code.map(normalize_code) else {
                 return Err(AppError::invalid_invite(request_id.clone()));
             };
-            let inviter: Option<Option<String>> = sqlx::query_scalar(
-                "SELECT i.created_by FROM invites i \
+            let invite: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT i.created_by, i.conversation_id FROM invites i \
                  LEFT JOIN users u ON u.id = i.created_by \
                  WHERE i.code = ? AND i.used_by IS NULL \
                    AND (i.expires_at IS NULL OR i.expires_at > ?) \
@@ -431,11 +444,12 @@ async fn register_in_tx(
             .await
             .map_err(|err| db_error(err, request_id, "register invite lookup"))?;
 
-            let Some(inviter) = inviter else {
+            let Some((created_by, conversation_id)) = invite else {
                 return Err(AppError::invalid_invite(request_id.clone()));
             };
             redeemed_code = Some(normalized);
-            inviter_id = inviter;
+            inviter_id = created_by;
+            invite_conversation_id = conversation_id;
         }
     }
 
@@ -490,44 +504,75 @@ async fn register_in_tx(
         }
     }
 
+    let mut group_join: Option<(String, String)> = None;
     if let Some(redeemed) = redeemed_code.as_deref() {
-        let updated = sqlx::query(
-            "UPDATE invites SET used_by = ?, used_at = ? \
-             WHERE code = ? AND used_by IS NULL AND (expires_at IS NULL OR expires_at > ?)",
-        )
-        .bind(&id)
-        .bind(now)
-        .bind(redeemed)
-        .bind(now)
-        .execute(&mut *conn)
-        .await
-        .map_err(|err| db_error(err, request_id, "register invite update"))?;
-        if updated.rows_affected() != 1 {
-            return Err(AppError::invalid_invite(request_id.clone()));
-        }
+        if let Some(conversation_id) = invite_conversation_id.as_deref() {
+            // Групповой код многоразовый: used_by/used_at не трогаем, а
+            // пользователя добавляем сразу, без direct-беседы.
+            let kind: Option<String> =
+                sqlx::query_scalar("SELECT kind FROM conversations WHERE id = ?")
+                    .bind(conversation_id)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(|err| db_error(err, request_id, "register group lookup"))?;
+            if kind.as_deref() != Some("group") {
+                return Err(AppError::invalid_invite(request_id.clone()));
+            }
+            if let Some(system_id) = chat::add_group_member_by_invite(
+                conn,
+                conversation_id,
+                &id,
+                &display_name,
+                now,
+                request_id,
+            )
+            .await?
+            {
+                group_join = Some((conversation_id.to_string(), system_id));
+            }
+        } else {
+            let updated = sqlx::query(
+                "UPDATE invites SET used_by = ?, used_at = ? \
+                 WHERE code = ? AND used_by IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+            )
+            .bind(&id)
+            .bind(now)
+            .bind(redeemed)
+            .bind(now)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| db_error(err, request_id, "register invite update"))?;
+            if updated.rows_affected() != 1 {
+                return Err(AppError::invalid_invite(request_id.clone()));
+            }
 
-        // Direct-беседа создаётся в той же транзакции: после COMMIT она
-        // уже видна обоим участникам в `GET /conversations`.
-        if let Some(inviter_id) = inviter_id.as_deref() {
-            if inviter_id != id {
-                chat::ensure_direct_conversation(conn, inviter_id, &id, now, request_id).await?;
+            // Direct-беседа создаётся в той же транзакции: после COMMIT она
+            // уже видна обоим участникам в `GET /conversations`.
+            if let Some(inviter_id) = inviter_id.as_deref() {
+                if inviter_id != id {
+                    chat::ensure_direct_conversation(conn, inviter_id, &id, now, request_id)
+                        .await?;
+                }
             }
         }
     }
 
-    Ok(User {
-        id,
-        email,
-        pass_hash,
-        display_name,
-        username: None,
-        role: role.to_string(),
-        disabled: false,
-        deleted_at: None,
-        created_at: now,
-        last_seen: Some(now),
-        avatar_url: None,
-    })
+    Ok((
+        User {
+            id,
+            email,
+            pass_hash,
+            display_name,
+            username: None,
+            role: role.to_string(),
+            disabled: false,
+            deleted_at: None,
+            created_at: now,
+            last_seen: Some(now),
+            avatar_url: None,
+        },
+        group_join,
+    ))
 }
 
 /// `POST /api/v1/auth/login`

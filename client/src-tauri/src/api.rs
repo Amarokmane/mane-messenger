@@ -20,8 +20,8 @@ use serde_json::{Value, json};
 
 use crate::auth::AppError;
 use crate::model::{
-    Attachment, ContactCode, Conversation, CreatedInvite, GroupMember, InviteInfo, Items, Message,
-    MessagePage, PollState, PublicUserEnvelope, Session, UserPublic,
+    Attachment, ContactCode, Conversation, ConversationKind, CreatedInvite, GroupMember,
+    InviteInfo, Items, Message, MessagePage, PollState, PublicUserEnvelope, Session, UserPublic,
 };
 
 /// Таймаут одного запроса: UI не должен ждать дольше.
@@ -227,6 +227,48 @@ impl Http {
         Ok(())
     }
 
+    /// `PUT` сырых байтов (аватар группы): без JSON, с `Content-Type`.
+    async fn put_bytes_json<T: DeserializeOwned>(
+        &self,
+        client: &Client,
+        path: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> Result<T, AppError> {
+        let url = format!("{}{}", client.base_url(), path);
+        let mut request = self
+            .http
+            .put(url)
+            .header("X-Requested-With", "mm")
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes);
+
+        if let Some(token) = client.token() {
+            request = request.header(reqwest::header::COOKIE, format!("{SESSION_COOKIE}={token}"));
+        }
+
+        let response = request.send().await.map_err(|err| {
+            if err.is_timeout() {
+                AppError::network("Сервер не ответил вовремя")
+            } else {
+                AppError::network(format!("Нет соединения с сервером: {err}"))
+            }
+        })?;
+
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| AppError::network(format!("Не удалось прочитать ответ: {err}")))?;
+
+        if !status.is_success() {
+            return Err(decode_error(status, &bytes));
+        }
+
+        serde_json::from_slice(&bytes)
+            .map_err(|err| AppError::internal(format!("Некорректный ответ сервера: {err}")))
+    }
+
     async fn patch_empty(
         &self,
         client: &Client,
@@ -245,12 +287,7 @@ impl Http {
         let items = page
             .items
             .into_iter()
-            .map(|mut conversation| {
-                if let Some(peer) = conversation.peer.as_mut() {
-                    peer.avatar_url = absolute_avatar(&base, peer.avatar_url.take());
-                }
-                conversation
-            })
+            .map(|conversation| absolute_conversation(&base, conversation))
             .collect();
         Ok(items)
     }
@@ -291,6 +328,10 @@ impl Http {
         if let Some(peer) = conversation.peer.as_mut() {
             peer.avatar_url = absolute_avatar(client.base_url(), peer.avatar_url.take());
         }
+        if conversation.kind == ConversationKind::Group {
+            conversation.avatar_url =
+                absolute_avatar(client.base_url(), conversation.avatar_url.take());
+        }
         Ok(conversation)
     }
 
@@ -323,7 +364,10 @@ impl Http {
             )
             .await?;
 
-        Ok(envelope.conversation)
+        let mut conversation = envelope.conversation;
+        conversation.avatar_url =
+            absolute_avatar(client.base_url(), conversation.avatar_url.take());
+        Ok(conversation)
     }
 
     pub async fn conversation_get(
@@ -336,14 +380,15 @@ impl Http {
             conversation: Conversation,
         }
 
-        let path = format!(
-            "/api/v1/conversations/{}",
-            encode_segment(conversation_id)
-        );
+        let path = format!("/api/v1/conversations/{}", encode_segment(conversation_id));
         let envelope: ConversationEnvelope = self.get_json(client, &path, &[]).await?;
         let mut conversation = envelope.conversation;
         if let Some(peer) = conversation.peer.as_mut() {
             peer.avatar_url = absolute_avatar(client.base_url(), peer.avatar_url.take());
+        }
+        if conversation.kind == ConversationKind::Group {
+            conversation.avatar_url =
+                absolute_avatar(client.base_url(), conversation.avatar_url.take());
         }
         Ok(conversation)
     }
@@ -364,8 +409,7 @@ impl Http {
             .items
             .into_iter()
             .map(|mut member| {
-                member.user.avatar_url =
-                    absolute_avatar(&base, member.user.avatar_url.take());
+                member.user.avatar_url = absolute_avatar(&base, member.user.avatar_url.take());
                 member
             })
             .collect())
@@ -390,8 +434,7 @@ impl Http {
             .post_json(client, &path, Some(json!({ "user_id": user_id })))
             .await?;
         let mut member = envelope.member;
-        member.user.avatar_url =
-            absolute_avatar(client.base_url(), member.user.avatar_url.take());
+        member.user.avatar_url = absolute_avatar(client.base_url(), member.user.avatar_url.take());
         Ok(member)
     }
 
@@ -420,12 +463,48 @@ impl Http {
             return Err(AppError::validation("Введите название группы"));
         }
 
-        let path = format!(
-            "/api/v1/conversations/{}",
-            encode_segment(conversation_id)
-        );
+        let path = format!("/api/v1/conversations/{}", encode_segment(conversation_id));
         self.patch_empty(client, &path, Some(json!({ "title": title })))
             .await
+    }
+
+    /// `PUT /api/v1/conversations/{id}/avatar`: сырые байты, owner/admin.
+    pub async fn group_avatar_set(
+        &self,
+        client: &Client,
+        conversation_id: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> Result<Conversation, AppError> {
+        #[derive(serde::Deserialize)]
+        struct ConversationEnvelope {
+            conversation: Conversation,
+        }
+
+        let path = format!(
+            "/api/v1/conversations/{}/avatar",
+            encode_segment(conversation_id)
+        );
+        let envelope: ConversationEnvelope = self
+            .put_bytes_json(client, &path, bytes, content_type)
+            .await?;
+        let mut conversation = envelope.conversation;
+        conversation.avatar_url =
+            absolute_avatar(client.base_url(), conversation.avatar_url.take());
+        Ok(conversation)
+    }
+
+    /// `DELETE /api/v1/conversations/{id}/avatar`: только owner/admin.
+    pub async fn group_avatar_remove(
+        &self,
+        client: &Client,
+        conversation_id: &str,
+    ) -> Result<(), AppError> {
+        let path = format!(
+            "/api/v1/conversations/{}/avatar",
+            encode_segment(conversation_id)
+        );
+        self.delete_empty(client, &path).await
     }
 
     async fn resolve_username(&self, client: &Client, query: &str) -> Result<UserPublic, AppError> {
@@ -513,10 +592,7 @@ impl Http {
         message_id: &str,
         options: &[i64],
     ) -> Result<PollState, AppError> {
-        let path = format!(
-            "/api/v1/messages/{}/vote",
-            encode_segment(message_id)
-        );
+        let path = format!("/api/v1/messages/{}/vote", encode_segment(message_id));
         let body = json!({ "options": options });
         #[derive(Deserialize)]
         struct VoteResponse {
@@ -629,11 +705,7 @@ impl Http {
     }
 
     /// Публичная карточка пригласившего; аватар делаем абсолютным для webview.
-    pub async fn invite_info(
-        &self,
-        client: &Client,
-        code: &str,
-    ) -> Result<InviteInfo, AppError> {
+    pub async fn invite_info(&self, client: &Client, code: &str) -> Result<InviteInfo, AppError> {
         let code = code.trim();
         if code.is_empty() {
             return Err(AppError::validation("Введите код приглашения"));
@@ -644,7 +716,52 @@ impl Http {
         if let Some(inviter) = info.inviter.as_mut() {
             inviter.avatar_url = absolute_avatar(client.base_url(), inviter.avatar_url.take());
         }
+        if let Some(conversation) = info.conversation.as_mut() {
+            conversation.avatar_url =
+                absolute_avatar(client.base_url(), conversation.avatar_url.take());
+        }
         Ok(info)
+    }
+
+    /// `POST /invites/{code}/accept` → `{conversation_id}` (M15).
+    pub async fn invite_accept(&self, client: &Client, code: &str) -> Result<String, AppError> {
+        let code = code.trim();
+        if code.is_empty() {
+            return Err(AppError::validation("Введите код приглашения"));
+        }
+
+        #[derive(Deserialize)]
+        struct Envelope {
+            conversation_id: String,
+        }
+
+        let path = format!("/api/v1/invites/{}/accept", encode_segment(code));
+        let envelope: Envelope = self.post_json(client, &path, None).await?;
+        Ok(envelope.conversation_id)
+    }
+
+    /// `POST /conversations/{id}/invites` — многоразовая ссылка в группу (M15).
+    pub async fn group_invite_create(
+        &self,
+        client: &Client,
+        conversation_id: &str,
+    ) -> Result<CreatedInvite, AppError> {
+        let conversation_id = conversation_id.trim();
+        if conversation_id.is_empty() {
+            return Err(AppError::validation("Не выбрана группа"));
+        }
+
+        #[derive(Deserialize)]
+        struct Envelope {
+            invite: CreatedInvite,
+        }
+
+        let path = format!(
+            "/api/v1/conversations/{}/invites",
+            encode_segment(conversation_id)
+        );
+        let envelope: Envelope = self.post_json(client, &path, None).await?;
+        Ok(envelope.invite)
     }
 }
 
@@ -947,6 +1064,17 @@ pub(crate) fn absolute_avatar(base: &str, path: Option<String>) -> Option<String
             format!("{}{}", base.trim_end_matches('/'), value)
         }
     })
+}
+
+/// Аватары беседы: собеседник direct и собственно группа.
+fn absolute_conversation(base: &str, mut conversation: Conversation) -> Conversation {
+    if let Some(peer) = conversation.peer.as_mut() {
+        peer.avatar_url = absolute_avatar(base, peer.avatar_url.take());
+    }
+    if conversation.kind == ConversationKind::Group {
+        conversation.avatar_url = absolute_avatar(base, conversation.avatar_url.take());
+    }
+    conversation
 }
 
 fn decode_value<T: DeserializeOwned>(value: Value) -> Result<T, AppError> {

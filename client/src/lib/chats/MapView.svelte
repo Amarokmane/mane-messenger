@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import L from 'leaflet';
   import 'leaflet/dist/leaflet.css';
+  import { hasTauriBridge } from '../ipc';
 
   /**
    * Карта OSM. В интерактивном режиме клик/перетаскивание двигают маркер,
@@ -55,10 +56,20 @@
       keyboard: false,
     }).setView([markerLat(), markerLon()], 16);
 
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 19,
-      attribution: '&copy; OpenStreetMap',
-    }).addTo(map);
+    // OSM блокирует встраивание тайлов в вебе по referer, но в desktop работает.
+    const desktop = hasTauriBridge();
+    L.tileLayer(
+      desktop
+        ? 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
+        : 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
+      desktop
+        ? { maxZoom: 19, attribution: '&copy; OpenStreetMap' }
+        : {
+            subdomains: 'abcd',
+            maxZoom: 20,
+            attribution: '&copy; OpenStreetMap &copy; CARTO',
+          },
+    ).addTo(map);
 
     marker = L.marker([markerLat(), markerLon()], {
       icon: pin,

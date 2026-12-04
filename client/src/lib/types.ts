@@ -318,12 +318,22 @@ export interface InviteInviter {
   avatar_url: string | null;
 }
 
+/** Публичная карточка группы в приглашении (M15): без участников и служебных полей. */
+export interface InviteConversation {
+  id: string;
+  title: string | null;
+  membersCount: number;
+  avatarUrl: string | null;
+}
+
 /** `GET /api/v1/invites/{code}`. */
 export interface InviteInfo {
   valid: boolean;
   used: boolean;
   expires_at: number | null;
   inviter: InviteInviter | null;
+  /** Группа для группового кода; `null`/нет поля — direct-приглашение. */
+  conversation?: InviteConversation | null;
 }
 
 /** `POST /api/v1/invites`. */

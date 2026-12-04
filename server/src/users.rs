@@ -815,7 +815,7 @@ fn detect_image(body: &[u8]) -> Option<&'static str> {
 }
 
 /// Каталог аватаров: `avatars/` рядом с файлом базы.
-fn avatar_dir(state: &AppState) -> PathBuf {
+pub(crate) fn avatar_dir(state: &AppState) -> PathBuf {
     state
         .config
         .db_path

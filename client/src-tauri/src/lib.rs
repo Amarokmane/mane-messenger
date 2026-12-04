@@ -25,6 +25,9 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             tray::show_main(app);
         }))
+        // Должен идти после single-instance: на Windows/Linux второй экземпляр
+        // передаёт URL первому через уже поднятое приложение.
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_autostart::init(
@@ -66,6 +69,8 @@ pub fn run() {
             commands::group_member_add,
             commands::group_member_remove,
             commands::group_rename,
+            commands::group_avatar_set,
+            commands::group_avatar_remove,
             commands::messages_page,
             commands::message_send,
             commands::poll_vote,
@@ -85,6 +90,8 @@ pub fn run() {
             commands::contact_code_resolve,
             commands::invite_create,
             commands::invite_info,
+            commands::invite_accept,
+            commands::group_invite_create,
             commands::stream_start,
             commands::stream_stop,
             commands::stream_typing,
@@ -131,6 +138,13 @@ pub fn run() {
         })
         .setup(|app| {
             tray::create(app)?;
+
+            // В dev схема не прописана установщиком — регистрируем на лету.
+            #[cfg(debug_assertions)]
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                let _ = app.deep_link().register_all();
+            }
 
             if cfg!(debug_assertions) {
                 app.handle().plugin(

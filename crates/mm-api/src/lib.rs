@@ -1487,7 +1487,11 @@ impl Client {
             .http
             .request(method.clone(), url)
             .timeout(REQUEST_TIMEOUT);
-        if method == Method::POST || method == Method::PATCH || method == Method::DELETE {
+        if method == Method::POST
+            || method == Method::PATCH
+            || method == Method::PUT
+            || method == Method::DELETE
+        {
             builder = builder.header("X-Requested-With", "mm");
         }
         if let Some(token) = self.token() {

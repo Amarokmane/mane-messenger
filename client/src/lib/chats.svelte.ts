@@ -349,7 +349,7 @@ function toConversation(dto: ConversationDto, myId: string): Conversation {
     membersCount: group ? dto.members_count : 2,
     peerId: peer?.id ?? null,
     peerEmail: peer?.email ?? null,
-    avatarUrl: group ? null : (peer?.avatar_url ?? null),
+    avatarUrl: group ? (dto.avatar_url ?? null) : (peer?.avatar_url ?? null),
     username: group ? null : (peer?.username ?? null),
     name,
     initials: initialsOf(name),
@@ -1249,7 +1249,7 @@ class ChatsStore {
     conversation.membersCount = group ? dto.members_count : 2;
     conversation.peerId = peer?.id ?? null;
     conversation.peerEmail = peer?.email ?? null;
-    conversation.avatarUrl = group ? null : (peer?.avatar_url ?? null);
+    conversation.avatarUrl = group ? (dto.avatar_url ?? null) : (peer?.avatar_url ?? null);
     conversation.username = group ? null : (peer?.username ?? null);
     conversation.online = group ? false : peer?.online === true;
     conversation.lastSeen = group ? null : (peer?.last_seen ?? null);
@@ -1758,6 +1758,25 @@ class ChatsStore {
     conversation.name = title;
     conversation.initials = initialsOf(title);
     conversation.deleteName = title;
+  }
+
+  /** Смена аватара группы: только owner/admin, обновляет список и заголовок. */
+  async setGroupAvatar(bytes: Uint8Array, contentType: string): Promise<void> {
+    const conversation = this.active;
+    if (!conversation || conversation.kind !== 'group' || !this.canManageGroup) return;
+
+    const dto = await transport.uploadGroupAvatar(conversation.id, bytes, contentType);
+    this.mergeOne(dto);
+  }
+
+  /** Удаление аватара группы: только owner/admin. */
+  async removeGroupAvatar(): Promise<void> {
+    const conversation = this.active;
+    if (!conversation || conversation.kind !== 'group' || !this.canManageGroup) return;
+
+    await transport.deleteGroupAvatar(conversation.id);
+    const dto = await transport.getConversation(conversation.id);
+    this.mergeOne(dto);
   }
 
   /** `conversation.updated`: перезапрашиваем беседу и участников открытой группы. */

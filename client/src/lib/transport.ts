@@ -144,6 +144,14 @@ export interface Transport {
   addGroupMember(conversationId: string, userId: string): Promise<GroupMemberDto>;
   removeGroupMember(conversationId: string, userId: string): Promise<void>;
   renameGroup(conversationId: string, title: string): Promise<void>;
+  /** `PUT /api/v1/conversations/{id}/avatar`: сырые байты, owner/admin. */
+  uploadGroupAvatar(
+    conversationId: string,
+    bytes: Uint8Array,
+    contentType: string,
+  ): Promise<ConversationDto>;
+  /** `DELETE /api/v1/conversations/{id}/avatar`: только owner/admin. */
+  deleteGroupAvatar(conversationId: string): Promise<void>;
   sendMessage(
     conversationId: string,
     body: string,
@@ -188,9 +196,13 @@ export interface Transport {
   createContactCode(): Promise<ContactCode>;
   resolveContactCode(code: string): Promise<UserDto>;
 
-  // invites (M8)
+  // invites (M8, M15)
   createInvite(): Promise<CreatedInvite>;
   inviteInfo(code: string): Promise<InviteInfo>;
+  /** `POST /invites/{code}/accept` → id беседы. Идемпотентно для того же пользователя. */
+  acceptInvite(code: string): Promise<string>;
+  /** `POST /conversations/{id}/invites` — многоразовая ссылка в группу. */
+  createGroupInvite(conversationId: string): Promise<CreatedInvite>;
 
   // admin
   adminUsers(query: string, before: string | null, limit: number): Promise<AdminUsersResponse>;
@@ -485,6 +497,24 @@ class TauriTransport implements Transport {
     await invoke<null>('group_rename', { conversationId, title });
   }
 
+  async uploadGroupAvatar(
+    conversationId: string,
+    bytes: Uint8Array,
+    contentType: string,
+  ): Promise<ConversationDto> {
+    // Rust-команда ждёт base64: бинарь через IPC без лишних зависимостей.
+    const base64 = toBase64(bytes);
+    const raw = await invoke<ConversationDto | { conversation: ConversationDto }>(
+      'group_avatar_set',
+      { conversationId, base64, contentType },
+    );
+    return unwrap<ConversationDto>(raw, 'conversation');
+  }
+
+  async deleteGroupAvatar(conversationId: string): Promise<void> {
+    await invoke<null>('group_avatar_remove', { conversationId });
+  }
+
   async pageMessages(
     conversationId: string,
     options: PageOptions = {},
@@ -709,6 +739,18 @@ class TauriTransport implements Transport {
 
   inviteInfo(code: string): Promise<InviteInfo> {
     return invoke<InviteInfo>('invite_info', { code });
+  }
+
+  async acceptInvite(code: string): Promise<string> {
+    const raw = await invoke<string | { conversation_id: string }>('invite_accept', { code });
+    return typeof raw === 'string' ? raw : raw.conversation_id;
+  }
+
+  async createGroupInvite(conversationId: string): Promise<CreatedInvite> {
+    const raw = await invoke<CreatedInvite | { invite: CreatedInvite }>('group_invite_create', {
+      conversationId,
+    });
+    return unwrap<CreatedInvite>(raw, 'invite');
   }
 
   adminUsers(query: string, before: string | null, limit: number): Promise<AdminUsersResponse> {

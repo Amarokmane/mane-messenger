@@ -17,15 +17,47 @@
   let previousAuth = auth.state;
 
   const inviter = $derived(info?.inviter ?? null);
+  const group = $derived(info?.conversation ?? null);
+  const isGroup = $derived(group !== null);
   const initials = $derived(
     (inviter?.display_name ?? '?').trim().slice(0, 2).toUpperCase() || '?',
   );
+  const groupInitials = $derived(
+    (group?.title ?? '?').trim().slice(0, 2).toUpperCase() || '?',
+  );
+  const membersLabel = $derived.by(() => {
+    const count = group?.membersCount ?? 0;
+    const mod10 = count % 10;
+    const mod100 = count % 100;
+    if (mod10 === 1 && mod100 !== 11) return `${count} участник`;
+    if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${count} участника`;
+    return `${count} участников`;
+  });
+
+  /** Уже есть беседа с пригласившим или группа с таким id — accept не нужен. */
+  const existingConversation = $derived.by(() => {
+    if (!info) return null;
+    if (group) return chats.conversations.find((item) => item.id === group.id) ?? null;
+    if (inviter) return chats.conversations.find((item) => item.peerId === inviter.id) ?? null;
+    return null;
+  });
+
+  /** Использованный/истёкший код всё равно открывает чат, если пользователь уже участник. */
+  const acceptable = $derived(
+    !!info && (info.valid || (auth.state === 'authenticated' && existingConversation !== null)),
+  );
+
+  const actionLabel = $derived.by(() => {
+    if (existingConversation) return isGroup ? 'Открыть группу' : 'Открыть чат';
+    return isGroup ? 'Вступить в группу' : 'Начать чат';
+  });
+
   const invalidReason = $derived.by(() => {
     if (!info) return 'Приглашение не найдено';
-    if (info.used) return 'Приглашение уже использовано';
+    if (!group && info.used) return 'Приглашение уже использовано';
     const expired = info.expires_at !== null && info.expires_at <= Date.now();
     if (expired) return 'Срок действия приглашения истёк';
-    if (!inviter) return 'Пригласивший больше недоступен';
+    if (!group && !inviter) return 'Пригласивший больше недоступен';
     return '';
   });
 
@@ -43,28 +75,94 @@
     }
   }
 
+  function acceptErrorText(caught: AppErrorBody): string {
+    switch (caught.code) {
+      case 'invalid_invite':
+        return 'Приглашение истекло или уже использовано';
+      case 'group_full':
+        return 'Группа заполнена: свободных мест нет';
+      case 'forbidden':
+        return 'Нет прав, чтобы принять приглашение';
+      case 'unauthenticated':
+        return 'Войдите, чтобы принять приглашение';
+      default:
+        return errorText(caught);
+    }
+  }
+
+  /** Открывает беседу по id; для группы — последнюю как запасной вариант. */
+  async function openById(conversationId: string | null): Promise<boolean> {
+    await chats.loadConversations({ silent: true });
+
+    const conversation =
+      (conversationId
+        ? chats.conversations.find((item) => item.id === conversationId)
+        : null) ??
+      (group ? chats.conversations.find((item) => item.id === group.id) : null) ??
+      (isGroup ? (chats.conversations[0] ?? null) : null);
+
+    if (!conversation) return false;
+
+    chats.select(conversation.id);
+    route.navigate('/');
+    return true;
+  }
+
+  /** После регистрации сервер уже создал direct-беседу или добавил в группу. */
   async function openChat(): Promise<void> {
-    if (!inviter || opening) return;
+    if (opening || !info) return;
 
     opening = true;
     message = '';
 
     try {
-      await chats.loadConversations({ silent: true });
-      const conversation = chats.conversations.find((item) => item.peerId === inviter.id);
+      if (await openById(null)) return;
 
-      if (conversation) {
-        chats.select(conversation.id);
-        route.navigate('/');
-        return;
-      }
-
-      message = 'Беседа с пригласившим ещё не создана. Напишите ему из списка контактов.';
+      message = isGroup
+        ? 'Группа ещё не появилась в списке. Откройте её чуть позже.'
+        : 'Беседа с пригласившим ещё не создана. Напишите ему из списка контактов.';
     } catch (caught) {
       message = errorText(toAppError(caught));
     } finally {
       opening = false;
     }
+  }
+
+  /** Принимает код и открывает беседу; повторный accept безопасен. */
+  async function acceptAndOpen(): Promise<void> {
+    const code = route.inviteCode;
+    if (!code || opening) return;
+
+    opening = true;
+    message = '';
+
+    try {
+      const conversationId = await transport.acceptInvite(code);
+      if (await openById(conversationId)) return;
+
+      message = isGroup
+        ? 'Вы вступили в группу, но она ещё не появилась в списке.'
+        : 'Беседа создана, но ещё не появилась в списке чатов.';
+    } catch (caught) {
+      message = acceptErrorText(toAppError(caught));
+    } finally {
+      opening = false;
+    }
+  }
+
+  function openExisting(): void {
+    if (!existingConversation) return;
+    chats.select(existingConversation.id);
+    route.navigate('/');
+  }
+
+  function handleAction(): void {
+    if (opening) return;
+    if (existingConversation) {
+      openExisting();
+      return;
+    }
+    void acceptAndOpen();
   }
 
   function continueWithout(): void {
@@ -79,11 +177,17 @@
     void load(code);
   });
 
-  // После регистрации сразу открываем direct-беседу, созданную сервером.
+  // После регистрации сразу открываем direct-беседу или группу.
   $effect(() => {
     const state = auth.state;
     if (previousAuth === 'guest' && state === 'authenticated') void openChat();
     previousAuth = state;
+  });
+
+  // Авторизованному нужно знать, уже ли он участник: кнопка «Открыть» вместо accept.
+  $effect(() => {
+    if (auth.state !== 'authenticated' || !info) return;
+    void chats.loadConversations({ silent: true });
   });
 </script>
 
@@ -99,28 +203,38 @@
       <div class="invite-skeleton" style:height="40px"></div>
     </div>
   </div>
-{:else if !error && info?.valid && inviter && auth.state === 'guest'}
+{:else if !error && acceptable && (inviter || group) && auth.state === 'guest'}
   <Register invite={info} initialCode={route.inviteCode} />
-{:else if !error && info?.valid && inviter}
+{:else if !error && acceptable && (inviter || group)}
   <div class="invite-screen">
     <div class="invite-column">
       <div class="invite-brand">
         <h1 class="invite-title">Приглашение</h1>
-        <p class="invite-sub">Вас пригласил</p>
+        <p class="invite-sub">{isGroup ? 'Вас пригласили в группу' : 'Вас пригласил'}</p>
       </div>
 
-      <div class="invite-card">
-        <Avatar initials={initials} src={inviter.avatar_url} size={56} />
-        <div class="invite-who">
-          <span class="invite-name">{inviter.display_name}</span>
-          {#if inviter.username}
-            <span class="invite-nick">@{inviter.username}</span>
-          {/if}
+      {#if group}
+        <div class="invite-card">
+          <Avatar initials={groupInitials} src={group.avatarUrl} size={56} />
+          <div class="invite-who">
+            <span class="invite-name">{group.title ?? 'Группа'}</span>
+            <span class="invite-nick num">{membersLabel}</span>
+          </div>
         </div>
-      </div>
+      {:else if inviter}
+        <div class="invite-card">
+          <Avatar initials={initials} src={inviter.avatar_url} size={56} />
+          <div class="invite-who">
+            <span class="invite-name">{inviter.display_name}</span>
+            {#if inviter.username}
+              <span class="invite-nick">@{inviter.username}</span>
+            {/if}
+          </div>
+        </div>
+      {/if}
 
-      <button type="button" class="invite-btn" disabled={opening} onclick={() => void openChat()}>
-        {opening ? 'Открываем…' : 'Открыть чат'}
+      <button type="button" class="invite-btn" disabled={opening} onclick={handleAction}>
+        {opening ? 'Открываем…' : actionLabel}
       </button>
 
       {#if message}
@@ -140,7 +254,15 @@
         <p class="invite-sub">{error ? errorText(error) : invalidReason}</p>
       </div>
 
-      {#if inviter}
+      {#if group}
+        <div class="invite-card">
+          <Avatar initials={groupInitials} src={group.avatarUrl} size={56} />
+          <div class="invite-who">
+            <span class="invite-name">{group.title ?? 'Группа'}</span>
+            <span class="invite-nick num">{membersLabel}</span>
+          </div>
+        </div>
+      {:else if inviter}
         <div class="invite-card">
           <Avatar initials={initials} src={inviter.avatar_url} size={56} />
           <div class="invite-who">

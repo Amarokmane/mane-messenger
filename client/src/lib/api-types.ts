@@ -134,6 +134,8 @@ export interface ConversationDto {
   peer: UserDto | null;
   /** Название группы; null у direct. */
   title: string | null;
+  /** Аватар группы с версией; null у direct и групп без фото. */
+  avatar_url?: string | null;
   /** Роль текущего пользователя; у direct — `member`. */
   role: GroupRoleDto;
   members_count: number;

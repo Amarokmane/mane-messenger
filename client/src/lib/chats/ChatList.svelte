@@ -6,12 +6,15 @@
   import { layout } from '../layout.svelte';
   import { formatTime } from '../time';
   import type { Conversation, UserFolder } from '../types';
+  import InviteDialog from '../profile/InviteDialog.svelte';
   import NewGroupDialog from './NewGroupDialog.svelte';
 
   let menuId = $state<string | null>(null);
   let menuPos = $state<{ top: number; left: number } | null>(null);
   let folderMenuId = $state<string | null>(null);
   let folderMenuPos = $state<{ top: number; left: number } | null>(null);
+  let addMenuPos = $state<{ top: number; left: number } | null>(null);
+  let inviteOpen = $state(false);
 
   let adding = $state(false);
   let newFolderName = $state('');
@@ -48,6 +51,29 @@
     menuPos = null;
     folderMenuId = null;
     folderMenuPos = null;
+    addMenuPos = null;
+  }
+
+  function toggleAddMenu(event: MouseEvent): void {
+    event.stopPropagation();
+    const open = addMenuPos !== null;
+    menuId = null;
+    menuPos = null;
+    folderMenuId = null;
+    folderMenuPos = null;
+    addMenuPos = open
+      ? null
+      : placeMenu(event.currentTarget as HTMLElement, 184, 78);
+  }
+
+  function openContacts(): void {
+    addMenuPos = null;
+    contacts.show();
+  }
+
+  function openInvite(): void {
+    addMenuPos = null;
+    inviteOpen = true;
   }
 
   function toggleMenu(id: string, event: MouseEvent): void {
@@ -61,6 +87,7 @@
     menuPos = placeMenu(event.currentTarget as HTMLElement, 160, 76);
     folderMenuId = null;
     folderMenuPos = null;
+    addMenuPos = null;
     menuId = id;
   }
 
@@ -76,6 +103,7 @@
     folderMenuPos = placeMenu(event.currentTarget as HTMLElement, 170, 76);
     menuId = null;
     menuPos = null;
+    addMenuPos = null;
     folderMenuId = id;
   }
 
@@ -209,14 +237,35 @@
       <button
         type="button"
         class="add-contact"
-        title="Добавить контакт"
-        aria-label="Добавить контакт"
-        onclick={() => contacts.show()}
+        class:open={addMenuPos !== null}
+        title="Добавить"
+        aria-label="Добавить"
+        aria-expanded={addMenuPos !== null}
+        onclick={toggleAddMenu}
       >
         <Icon name="plus" size={16} />
       </button>
     </div>
   </header>
+
+  {#if addMenuPos}
+    <div
+      class="menu add-menu"
+      role="menu"
+      tabindex="-1"
+      style:top="{addMenuPos.top}px"
+      style:left="{addMenuPos.left}px"
+    >
+      <button type="button" class="menu-item" role="menuitem" onclick={openContacts}>
+        <Icon name="user" size={14} />
+        Добавить контакт
+      </button>
+      <button type="button" class="menu-item" role="menuitem" onclick={openInvite}>
+        <Icon name="plus" size={14} />
+        Пригласить друга
+      </button>
+    </div>
+  {/if}
 
   <nav class="folders" aria-label="Папки">
     <button
@@ -443,6 +492,10 @@
   <NewGroupDialog onclose={() => (groupOpen = false)} />
 {/if}
 
+{#if inviteOpen}
+  <InviteDialog onclose={() => (inviteOpen = false)} />
+{/if}
+
 <style>
   .list {
     display: flex;
@@ -509,6 +562,7 @@
   }
 
   .add-contact:hover,
+  .add-contact.open,
   .new-group:hover {
     background: var(--surface-2);
     color: var(--text);
@@ -905,6 +959,12 @@
     font-weight: 500;
     text-align: left;
     transition: background-color var(--t) var(--ease);
+  }
+
+  .add-menu .menu-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
 
   @media (hover: hover) {

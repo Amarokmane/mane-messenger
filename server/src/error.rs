@@ -137,6 +137,17 @@ impl AppError {
         )
     }
 
+    /// Лимит участников группы (50) достигнут: 409, чтобы клиент показал
+    /// отдельное сообщение, а не общую ошибку валидации.
+    pub fn group_full(request_id: RequestId) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "group_full",
+            "group is full",
+            request_id,
+        )
+    }
+
     pub fn invalid_invite(request_id: RequestId) -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,

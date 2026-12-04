@@ -989,12 +989,7 @@ fn migrate(conn: &Connection) -> Result<(), AppError> {
     // v3: объекты M9 в кэше и очереди отправки.
     add_column(&tx, "messages", "payload", "payload TEXT")?;
     add_column(&tx, "messages", "poll", "poll TEXT")?;
-    add_column(
-        &tx,
-        "outbox",
-        "kind",
-        "kind TEXT NOT NULL DEFAULT 'text'",
-    )?;
+    add_column(&tx, "outbox", "kind", "kind TEXT NOT NULL DEFAULT 'text'")?;
     add_column(&tx, "outbox", "payload", "payload TEXT")?;
 
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
@@ -1085,6 +1080,7 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         kind,
         peer,
         title: row.get(8)?,
+        avatar_url: None,
         role: parse_group_role(&row.get::<_, Option<String>>(9)?.unwrap_or_default()),
         members_count: row.get::<_, i64>(10)?.clamp(0, i64::from(u32::MAX)) as u32,
         last_message: None,
@@ -1319,6 +1315,7 @@ mod tests {
                 ..Default::default()
             }),
             title: None,
+            avatar_url: None,
             role: GroupRole::Member,
             members_count: 2,
             last_message: None,
@@ -1508,7 +1505,10 @@ mod tests {
         let cache = Cache::open(&path).expect("reopen");
         let items = cache.load_conversations().expect("load");
         let named = items.iter().find(|c| c.id == "c1").expect("c1");
-        assert_eq!(named.peer.as_ref().expect("peer").username.as_deref(), Some("nick"));
+        assert_eq!(
+            named.peer.as_ref().expect("peer").username.as_deref(),
+            Some("nick")
+        );
         let anon = items.iter().find(|c| c.id == "c2").expect("c2");
         assert_eq!(anon.peer.as_ref().expect("peer").username, None);
 

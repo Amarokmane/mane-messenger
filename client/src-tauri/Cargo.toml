@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "1.0.14"
+version = "1.0.15"
 description = "A Tauri App"
 authors = ["you"]
 license = ""
@@ -24,10 +24,11 @@ log = "0.4"
 keyring = { version = "3.6", features = ["windows-native"] }
 tauri = { version = "2.13.0", features = ["protocol-asset", "tray-icon"] }
 tauri-plugin-autostart = "2"
+tauri-plugin-deep-link = "2"
 tauri-plugin-log = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-process = "2"
-tauri-plugin-single-instance = "2"
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 tauri-plugin-updater = "2"
 mm-api = { path = "../../crates/mm-api" }
 tokio = { version = "1", features = ["time", "macros", "rt", "sync", "net"] }

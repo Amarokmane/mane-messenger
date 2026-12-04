@@ -53,6 +53,19 @@ pub struct InviteInviter {
     pub avatar_url: Option<String>,
 }
 
+/// Публичная карточка группы в приглашении (M15): без участников.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteConversation {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default, alias = "members_count")]
+    pub members_count: u32,
+    #[serde(default, alias = "avatar_url")]
+    pub avatar_url: Option<String>,
+}
+
 /// `GET /api/v1/invites/{code}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InviteInfo {
@@ -63,6 +76,8 @@ pub struct InviteInfo {
     pub expires_at: Option<i64>,
     #[serde(default)]
     pub inviter: Option<InviteInviter>,
+    #[serde(default)]
+    pub conversation: Option<InviteConversation>,
 }
 
 /// `POST /api/v1/invites`.
@@ -433,6 +448,9 @@ pub struct Conversation {
     /// Название группы; null у direct.
     #[serde(default)]
     pub title: Option<String>,
+    /// Аватар группы с версией; null у direct и групп без фото.
+    #[serde(default)]
+    pub avatar_url: Option<String>,
     /// Роль текущего пользователя; у direct — `member`.
     #[serde(default)]
     pub role: GroupRole,

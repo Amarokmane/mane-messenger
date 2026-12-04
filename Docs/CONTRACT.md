@@ -12,7 +12,7 @@ updated: 2026-12-04
 Единственный источник числовых и именованных значений. Все документы в `Docs/` обязаны совпадать с этим файлом.
 Расхождение — ошибка в документе, а не в контракте. Изменение контракта — только через [[DECISIONS|DECISIONS]].
 
-**Версия контракта:** 7 (2026-12-04). Что изменилось в v7: сообщения-объекты M9 (`kind` из `event|geo|poll|contact`, JSON-payload в `body`, `payload`/`poll`/`excerpt` в DTO, `POST /api/v1/messages/{id}/vote`, таблица `poll_votes`, WS `message.poll`). В v6: групповые чаты (`POST /api/v1/groups`, участники и роли `owner`/`admin`/`member`, переименование, системные сообщения `kind='system'`, непрочитанные по `conversation_members.last_read_id`, поле `sender` у сообщения, событие WS `conversation.updated`). В v5: пользовательские приглашения по ссылке (`POST /api/v1/invites`, публичный `GET /api/v1/invites/{code}`), регистрация по коду в режиме `open` гасит инвайт и создаёт direct-беседу с пригласившим. В v4: удаление сообщений `scope=me|all` без стирания из БД, таблица `message_hidden`, просмотр переписки пользователя в админке, файлы и медиа (`blobs`, `thumbs`, `attachments`, `uploads`), паддинг сообщений до 4 КБ, `attachment` в объекте сообщения, серверное удаление беседы (`conversation_hidden`), `last_seen` и публичный ник в профиле, админские `blobs` и `uploads` для ручной чистки.
+**Версия контракта:** 10 (2026-12-04). Что изменилось в v10: серверный поиск по сообщениям (M16) — `GET /api/v1/messages/search`, FTS5-индекс `messages_fts` (contentless, триггеры на insert/delete/update), фразовый запрос 2–100 символов, фильтр по беседе, пагинация `before`, ответ `{items:[{id,conversation_id,sent_at,sender_id,sender_name,snippet}],has_more}`. В v9: приём приглашений существующим пользователем и групповые ссылки (M15) — `POST /api/v1/invites/{code}/accept` → 200 `{conversation_id}`, `POST /api/v1/conversations/{id}/invites` (7 дней, до 10 активных, только `owner`/`admin`), поле `conversation` в публичной карточке, `invites.conversation_id`, регистрация по групповому коду сразу добавляет в группу; direct-коды остались одноразовыми. В v8: аватар группы (M14) — `PUT`/`DELETE`/`GET /api/v1/conversations/{id}/avatar`, поле `avatar_url` у группы в DTO беседы с версией `?v=<avatar_updated_at>`, допустимые типы PNG/JPEG/WebP, только owner/admin. В v7: сообщения-объекты M9 (`kind` из `event|geo|poll|contact`, JSON-payload в `body`, `payload`/`poll`/`excerpt` в DTO, `POST /api/v1/messages/{id}/vote`, таблица `poll_votes`, WS `message.poll`). В v6: групповые чаты (`POST /api/v1/groups`, участники и роли `owner`/`admin`/`member`, переименование, системные сообщения `kind='system'`, непрочитанные по `conversation_members.last_read_id`, поле `sender` у сообщения, событие WS `conversation.updated`). В v5: пользовательские приглашения по ссылке (`POST /api/v1/invites`, публичный `GET /api/v1/invites/{code}`), регистрация по коду в режиме `open` гасит инвайт и создаёт direct-беседу с пригласившим. В v4: удаление сообщений `scope=me|all` без стирания из БД, таблица `message_hidden`, просмотр переписки пользователя в админке, файлы и медиа (`blobs`, `thumbs`, `attachments`, `uploads`), паддинг сообщений до 4 КБ, `attachment` в объекте сообщения, серверное удаление беседы (`conversation_hidden`), `last_seen` и публичный ник в профиле, админские `blobs` и `uploads` для ручной чистки.
 
 Что изменилось в v3: самостоятельная регистрация вместо обязательного инвайта, режимы `MM_REGISTRATION` и `MM_SIGNUP_CODE`, состояние `failed` и поле `status` у сообщения, кадр `message.failed`, CLI-клиент `mm-cli` и общий крейт `mm-api`, эндпоинт `GET /auth/config`, bootstrap-инвайт для первого аккаунта, свои сессии и смена своего пароля в профиле, токен `--warning`.
 
@@ -92,7 +92,11 @@ CORS не включается нигде: браузер ходит тольк�
 | GET | `/api/v1/conversations/{id}/members` | → 200 `{items:[group_member]}`, только участник |
 | POST | `/api/v1/conversations/{id}/members` | `{user_id}` → 201 `{member}`, только группа, owner/admin |
 | DELETE | `/api/v1/conversations/{id}/members/{user_id}` | → 204, owner/admin или сам участник (выход) |
+| PUT | `/api/v1/conversations/{id}/avatar` | сырые байты `image/png\|jpeg\|webp` ≤ 2 МиБ → 200 `{conversation}`, только группа, owner/admin |
+| DELETE | `/api/v1/conversations/{id}/avatar` | → 204, только группа, owner/admin |
+| GET | `/api/v1/conversations/{id}/avatar` | картинка + `ETag`/`Cache-Control: public, max-age=3600`; 404 без аватара; доступ публичный |
 | GET | `/api/v1/conversations/{id}/messages` | `?before=<ulid>` или `?after=<ulid>`, `limit=50` → `{items,has_more}` |
+| GET | `/api/v1/messages/search` | `?q=<2–100>&conversation_id?&before?&limit=20` → `{items:[{id,conversation_id,sent_at,sender_id,sender_name,snippet}],has_more}` |
 | POST | `/api/v1/conversations/{id}/messages` | `{client_id,body?,kind?,payload?,attachment_ids?,reply_to_id?,forward_ids?}` → 201 новое / 200 повтор `{message,messages}` |
 | POST | `/api/v1/conversations/{id}/read` | `{up_to:<ulid>}` → 204 |
 | DELETE | `/api/v1/messages/{id}` | `{scope:"me"\|"all"}` → 204 |
@@ -125,8 +129,10 @@ CORS не включается нигде: браузер ходит тольк�
 | DELETE | `/api/v1/admin/users/{id}` | `{confirm_email}` → 204 |
 | GET | `/api/v1/admin/sessions` | → `{items}` |
 | DELETE | `/api/v1/admin/sessions/{id}` | → 204 |
-| GET | `/api/v1/invites/{code}` | публичный; → 200 `{valid,used,expires_at,inviter}`; лимит по IP |
-| POST | `/api/v1/invites` | → 201 `{invite:{code,url,expires_at}}`; лимит 10 активных |
+| GET | `/api/v1/invites/{code}` | публичный; → 200 `{valid,used,expires_at,inviter,conversation}`; лимит по IP |
+| POST | `/api/v1/invites` | → 201 `{invite:{code,url,expires_at}}`; direct, лимит 10 активных |
+| POST | `/api/v1/invites/{code}/accept` | AuthUser; → 200 `{conversation_id}`; идемпотентно |
+| POST | `/api/v1/conversations/{id}/invites` | группа, `owner`/`admin`; → 201 `{invite:{code,url,expires_at}}`; 7 дней, лимит 10 активных |
 | GET | `/api/v1/admin/invites` | → `{items}` |
 | POST | `/api/v1/admin/invites` | → 201 `{invite}` |
 | GET | `/api/v1/admin/stats` | → 200 `{stats}` |
@@ -198,6 +204,28 @@ contact { "user_id":"01J..." }
 - `{"options":[0,2]}` или `{"option_index":0}`; пустой набор, дубли, невалидные индексы и несколько вариантов при `multiple=false` → 400;
 - повторный голос заменяет прежний набор (для `multiple=false` — ровно один вариант);
 - ответ и WS `message.poll` содержат `poll { votes:[count], total, my_vote:[option_index] }`, где `total` — сумма счётчиков (для `multiple` — число выбранных вариантов).
+
+### Поиск сообщений (M16)
+
+`GET /api/v1/messages/search` — только `AuthUser`. Параметры:
+
+- `q` — обязателен, после `trim()` 2–100 символов; иначе 400 `validation_failed`. Запрос ищется как фраза: пользовательские кавычки экранируются, спецсимволы FTS5 не исполняются как операторы.
+- `conversation_id` — опционально, ULID; фильтр по одной беседе.
+- `limit` — по умолчанию 20, допустимо 1–50; иначе 400 `limit_out_of_range`.
+- `before` — ULID для пагинации: только `messages.id < before`; невалидный → 400 `invalid_cursor`.
+
+Ищутся только беседы, где пользователь есть в `conversation_members`. Сообщения исключаются, если `kind='system'`, `kind` из `event|geo|poll|contact`, `deleted_at IS NOT NULL` или есть строка `message_hidden` этого пользователя. Чужая или несуществующая `conversation_id` даёт 200 с пустым `items` (поиск не подтверждает существование чужих бесед).
+
+Сортировка — по `messages.id` по убыванию (новые первыми). Ответ:
+
+```json
+{ "items": [ { "id":"01J...", "conversation_id":"01J...", "sent_at":1735700000000,
+               "sender_id":"01J...", "sender_name":"Аня",
+               "snippet":"…текст «совпадение» текст…" } ],
+  "has_more": false }
+```
+
+`snippet` — окно до 12 слов вокруг первого совпадения фразы, маркеры `«»`, усечение `…`. Индекс `messages_fts` — contentless FTS5 (`body`, `content=''`), текст берётся из `messages.body` через `CAST(body AS TEXT)`; триггеры обновляют индекс на insert/delete/update body. Системные сообщения и объекты в индекс не попадают.
 
 ### Внешний вид
 
@@ -278,7 +306,9 @@ user_public  { "id":"01J...", "display_name":"Аня", "username":"anya"|null,
                "avatar_url":"http://host/api/v1/users/01J.../avatar"|null,
                "online":false, "last_seen":1735700000000|null }
 conversation { "id":"01J...", "kind":"direct"|"group", "peer":user_public|null,
-               "title":"Команда"|null, "role":"owner"|"admin"|"member",
+               "title":"Команда"|null,
+               "avatar_url":"/api/v1/conversations/01J.../avatar?v=1735700000000"|null,
+               "role":"owner"|"admin"|"member",
                "members_count":2, "last_message":message|null,
                "unread":0, "updated_at":1735700000000 }
 message      { "id":"01J...", "conversation_id":"01J...", "sender_id":"01J...",
@@ -302,10 +332,13 @@ attachment   { "id":"01J...", "name":"photo.jpg", "mime":"image/jpeg", "size":18
                "kind":"image", "width":1920, "height":1080, "duration_ms":null,
                "blob_sha":"…", "thumb":"/api/v1/thumbs/…"|null, "expired":false }
 invite       { "code":"ABCDEFGHJKLM", "created_by":"01J...", "created_at":1735700000000,
-               "expires_at":1735786400000, "used_by":null, "used_at":null }
+               "expires_at":1735786400000, "used_by":null, "used_at":null,
+               "conversation_id":"01J..."|null }
 invite_card  { "valid":true, "used":false, "expires_at":1735786400000,
                "inviter":{ "id":"01J...", "display_name":"Amarok",
-                           "username":"amarok", "avatar_url":null } | null }
+                           "username":"amarok", "avatar_url":null } | null,
+               "conversation":{ "id":"01J...", "title":"Команда",
+                                "members_count":12, "avatar_url":null } | null }
 session      { "id":"01J...", "user_id":"01J...", "ua":"Tauri/2", "ip":"203.0.113.5",
                "created_at":1735700000000, "expires_at":1738292000000, "current":false }
 stats        { "uptime_sec":3600, "db_size_bytes":1258291, "ws_connections":2,
@@ -437,8 +470,10 @@ messages(id TEXT PK, conversation_id TEXT NOT NULL REFERENCES conversations(id) 
          forwarded_from TEXT REFERENCES users(id),
          forward_batch_id TEXT,
          padding BLOB)
+messages_fts USING fts5(body, content='')  -- rowid = messages.rowid; только текст
 invites(code TEXT PK, created_by TEXT REFERENCES users(id), created_at INTEGER NOT NULL,
-        expires_at INTEGER, used_by TEXT REFERENCES users(id), used_at INTEGER)
+        expires_at INTEGER, used_by TEXT REFERENCES users(id), used_at INTEGER,
+        conversation_id TEXT REFERENCES conversations(id))
 audit_log(id INTEGER PK AUTOINCREMENT, actor_id TEXT, action TEXT NOT NULL,
           result TEXT NOT NULL DEFAULT 'ok', target TEXT, ip TEXT, at INTEGER NOT NULL)
 message_hidden(message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -555,9 +590,18 @@ Argon2id требует 64 МиБ на проверку. Одновременн�
 - Выход: участник удаляет себя через `DELETE /conversations/{id}/members/{user_id}`. `owner` не может выйти, пока в группе есть другие (`409 owner_cannot_leave`); передача владения в MVP не поддерживается. Когда уходит последний участник, беседа удаляется целиком.
 - Удаление участника `owner`/`admin`: `DELETE /conversations/{id}/members/{user_id}`; удалённый сразу получает 404 на беседу.
 - Название: `PATCH /conversations/{id}` `{title}` → 204, только группа и только `owner`/`admin`.
+- Аватар группы: `PUT /conversations/{id}/avatar` сырыми байтами (`Content-Type: image/png|jpeg|webp`, ≤ 2 МиБ, проверка магических байтов) → 200 `{conversation}`; только группа и `owner`/`admin`. `DELETE .../avatar` → 204 и `avatar_updated_at=NULL`. В DTO группы `avatar_url` = `/api/v1/conversations/{id}/avatar?v=<avatar_updated_at>`; у direct всегда `null`. После смены/удаления всем участникам уходит `conversation.updated`. `GET .../avatar` публичный (как аватары пользователей: `<img>` в Tauri без cookie), отдаёт `ETag` и `Cache-Control: public, max-age=3600`; файл хранится в `avatars/group-{id}-{version}.{ext}` — старые версии не удаляются сразу, чистка по TTL вручную.
 - Системные сообщения: сервер создаёт `kind='system'` («X создал группу», «X добавил Y», «X покинул группу», «X удалил Y», «X сменил название»). Их нельзя отправить, переслать или удалить через API. В непрочитанные они не входят.
 - Непрочитанные группы: `COUNT(*)` сообщений с `id > last_read_id` участника, `sender_id <> user_id`, `kind <> 'system'`, без удалённых и скрытых. `POST /read` двигает `last_read_id` только текущего участника, `read_at` у группы не меняется. У direct правило прежнее — по `read_at`.
 - Новый участник получает `last_read_id` на последнее сообщение группы: старая история не попадает в `unread`.
+
+### Приглашения
+
+- Direct-код создаёт `POST /api/v1/invites`; он одноразовый и живёт 7 дней. `POST /api/v1/invites/{code}/accept` принимает его существующим пользователем: создаёт или находит direct-беседу между `created_by` и текущим пользователем, ставит `used_by`/`used_at`. Повторный accept тем же пользователем идемпотентно возвращает ту же беседу; чужой или использованный код → `400 invalid_invite`.
+- Групповая ссылка создаётся `POST /api/v1/conversations/{id}/invites` только для `kind='group'` и только `owner`/`admin` (member → `403 forbidden`, direct → `400 validation_failed`). TTL 7 дней, активных ссылок на группу не больше 10. Ответ 201 `{invite:{code,url,expires_at}}`, `conversation_id` в `invites` заполнен.
+- Групповой код многоразовый до истечения срока: `used_by`/`used_at` не заполняются. Accept добавляет пользователя с ролью `member`, ставит `last_read_id` на последнее сообщение (старая история не попадает в `unread`), создаёт системное сообщение «X вступил по ссылке» и рассылает `message.new` и `conversation.updated`. Повторный accept идемпотентен; при 50 участниках → `409 group_full`.
+- Регистрация по групповому коду сразу добавляет нового пользователя в группу (роль `member`, `last_read_id`, системное сообщение) и не создаёт direct-беседу; код остаётся активным. Регистрация по direct-коду по-прежнему гасит его.
+- Публичная карточка `GET /api/v1/invites/{code}` содержит `conversation` (`{id,title,members_count,avatar_url}`) для групповой ссылки и `null` для direct; email и список участников не раскрываются.
 
 ## 11. Ошибки
 
@@ -583,6 +627,7 @@ Argon2id требует 64 МиБ на проверку. Одновременн�
 | `storage_full` | 507 | на сервере не осталось места под блобы |
 | `email_taken` | 409 | регистрация на занятый email |
 | `owner_cannot_leave` | 409 | владелец группы пытается выйти, пока в ней есть другие участники |
+| `group_full` | 409 | группа уже содержит 50 участников |
 | `too_many_attempts` | 429 | лимит входа, с `Retry-After` |
 | `rate_limited` | 429 | общий лимит, с `Retry-After` |
 | `internal` | 500 | непредвиденная ошибка, детали только в лог |

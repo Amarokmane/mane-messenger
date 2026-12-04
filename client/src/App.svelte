@@ -4,6 +4,7 @@
   import AddContact from './lib/contacts/AddContact.svelte';
   import BottomNav from './lib/BottomNav.svelte';
   import ConnectionBanner from './lib/ConnectionBanner.svelte';
+  import UpdateBanner from './lib/UpdateBanner.svelte';
   import DevMenu from './lib/DevMenu.svelte';
   import RailNav from './lib/RailNav.svelte';
   import { appearance } from './lib/appearance.svelte';
@@ -16,6 +17,7 @@
   import { chats } from './lib/chats.svelte';
   import InviteView from './lib/invite/InviteView.svelte';
   import { initFocusRefresh } from './lib/lifecycle';
+  import { initDeepLinks } from './lib/deeplink';
   import { initViewport, layout } from './lib/layout.svelte';
   import { notifications } from './lib/notifications.svelte';
   import { focusState } from './lib/focus.svelte';
@@ -119,6 +121,13 @@
     notifications.init();
     pendingChat = chatFromUrl();
 
+    let disposed = false;
+    let stopDeepLinks: (() => void) | null = null;
+    void initDeepLinks().then((stop) => {
+      if (disposed) stop();
+      else stopDeepLinks = stop;
+    });
+
     const onServiceWorkerMessage = (event: MessageEvent): void => {
       const data = event.data as { type?: unknown; conversationId?: unknown } | null;
       if (!data || data.type !== 'mm:open-chat' || typeof data.conversationId !== 'string') return;
@@ -136,12 +145,23 @@
       navigator.serviceWorker.addEventListener('message', onServiceWorkerMessage);
     }
 
+    // Возврат в окно — повод перепроверить обновления (не чаще MIN_CHECK_GAP).
+    const onVisibility = (): void => {
+      void updates.checkOnResume();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onVisibility);
+
     void auth.restore();
 
     return () => {
+      disposed = true;
+      stopDeepLinks?.();
       stopViewport();
       stopRoute();
       stopFocusRefresh();
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onVisibility);
       if (listensToWorker) {
         navigator.serviceWorker.removeEventListener('message', onServiceWorkerMessage);
       }
@@ -189,6 +209,7 @@
 {:else}
   <div class="shell">
     <ConnectionBanner />
+  <UpdateBanner />
     <div class="app">
       {#if !layout.isMobile}
         <RailNav />

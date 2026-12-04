@@ -19,6 +19,19 @@
   const inviterInitials = $derived(
     (invite?.inviter?.display_name ?? '?').trim().slice(0, 2).toUpperCase() || '?',
   );
+  const groupInitials = $derived(
+    (invite?.conversation?.title ?? '?').trim().slice(0, 2).toUpperCase() || '?',
+  );
+  const groupMembers = $derived.by(() => {
+    const count = invite?.conversation?.membersCount ?? 0;
+    const mod10 = count % 10;
+    const mod100 = count % 100;
+    if (mod10 === 1 && mod100 !== 11) return `${count} участник`;
+    if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) {
+      return `${count} участника`;
+    }
+    return `${count} участников`;
+  });
 
   let localErrors = $state<{
     email?: string;
@@ -57,7 +70,9 @@
   const fieldServerCodes = ['email_taken', 'invalid_signup_code', 'invalid_invite'];
   const generalError = $derived(
     auth.error && !fieldServerCodes.includes(serverCode) && serverCode !== 'registration_closed'
-      ? errorText(auth.error)
+      ? serverCode === 'group_full'
+        ? 'Группа заполнена: свободных мест нет'
+        : errorText(auth.error)
       : '',
   );
 
@@ -160,7 +175,16 @@
         <p class="auth-sub">Создание аккаунта</p>
       </div>
 
-      {#if invite?.inviter}
+      {#if invite?.conversation}
+        <div class="invite-card">
+          <Avatar initials={groupInitials} src={invite.conversation.avatarUrl} size={52} />
+          <div class="invite-who">
+            <span class="invite-label">Приглашение в группу</span>
+            <span class="invite-name">{invite.conversation.title ?? 'Группа'}</span>
+            <span class="invite-nick num">{groupMembers}</span>
+          </div>
+        </div>
+      {:else if invite?.inviter}
         <div class="invite-card">
           <Avatar initials={inviterInitials} src={invite.inviter.avatar_url} size={52} />
           <div class="invite-who">

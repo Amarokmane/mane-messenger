@@ -154,7 +154,7 @@
   const excerptName = $derived(
     message.excerpt?.replace(/^Контакт:\s*/, '').trim() ?? '',
   );
-  const contactName = $derived(profile?.name || excerptName || contact?.user_id || 'Контакт');
+  const contactName = $derived(profile?.name || excerptName || 'Контакт');
   const contactInitials = $derived(
     contactName
       .trim()
@@ -301,9 +301,9 @@
       <Avatar initials={contactInitials} size={40} src={profile?.avatarUrl ?? null} />
       <div class="contact-body">
         <p class="card-title">{contactName}</p>
-        <p class="card-meta">
-          {profile?.username ? `@${profile.username}` : contact.user_id}
-        </p>
+        {#if profile?.username}
+          <p class="card-meta">@{profile.username}</p>
+        {/if}
       </div>
       <button
         type="button"

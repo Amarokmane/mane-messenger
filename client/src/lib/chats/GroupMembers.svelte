@@ -1,10 +1,13 @@
 <script lang="ts">
   import { auth } from '../auth.svelte';
+  import { prepareAvatar } from '../avatar-image';
   import { chats } from '../chats.svelte';
   import { toAppError } from '../ipc';
   import Avatar from '../Avatar.svelte';
   import Icon from '../Icon.svelte';
+  import InviteDialog from '../profile/InviteDialog.svelte';
   import type { Conversation, GroupMember, GroupRole } from '../types';
+  import { onDestroy } from 'svelte';
 
   let { conversation }: { conversation: Conversation } = $props();
 
@@ -15,6 +18,15 @@
   let renameOpen = $state(false);
   let renameTitle = $state('');
   let renameBusy = $state(false);
+  let inviteOpen = $state(false);
+
+  let avatarInput = $state<HTMLInputElement | null>(null);
+  let avatarPreview = $state<string | null>(null);
+  let avatarBytes = $state<Uint8Array | null>(null);
+  let avatarType = $state('');
+  let avatarBusy = $state(false);
+  let avatarPreparing = $state(false);
+  let avatarError = $state('');
 
   const ROLE_LABEL: Record<GroupRole, string> = {
     owner: 'Владелец',
@@ -32,6 +44,7 @@
   }
 
   const myId = $derived(auth.user?.id ?? '');
+  const canManage = $derived(conversation.role === 'owner' || conversation.role === 'admin');
 
   /** Кандидаты на добавление: известные собеседники, которых ещё нет в группе. */
   const candidates = $derived.by(() => {
@@ -135,6 +148,78 @@
       }
     }
   }
+
+  function pickAvatar(): void {
+    if (avatarBusy || avatarPreparing) return;
+    avatarError = '';
+    avatarInput?.click();
+  }
+
+  function clearAvatarPreview(): void {
+    if (avatarPreview) URL.revokeObjectURL(avatarPreview);
+    avatarPreview = null;
+    avatarBytes = null;
+    avatarType = '';
+  }
+
+  async function onAvatarChange(event: Event): Promise<void> {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0] ?? null;
+    input.value = '';
+    if (!file || avatarPreparing) return;
+
+    avatarError = '';
+    avatarPreparing = true;
+
+    try {
+      const prepared = await prepareAvatar(file);
+      if ('error' in prepared) {
+        avatarError = prepared.error;
+        return;
+      }
+
+      clearAvatarPreview();
+      avatarBytes = new Uint8Array(await prepared.blob.arrayBuffer());
+      avatarType = prepared.type;
+      avatarPreview = URL.createObjectURL(prepared.blob);
+    } finally {
+      avatarPreparing = false;
+    }
+  }
+
+  async function saveAvatar(): Promise<void> {
+    if (!avatarBytes || !avatarType || avatarBusy) return;
+
+    avatarBusy = true;
+    avatarError = '';
+
+    try {
+      await chats.setGroupAvatar(avatarBytes, avatarType);
+      clearAvatarPreview();
+    } catch (err) {
+      avatarError = toAppError(err).message;
+    } finally {
+      avatarBusy = false;
+    }
+  }
+
+  async function removeAvatar(): Promise<void> {
+    if (avatarBusy) return;
+
+    avatarBusy = true;
+    avatarError = '';
+
+    try {
+      await chats.removeGroupAvatar();
+      clearAvatarPreview();
+    } catch (err) {
+      avatarError = toAppError(err).message;
+    } finally {
+      avatarBusy = false;
+    }
+  }
+
+  onDestroy(clearAvatarPreview);
 </script>
 
 <aside class="group-panel" aria-label="Участники группы">
@@ -151,13 +236,68 @@
     </button>
   </div>
 
+  <div class="avatar-block">
+    <Avatar initials={conversation.initials} size={64} src={avatarPreview ?? conversation.avatarUrl} />
+    {#if canManage}
+      <div class="avatar-actions">
+        {#if avatarPreview}
+          <button type="button" class="mini" disabled={avatarBusy} onclick={() => void saveAvatar()}>
+            Сохранить
+          </button>
+          <button
+            type="button"
+            class="mini"
+            disabled={avatarBusy}
+            onclick={clearAvatarPreview}
+          >
+            Отмена
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="mini"
+            disabled={avatarBusy || avatarPreparing}
+            onclick={pickAvatar}
+          >
+            Сменить
+          </button>
+          {#if conversation.avatarUrl}
+            <button
+              type="button"
+              class="mini danger"
+              disabled={avatarBusy}
+              onclick={() => void removeAvatar()}
+            >
+              Удалить
+            </button>
+          {/if}
+        {/if}
+        <input
+          bind:this={avatarInput}
+          class="file-input"
+          type="file"
+          accept="image/png,image/jpeg,image/webp"
+          aria-hidden="true"
+          tabindex="-1"
+          onchange={(event) => void onAvatarChange(event)}
+        />
+      </div>
+      {#if avatarPreparing}
+        <span class="avatar-note">Готовим изображение…</span>
+      {/if}
+      {#if avatarError}
+        <p class="panel-error">{avatarError}</p>
+      {/if}
+    {/if}
+  </div>
+
   <div class="group-title">
     <h2>{conversation.name}</h2>
     <span class="members-count num">
       {conversation.membersCount}
       {conversation.membersCount === 1 ? 'участник' : 'участников'}
     </span>
-    {#if chats.canManageGroup}
+    {#if canManage}
       {#if renameOpen}
         <form
           class="rename"
@@ -193,7 +333,7 @@
     <p class="panel-error" role="alert">{error}</p>
   {/if}
 
-  {#if chats.canManageGroup}
+  {#if canManage}
     <div class="add-block">
       <button
         type="button"
@@ -206,6 +346,11 @@
       >
         <Icon name="plus" size={14} />
         Добавить участника
+      </button>
+
+      <button type="button" class="action" onclick={() => (inviteOpen = true)}>
+        <Icon name="plus" size={14} />
+        Пригласить в группу
       </button>
 
       {#if addOpen}
@@ -282,6 +427,14 @@
   </div>
 </aside>
 
+{#if inviteOpen}
+  <InviteDialog
+    conversationId={conversation.id}
+    heading="Пригласить в группу"
+    onclose={() => (inviteOpen = false)}
+  />
+{/if}
+
 <style>
   .group-panel {
     position: absolute;
@@ -331,6 +484,31 @@
 
   .panel-close:hover {
     color: var(--text);
+  }
+
+  .avatar-block {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 14px;
+    padding: 16px 0 4px;
+  }
+
+  .avatar-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .avatar-note {
+    flex-basis: 100%;
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .file-input {
+    display: none;
   }
 
   .group-title {
@@ -389,6 +567,10 @@
     background: var(--surface-2);
     color: var(--text);
     font-size: 12px;
+  }
+
+  .mini.danger {
+    color: var(--danger);
   }
 
   .panel-error {

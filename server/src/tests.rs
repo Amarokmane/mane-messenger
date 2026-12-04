@@ -12,8 +12,8 @@ use axum::{
     extract::ConnectInfo,
     http::{
         header::{
-            ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, ETAG, RANGE,
-            SET_COOKIE,
+            ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, ETAG,
+            IF_NONE_MATCH, RANGE, SET_COOKIE,
         },
         HeaderMap, HeaderValue, Method, Request, StatusCode,
     },
@@ -5901,6 +5901,216 @@ async fn group_member_rights_add_remove_and_rename() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+// --- M14: аватар группы ---
+
+/// PUT/DELETE/GET с сырым телом и явным Content-Type.
+fn avatar_request(
+    method: Method,
+    uri: &str,
+    body: Vec<u8>,
+    content_type: &str,
+    cookie: Option<&str>,
+) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(CONTENT_LENGTH, body.len().to_string())
+        .header(CONTENT_TYPE, content_type)
+        .header("x-requested-with", "mm");
+    if let Some(cookie) = cookie {
+        builder = builder.header(COOKIE, cookie);
+    }
+    builder.body(Body::from(body)).expect("request")
+}
+
+async fn upload_group_avatar(
+    server: &TestServer,
+    cookie: &str,
+    id: &str,
+    content_type: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Value) {
+    let (status, _, value) = send(
+        &server.app,
+        avatar_request(
+            Method::PUT,
+            &format!("/api/v1/conversations/{id}/avatar"),
+            body,
+            content_type,
+            Some(cookie),
+        ),
+    )
+    .await;
+    (status, value)
+}
+
+#[tokio::test]
+async fn group_avatar_upload_rights_dto_and_delete() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "aa@b.c", Some(INVITE)).await;
+    let (b_id, b_cookie) = new_user(&server, "ab@b.c", None).await;
+    let (c_id, c_cookie) = new_user(&server, "ac@b.c", None).await;
+    let (status, body) = create_group(&server, &a_cookie, "Аватар", &[&b_id, &c_id]).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let conversation_id = body["conversation"]["id"].as_str().expect("id").to_string();
+    assert!(body["conversation"]["avatar_url"].is_null(), "{body}");
+
+    let avatar_uri = format!("/api/v1/conversations/{conversation_id}/avatar");
+    let png = png_bytes(8, 8);
+    let jpeg = {
+        // Минимальный JPEG-заголовок: сервер проверяет только сигнатуру.
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        bytes.extend_from_slice(&[0u8; 32]);
+        bytes
+    };
+
+    // Пока аватара нет — 404.
+    let (status, headers, _) = send_bytes(
+        &server.app,
+        avatar_request(Method::GET, &avatar_uri, Vec::new(), "", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(headers.get(ETAG).is_none());
+
+    // member не может менять и удалять.
+    let (status, _) = upload_group_avatar(
+        &server,
+        &b_cookie,
+        &conversation_id,
+        "image/png",
+        png.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = send(
+        &server.app,
+        avatar_request(Method::DELETE, &avatar_uri, Vec::new(), "", Some(&b_cookie)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // owner загружает PNG.
+    let (status, body) = upload_group_avatar(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        "image/png",
+        png.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first_url = body["conversation"]["avatar_url"]
+        .as_str()
+        .expect("avatar_url")
+        .to_string();
+    assert!(
+        first_url.starts_with(&format!("{avatar_uri}?v=")),
+        "{first_url}"
+    );
+
+    // Участник видит тот же avatar_url в DTO беседы.
+    let (status, body) = group_conversation(&server, &b_cookie, &conversation_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["conversation"]["avatar_url"], first_url);
+
+    // Картинка отдаётся с правильным типом и совпадает с загруженной.
+    let (status, headers, bytes) = send_bytes(
+        &server.app,
+        avatar_request(Method::GET, &avatar_uri, Vec::new(), "", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[CONTENT_TYPE], "image/png");
+    assert_eq!(bytes, png);
+
+    // Кэш: повтор с If-None-Match даёт 304.
+    let etag = headers[ETAG].clone();
+    let mut cached = avatar_request(Method::GET, &avatar_uri, Vec::new(), "", None);
+    cached.headers_mut().insert(IF_NONE_MATCH, etag.clone());
+    let (status, _, bytes) = send_bytes(&server.app, cached).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(bytes.is_empty());
+
+    // admin тоже может менять: повышаем роль напрямую.
+    sqlx::query(
+        "UPDATE conversation_members SET role = 'admin' WHERE conversation_id = ? AND user_id = ?",
+    )
+    .bind(&conversation_id)
+    .bind(&c_id)
+    .execute(&server.pool)
+    .await
+    .expect("promote");
+    let (status, body) =
+        upload_group_avatar(&server, &c_cookie, &conversation_id, "image/jpeg", jpeg).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let second_url = body["conversation"]["avatar_url"]
+        .as_str()
+        .expect("avatar_url")
+        .to_string();
+    assert_ne!(first_url, second_url, "версия аватара должна меняться");
+
+    // Неверный тип и слишком большое тело отклоняются.
+    let (status, _) = upload_group_avatar(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        "text/plain",
+        png.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = upload_group_avatar(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        "image/jpeg",
+        png.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let mut big = png;
+    big.resize(2 * 1024 * 1024 + 1, 0);
+    let (status, _) =
+        upload_group_avatar(&server, &a_cookie, &conversation_id, "image/png", big).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // direct-беседы аватар группы не поддерживают.
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            "/api/v1/conversations",
+            Some(json!({ "peer_id": b_id })),
+            Some(&a_cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let direct_id = body["conversation"]["id"].as_str().expect("id");
+    let (status, _) =
+        upload_group_avatar(&server, &a_cookie, direct_id, "image/png", png_bytes(4, 4)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // owner удаляет: 204, avatar_url пропадает, картинка — 404.
+    let (status, _, _) = send(
+        &server.app,
+        avatar_request(Method::DELETE, &avatar_uri, Vec::new(), "", Some(&a_cookie)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = group_conversation(&server, &b_cookie, &conversation_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["conversation"]["avatar_url"].is_null(), "{body}");
+    let (status, _, _) = send_bytes(
+        &server.app,
+        avatar_request(Method::GET, &avatar_uri, Vec::new(), "", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn group_member_can_leave_but_stranger_cannot_remove() {
     let server = setup(RegistrationMode::Open, None).await;
@@ -6026,6 +6236,164 @@ async fn migration_0012_applies_to_existing_v11_database() {
     .await
     .expect("index");
     assert!(index.is_some());
+}
+
+#[tokio::test]
+async fn migration_0015_backfills_existing_messages_and_keeps_triggers() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("m16.db");
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("db");
+
+    // Состояние до M16: миграции 0001–0014 и сообщения в истории.
+    for sql in [
+        include_str!("../migrations/0001_init.sql"),
+        include_str!("../migrations/0002_users.sql"),
+        include_str!("../migrations/0003_deletion.sql"),
+        include_str!("../migrations/0004_files.sql"),
+        include_str!("../migrations/0005_padding.sql"),
+        include_str!("../migrations/0006_conversation_hidden.sql"),
+        include_str!("../migrations/0007_message_reply_forward.sql"),
+        include_str!("../migrations/0008_user_settings.sql"),
+        include_str!("../migrations/0009_push_subscriptions.sql"),
+        include_str!("../migrations/0010_blob_expiry.sql"),
+        include_str!("../migrations/0011_session_last_seen.sql"),
+        include_str!("../migrations/0012_groups.sql"),
+        include_str!("../migrations/0013_objects.sql"),
+        include_str!("../migrations/0014_group_invites.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&pool).await.expect("migration");
+    }
+
+    let user_id = Ulid::new().to_string();
+    let conversation_id = Ulid::new().to_string();
+    sqlx::query(
+        "INSERT INTO users (id, email, pass_hash, display_name, created_at) \
+         VALUES (?, 'm16@b.c', 'x', 'M16', 1)",
+    )
+    .bind(&user_id)
+    .execute(&pool)
+    .await
+    .expect("user");
+    sqlx::query(
+        "INSERT INTO conversations (id, kind, direct_key, created_at, updated_at) \
+         VALUES (?, 'direct', ?, 1, 1)",
+    )
+    .bind(&conversation_id)
+    .bind("x".repeat(53))
+    .execute(&pool)
+    .await
+    .expect("conversation");
+
+    let text_id = Ulid::new().to_string();
+    let system_id = Ulid::new().to_string();
+    let event_id = Ulid::new().to_string();
+    for (id, kind, body) in [
+        (
+            text_id.as_str(),
+            "text",
+            "backfill secret target".as_bytes(),
+        ),
+        (system_id.as_str(), "system", "system secret".as_bytes()),
+        (event_id.as_str(), "event", br#"{"title":"event secret"}"#),
+    ] {
+        sqlx::query(
+            "INSERT INTO messages (id, conversation_id, sender_id, kind, body, client_id, sent_at) \
+             VALUES (?, ?, ?, ?, ?, ?, 1)",
+        )
+        .bind(id)
+        .bind(&conversation_id)
+        .bind(&user_id)
+        .bind(kind)
+        .bind(body)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("message");
+    }
+
+    sqlx::raw_sql(include_str!("../migrations/0015_search.sql"))
+        .execute(&pool)
+        .await
+        .expect("0015 applies to existing db");
+
+    let mut hits: Vec<String> = sqlx::query_scalar(
+        "SELECT m.id FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid \
+         WHERE messages_fts MATCH '\"secret\"' ORDER BY m.id",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("backfill search");
+    hits.sort();
+    assert_eq!(hits, vec![text_id.clone()]);
+
+    // INSERT-триггер: новое сообщение сразу в индексе.
+    let fresh_id = Ulid::new().to_string();
+    sqlx::query(
+        "INSERT INTO messages (id, conversation_id, sender_id, kind, body, client_id, sent_at) \
+         VALUES (?, ?, ?, 'text', ?, ?, 2)",
+    )
+    .bind(&fresh_id)
+    .bind(&conversation_id)
+    .bind(&user_id)
+    .bind("fresh trigger text".as_bytes())
+    .bind(&fresh_id)
+    .execute(&pool)
+    .await
+    .expect("fresh message");
+    let fresh: Vec<String> = sqlx::query_scalar(
+        "SELECT m.id FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid \
+         WHERE messages_fts MATCH '\"fresh\"'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("fresh search");
+    assert_eq!(fresh, vec![fresh_id.clone()]);
+
+    // UPDATE OF body: старое содержимое вычищается, новое индексируется.
+    sqlx::query("UPDATE messages SET body = ? WHERE id = ?")
+        .bind("edited content".as_bytes())
+        .bind(&text_id)
+        .execute(&pool)
+        .await
+        .expect("edit message");
+    let edited: Vec<String> = sqlx::query_scalar(
+        "SELECT m.id FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid \
+         WHERE messages_fts MATCH '\"edited\"'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("edited search");
+    assert_eq!(edited, vec![text_id.clone()]);
+    let old: Vec<String> = sqlx::query_scalar(
+        "SELECT m.id FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid \
+         WHERE messages_fts MATCH '\"backfill\"'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("old search");
+    assert!(old.is_empty());
+
+    // DELETE-триггер: contentless delete-команда не оставляет совпадений.
+    sqlx::query("DELETE FROM messages WHERE id = ?")
+        .bind(&fresh_id)
+        .execute(&pool)
+        .await
+        .expect("delete message");
+    let deleted: Vec<String> = sqlx::query_scalar(
+        "SELECT m.id FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid \
+         WHERE messages_fts MATCH '\"fresh\"'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("deleted search");
+    assert!(deleted.is_empty());
 }
 
 // --- M9: сообщения-объекты ---
@@ -6477,4 +6845,699 @@ async fn poll_vote_broadcasts_message_poll() {
     assert_eq!(frame["poll"]["votes"], json!([0, 1]));
     assert_eq!(frame["poll"]["total"], 1);
     assert_eq!(frame["poll"]["my_vote"], json!([]));
+}
+
+// --- M15: приём приглашений и групповые ссылки ---
+
+async fn group_invite(
+    server: &TestServer,
+    cookie: &str,
+    conversation_id: &str,
+) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            &format!("/api/v1/conversations/{conversation_id}/invites"),
+            None,
+            Some(cookie),
+            true,
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+async fn accept_invite(server: &TestServer, cookie: &str, code: &str) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::POST,
+            &format!("/api/v1/invites/{code}/accept"),
+            None,
+            Some(cookie),
+            true,
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+async fn member_items(server: &TestServer, cookie: &str, conversation_id: &str) -> Vec<Value> {
+    let (status, _, body) = send(
+        &server.app,
+        request(
+            Method::GET,
+            &format!("/api/v1/conversations/{conversation_id}/members"),
+            None,
+            Some(cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["items"].as_array().cloned().unwrap_or_default()
+}
+
+async fn unread_for(server: &TestServer, cookie: &str, conversation_id: &str) -> i64 {
+    let (status, body) = conversations(server, cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["id"] == conversation_id)
+        .unwrap_or_else(|| panic!("conversation {conversation_id} missing: {body}"))["unread"]
+        .as_i64()
+        .expect("unread")
+}
+
+#[tokio::test]
+async fn direct_invite_accept_is_idempotent_and_single_use() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "ia@b.c", Some(INVITE)).await;
+    let (_b_id, b_cookie) = new_user(&server, "ib@b.c", None).await;
+    let (_c_id, c_cookie) = new_user(&server, "ic@b.c", None).await;
+
+    let (status, body) = create_invite(&server, &a_cookie).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let code = body["invite"]["code"].as_str().expect("code").to_string();
+
+    let (status, accepted) = accept_invite(&server, &b_cookie, &code).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    let conversation_id = accepted["conversation_id"]
+        .as_str()
+        .expect("conversation id")
+        .to_string();
+
+    // Беседа появляется у обоих участников.
+    for cookie in [&a_cookie, &b_cookie] {
+        let (status, list) = conversations(&server, cookie).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert!(
+            conversation_ids(&list)
+                .iter()
+                .any(|id| id == &conversation_id),
+            "{list}"
+        );
+    }
+
+    // Повторный accept того же пользователя идемпотентен.
+    let (status, again) = accept_invite(&server, &b_cookie, &code).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["conversation_id"], conversation_id.as_str());
+
+    // Чужой использованный код больше не принимается.
+    let (status, denied) = accept_invite(&server, &c_cookie, &code).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
+    assert_eq!(error_code(&denied), "invalid_invite");
+}
+
+#[tokio::test]
+async fn group_invite_requires_owner_or_admin_and_group_kind() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "ja@b.c", Some(INVITE)).await;
+    let (b_id, b_cookie) = new_user(&server, "jb@b.c", None).await;
+
+    let (status, group) = create_group(&server, &a_cookie, "Ссылки", &[&b_id]).await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    let conversation_id = group["conversation"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    // owner может создать ссылку.
+    let (status, body) = group_invite(&server, &a_cookie, &conversation_id).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["invite"]["url"],
+        format!(
+            "http://localhost:8081/invite/{}",
+            body["invite"]["code"].as_str().unwrap()
+        )
+    );
+    assert!(body["invite"]["expires_at"].as_i64().is_some());
+
+    // member не может.
+    let (status, denied) = group_invite(&server, &b_cookie, &conversation_id).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(error_code(&denied), "forbidden");
+
+    // Direct-беседа ссылку не получает.
+    let direct_id = open_conversation(&server, &a_cookie, "jb@b.c").await;
+    let (status, direct) = group_invite(&server, &a_cookie, &direct_id).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{direct}");
+    assert_eq!(error_code(&direct), "validation_failed");
+}
+
+#[tokio::test]
+async fn invite_card_exposes_conversation_without_extra_fields() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "ka@b.c", Some(INVITE)).await;
+    let (b_id, _b_cookie) = new_user(&server, "kb@b.c", None).await;
+
+    // Direct-карточка: conversation = null.
+    let (status, direct) = create_invite(&server, &a_cookie).await;
+    assert_eq!(status, StatusCode::CREATED, "{direct}");
+    let direct_code = direct["invite"]["code"].as_str().expect("code");
+    let (status, card) = invite_lookup(&server, direct_code).await;
+    assert_eq!(status, StatusCode::OK, "{card}");
+    assert!(card["conversation"].is_null());
+    assert!(card["inviter"].get("email").is_none());
+
+    // Групповая карточка: только id/title/members_count/avatar_url.
+    let (status, group) = create_group(&server, &a_cookie, "Карточка", &[&b_id]).await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    let group_id = group["conversation"]["id"].as_str().expect("id");
+    let (status, invite) = group_invite(&server, &a_cookie, group_id).await;
+    assert_eq!(status, StatusCode::CREATED, "{invite}");
+    let code = invite["invite"]["code"].as_str().expect("code");
+
+    let (status, card) = invite_lookup(&server, code).await;
+    assert_eq!(status, StatusCode::OK, "{card}");
+    assert_eq!(card["valid"], true);
+    assert_eq!(card["used"], false);
+    assert_eq!(card["conversation"]["id"], group_id);
+    assert_eq!(card["conversation"]["title"], "Карточка");
+    assert_eq!(card["conversation"]["members_count"], 2);
+    assert!(card["conversation"]["avatar_url"].is_null());
+    assert_eq!(
+        card["conversation"]
+            .as_object()
+            .expect("conversation")
+            .len(),
+        4
+    );
+    assert!(card["inviter"].get("email").is_none());
+}
+
+#[tokio::test]
+async fn group_invite_accept_adds_member_without_old_unread() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "la@b.c", Some(INVITE)).await;
+    let (b_id, _b_cookie) = new_user(&server, "lb@b.c", None).await;
+    let (_c_id, c_cookie) = new_user(&server, "lc@b.c", None).await;
+
+    let (status, group) = create_group(&server, &a_cookie, "История", &[&b_id]).await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    let conversation_id = group["conversation"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    // Старая история: до вступления c.
+    for index in 0..2 {
+        let (status, body) = send_text(
+            &server,
+            &a_cookie,
+            &conversation_id,
+            &Ulid::new().to_string(),
+            &format!("old {index}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    let (status, invite) = group_invite(&server, &a_cookie, &conversation_id).await;
+    assert_eq!(status, StatusCode::CREATED, "{invite}");
+    let code = invite["invite"]["code"].as_str().expect("code").to_string();
+
+    let (status, accepted) = accept_invite(&server, &c_cookie, &code).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    assert_eq!(accepted["conversation_id"], conversation_id.as_str());
+
+    // Участник добавлен, старая история не попала в unread.
+    assert_eq!(
+        member_items(&server, &c_cookie, &conversation_id)
+            .await
+            .len(),
+        3
+    );
+    assert_eq!(unread_for(&server, &c_cookie, &conversation_id).await, 0);
+
+    let (status, page) = messages_page(&server, &c_cookie, &conversation_id, "").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let items = page["items"].as_array().expect("items");
+    let system: Vec<_> = items
+        .iter()
+        .filter(|item| {
+            item["kind"] == "system"
+                && item["body"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("вступил по ссылке")
+        })
+        .collect();
+    assert_eq!(system.len(), 1, "{page}");
+    assert!(
+        system[0]["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("вступил по ссылке"),
+        "{page}"
+    );
+
+    // Повторный accept не дублирует участника и системное сообщение.
+    let (status, again) = accept_invite(&server, &c_cookie, &code).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["conversation_id"], conversation_id.as_str());
+    assert_eq!(
+        member_items(&server, &c_cookie, &conversation_id)
+            .await
+            .len(),
+        3
+    );
+    let (_, page) = messages_page(&server, &c_cookie, &conversation_id, "").await;
+    let systems = page["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|item| {
+            item["kind"] == "system"
+                && item["body"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("вступил по ссылке")
+        })
+        .count();
+    assert_eq!(systems, 1, "{page}");
+}
+
+#[tokio::test]
+async fn group_invite_accept_stops_at_fifty_members() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "ma@b.c", Some(INVITE)).await;
+    let (_c_id, c_cookie) = new_user(&server, "mc@b.c", None).await;
+
+    // 49 синтетических участников + owner = 50.
+    let mut member_ids = Vec::new();
+    for index in 0..49 {
+        let id = Ulid::new().to_string();
+        sqlx::query(
+            "INSERT INTO users (id, email, pass_hash, display_name, created_at) \
+             VALUES (?, ?, 'x', 'U', 1)",
+        )
+        .bind(&id)
+        .bind(format!("full{index}@b.c"))
+        .execute(&server.pool)
+        .await
+        .expect("user");
+        member_ids.push(id);
+    }
+    let refs: Vec<&str> = member_ids.iter().map(String::as_str).collect();
+    let (status, group) = create_group(&server, &a_cookie, "Полная", &refs).await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    let conversation_id = group["conversation"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    let (status, invite) = group_invite(&server, &a_cookie, &conversation_id).await;
+    assert_eq!(status, StatusCode::CREATED, "{invite}");
+    let code = invite["invite"]["code"].as_str().expect("code");
+
+    let (status, body) = accept_invite(&server, &c_cookie, code).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(error_code(&body), "group_full");
+}
+
+#[tokio::test]
+async fn registration_with_group_code_joins_group_repeatedly() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "na@b.c", Some(INVITE)).await;
+    let (b_id, _b_cookie) = new_user(&server, "nb@b.c", None).await;
+
+    let (status, group) = create_group(&server, &a_cookie, "Регистрация", &[&b_id]).await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    let conversation_id = group["conversation"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    let (status, invite) = group_invite(&server, &a_cookie, &conversation_id).await;
+    assert_eq!(status, StatusCode::CREATED, "{invite}");
+    let code = invite["invite"]["code"].as_str().expect("code").to_string();
+
+    // Групповой код многоразовый: два новых пользователя по одной ссылке.
+    for (email, name) in [("nc@b.c", "nc"), ("nd@b.c", "nd")] {
+        let (id, cookie) = new_user(&server, email, Some(&code)).await;
+        assert_eq!(
+            member_items(&server, &cookie, &conversation_id).await.len(),
+            3 + usize::from(name == "nd")
+        );
+        assert_eq!(unread_for(&server, &cookie, &conversation_id).await, 0);
+        let members = member_items(&server, &cookie, &conversation_id).await;
+        assert!(members.iter().any(|item| item["user"]["id"] == id.as_str()));
+    }
+
+    let (status, page) = messages_page(&server, &a_cookie, &conversation_id, "").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let systems = page["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|item| {
+            item["kind"] == "system"
+                && item["body"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("вступил по ссылке")
+        })
+        .count();
+    assert_eq!(systems, 2, "{page}");
+
+    // Код не погашен: регистрация, а не accept.
+    let (status, card) = invite_lookup(&server, &code).await;
+    assert_eq!(status, StatusCode::OK, "{card}");
+    assert_eq!(card["used"], false);
+    assert_eq!(card["valid"], true);
+}
+
+#[tokio::test]
+async fn expired_invite_is_rejected_on_accept() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "oa@b.c", Some(INVITE)).await;
+    let (_b_id, b_cookie) = new_user(&server, "ob@b.c", None).await;
+
+    let (status, body) = create_invite(&server, &a_cookie).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let code = body["invite"]["code"].as_str().expect("code").to_string();
+    sqlx::query("UPDATE invites SET expires_at = created_at + 1 WHERE code = ?")
+        .bind(&code)
+        .execute(&server.pool)
+        .await
+        .expect("expire invite");
+
+    let (status, accepted) = accept_invite(&server, &b_cookie, &code).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{accepted}");
+    assert_eq!(error_code(&accepted), "invalid_invite");
+
+    let (status, card) = invite_lookup(&server, &code).await;
+    assert_eq!(status, StatusCode::OK, "{card}");
+    assert_eq!(card["valid"], false);
+}
+
+// --- M16: поиск по сообщениям ---
+
+fn encode_query(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+async fn search_messages(
+    server: &TestServer,
+    cookie: &str,
+    q: &str,
+    extra: &str,
+) -> (StatusCode, Value) {
+    let uri = format!("/api/v1/messages/search?q={}{extra}", encode_query(q));
+    let (status, _, body) = send(
+        &server.app,
+        request(Method::GET, &uri, None, Some(cookie), false),
+    )
+    .await;
+    (status, body)
+}
+
+#[tokio::test]
+async fn search_finds_messages_in_direct_and_group() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "sa@b.c", Some(INVITE)).await;
+    let (b_id, b_cookie) = new_user(&server, "sb@b.c", None).await;
+
+    let direct_id = open_conversation(&server, &a_cookie, "sb@b.c").await;
+    let (status, direct) = send_text(
+        &server,
+        &a_cookie,
+        &direct_id,
+        &Ulid::new().to_string(),
+        "hello direct",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{direct}");
+
+    let (status, group) = create_group(&server, &a_cookie, "Поиск", &[&b_id]).await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    let group_id = group["conversation"]["id"]
+        .as_str()
+        .expect("group id")
+        .to_string();
+    let (status, group_message) = send_text(
+        &server,
+        &a_cookie,
+        &group_id,
+        &Ulid::new().to_string(),
+        "hello group",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{group_message}");
+
+    for cookie in [&a_cookie, &b_cookie] {
+        let (status, body) = search_messages(&server, cookie, "hello", "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["has_more"], false);
+        let items = body["items"].as_array().expect("items");
+        assert_eq!(items.len(), 2, "{body}");
+        let conversations: Vec<&str> = items
+            .iter()
+            .map(|item| item["conversation_id"].as_str().expect("conversation id"))
+            .collect();
+        assert!(conversations.contains(&direct_id.as_str()), "{body}");
+        assert!(conversations.contains(&group_id.as_str()), "{body}");
+        assert!(items
+            .iter()
+            .all(|item| { item["snippet"].as_str().expect("snippet").contains("hello") }));
+    }
+}
+
+#[tokio::test]
+async fn search_does_not_leak_foreign_conversation() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "fa@b.c", Some(INVITE)).await;
+    let _ = new_user(&server, "fb@b.c", None).await;
+    let (_c_id, c_cookie) = new_user(&server, "fc@b.c", None).await;
+    let conversation_id = open_conversation(&server, &a_cookie, "fb@b.c").await;
+
+    let (status, message) = send_text(
+        &server,
+        &a_cookie,
+        &conversation_id,
+        &Ulid::new().to_string(),
+        "foreign secret",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{message}");
+
+    let (status, body) = search_messages(&server, &c_cookie, "foreign", "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"], json!([]));
+    assert_eq!(body["has_more"], false);
+
+    let (status, filtered) = search_messages(
+        &server,
+        &c_cookie,
+        "foreign",
+        &format!("&conversation_id={conversation_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    assert_eq!(filtered["items"], json!([]));
+}
+
+#[tokio::test]
+async fn search_skips_hidden_system_and_object_messages() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "ha@b.c", Some(INVITE)).await;
+    let (b_id, b_cookie) = new_user(&server, "hb@b.c", None).await;
+
+    let direct_id = open_conversation(&server, &a_cookie, "hb@b.c").await;
+    let (status, hidden) = send_text(
+        &server,
+        &a_cookie,
+        &direct_id,
+        &Ulid::new().to_string(),
+        "hidden needle",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{hidden}");
+    let hidden_id = hidden["message"]["id"]
+        .as_str()
+        .expect("hidden id")
+        .to_string();
+    let (status, body) = delete_message(&server, &b_cookie, &hidden_id, "me").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let (status, still_visible) = search_messages(&server, &a_cookie, "needle", "").await;
+    assert_eq!(status, StatusCode::OK, "{still_visible}");
+    assert_eq!(still_visible["items"].as_array().expect("items").len(), 1);
+    let (status, hidden_gone) = search_messages(&server, &b_cookie, "needle", "").await;
+    assert_eq!(status, StatusCode::OK, "{hidden_gone}");
+    assert_eq!(hidden_gone["items"], json!([]));
+
+    let (status, group) = create_group(&server, &a_cookie, "Объекты", &[&b_id]).await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    let group_id = group["conversation"]["id"]
+        .as_str()
+        .expect("group id")
+        .to_string();
+
+    let (status, event) = post_message(
+        &server,
+        &a_cookie,
+        &group_id,
+        json!({
+            "client_id": Ulid::new().to_string(),
+            "kind": "event",
+            "payload": { "title": "Встреча", "starts_at": 1_735_700_000_000i64 }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{event}");
+
+    for q in ["создал", "встреча"] {
+        let (status, body) = search_messages(&server, &a_cookie, q, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["items"], json!([]), "{q}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn search_filters_by_conversation_and_pages_backwards() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "pa@b.c", Some(INVITE)).await;
+    let _ = new_user(&server, "pb@b.c", None).await;
+    let (_c_id, _c_cookie) = new_user(&server, "pc@b.c", None).await;
+    let (_d_id, _d_cookie) = new_user(&server, "pd@b.c", None).await;
+    let first_id = open_conversation(&server, &a_cookie, "pb@b.c").await;
+    let second_id = open_conversation(&server, &a_cookie, "pc@b.c").await;
+
+    for conversation_id in [&first_id, &second_id] {
+        let (status, message) = send_text(
+            &server,
+            &a_cookie,
+            conversation_id,
+            &Ulid::new().to_string(),
+            "filter needle",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{message}");
+    }
+
+    let (status, all) = search_messages(&server, &a_cookie, "filter", "").await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(all["items"].as_array().expect("items").len(), 2);
+
+    let (status, filtered) = search_messages(
+        &server,
+        &a_cookie,
+        "filter",
+        &format!("&conversation_id={first_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    let items = filtered["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{filtered}");
+    assert_eq!(items[0]["conversation_id"], first_id.as_str());
+
+    // Отдельная беседа: три совпадения, страница по два.
+    let page_id = open_conversation(&server, &a_cookie, "pd@b.c").await;
+    let mut page_message_ids = Vec::new();
+    for text in ["paging one", "paging two", "paging three"] {
+        let (status, message) =
+            send_text(&server, &a_cookie, &page_id, &Ulid::new().to_string(), text).await;
+        assert_eq!(status, StatusCode::CREATED, "{message}");
+        page_message_ids.push(
+            message["message"]["id"]
+                .as_str()
+                .expect("message id")
+                .to_string(),
+        );
+    }
+
+    let (status, first_page) = search_messages(
+        &server,
+        &a_cookie,
+        "paging",
+        &format!("&conversation_id={page_id}&limit=2"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first_page}");
+    assert_eq!(first_page["has_more"], true);
+    let first_items = first_page["items"].as_array().expect("items");
+    assert_eq!(first_items.len(), 2);
+    assert_eq!(first_items[0]["id"], page_message_ids[2].as_str());
+    assert_eq!(first_items[1]["id"], page_message_ids[1].as_str());
+
+    let cursor = first_items[1]["id"].as_str().expect("cursor");
+    let (status, second_page) = search_messages(
+        &server,
+        &a_cookie,
+        "paging",
+        &format!("&conversation_id={page_id}&limit=2&before={cursor}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second_page}");
+    assert_eq!(second_page["has_more"], false);
+    let second_items = second_page["items"].as_array().expect("items");
+    assert_eq!(second_items.len(), 1);
+    assert_eq!(second_items[0]["id"], page_message_ids[0].as_str());
+}
+
+#[tokio::test]
+async fn search_handles_quotes_special_chars_and_cyrillic_case() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "ca@b.c", Some(INVITE)).await;
+    let _ = new_user(&server, "cb@b.c", None).await;
+    let conversation_id = open_conversation(&server, &a_cookie, "cb@b.c").await;
+
+    for text in ["say \"hi\" now", "Привет Мир"] {
+        let (status, message) = send_text(
+            &server,
+            &a_cookie,
+            &conversation_id,
+            &Ulid::new().to_string(),
+            text,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{message}");
+    }
+
+    let (status, quoted) = search_messages(&server, &a_cookie, "\"hi\"", "").await;
+    assert_eq!(status, StatusCode::OK, "{quoted}");
+    assert_eq!(quoted["items"].as_array().expect("items").len(), 1);
+    assert!(quoted["items"][0]["snippet"]
+        .as_str()
+        .expect("snippet")
+        .contains("hi"));
+
+    for q in ["++", "a\"b", "***"] {
+        let (status, body) = search_messages(&server, &a_cookie, q, "").await;
+        assert_eq!(status, StatusCode::OK, "{q}: {body}");
+    }
+
+    let (status, cyrillic) = search_messages(&server, &a_cookie, "привет", "").await;
+    assert_eq!(status, StatusCode::OK, "{cyrillic}");
+    let items = cyrillic["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{cyrillic}");
+    let snippet = items[0]["snippet"].as_str().expect("snippet");
+    assert!(snippet.contains("«Привет»"), "{snippet}");
+}
+
+#[tokio::test]
+async fn search_rejects_short_query() {
+    let server = setup(RegistrationMode::Open, None).await;
+    let (_a_id, a_cookie) = new_user(&server, "qa@b.c", Some(INVITE)).await;
+
+    for q in ["", "a", " a "] {
+        let (status, body) = search_messages(&server, &a_cookie, q, "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{q}: {body}");
+        assert_eq!(error_code(&body), "validation_failed");
+    }
 }

@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Mane Messenger",
-  "version": "1.0.14",
+  "version": "1.0.15",
   "identifier": "com.amarokmane.manemessenger",
   "build": {
     "frontendDist": "../dist",
@@ -27,7 +27,7 @@
         "enable": true,
         "scope": ["$LOCALDATA/ManeMessenger/files/**"]
       },
-      "csp": "default-src 'self'; img-src 'self' data: http://asset.localhost http://localhost:8081 https://mane-messanger.duckdns.org https://mane-messanger.duckdns.org:9443 https://tile.openstreetmap.org https://*.tile.openstreetmap.org; media-src 'self' http://asset.localhost http://localhost:8081 https://mane-messanger.duckdns.org https://mane-messanger.duckdns.org:9443; style-src 'self' 'unsafe-inline'; connect-src 'none'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'none'"
+      "csp": "default-src 'self'; img-src 'self' data: http://asset.localhost http://localhost:8081 https://mane-messanger.duckdns.org https://mane-messanger.duckdns.org:9443 https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://*.basemaps.cartocdn.com https://basemaps.cartocdn.com; media-src 'self' http://asset.localhost http://localhost:8081 https://mane-messanger.duckdns.org https://mane-messanger.duckdns.org:9443; style-src 'self' 'unsafe-inline'; connect-src 'none'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'none'"
     }
   },
   "bundle": {
@@ -46,6 +46,11 @@
     }
   },
   "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["mane"]
+      }
+    },
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDIxN0EzNjM2NUFGMEVDNzgKUldSNDdQQmFOalo2SWVwM29jbC9kbHhVRWI4b1p5VWY5OWxXclZqZHJQL3VpVEZxVUUyWFQzT0gK",
       "endpoints": [

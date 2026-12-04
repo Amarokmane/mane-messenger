@@ -713,6 +713,61 @@ pub async fn group_rename(
         .await
 }
 
+/// `PUT /api/v1/conversations/{id}/avatar`: base64 из UI → сырые байты.
+#[tauri::command]
+pub async fn group_avatar_set(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    base64: String,
+    content_type: String,
+) -> Result<Conversation, AppError> {
+    use base64::Engine as _;
+
+    if !matches!(
+        content_type.as_str(),
+        "image/png" | "image/jpeg" | "image/webp"
+    ) {
+        return Err(AppError::validation(
+            "Content-Type: image/png, image/jpeg или image/webp",
+        ));
+    }
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(base64.as_bytes())
+        .map_err(|err| AppError::validation(format!("Некорректный base64: {err}")))?;
+
+    if bytes.len() > MAX_AVATAR_BYTES {
+        return Err(AppError::new("payload_too_large", "Аватар больше 2 МиБ"));
+    }
+
+    let client = state.client();
+    let conversation = state
+        .http()
+        .group_avatar_set(&client, &conversation_id, bytes, &content_type)
+        .await?;
+
+    if let Ok(cache) = state.cache()
+        && let Err(err) = cache.upsert_conversation(&conversation)
+    {
+        log::warn!("cache group avatar: {}", err.error.message);
+    }
+
+    Ok(conversation)
+}
+
+/// `DELETE /api/v1/conversations/{id}/avatar`: только owner/admin.
+#[tauri::command]
+pub async fn group_avatar_remove(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<(), AppError> {
+    let client = state.client();
+    state
+        .http()
+        .group_avatar_remove(&client, &conversation_id)
+        .await
+}
+
 /// Страница сообщений: сеть + write-through в кэш, офлайн — из кэша.
 #[tauri::command]
 pub async fn messages_page(
@@ -960,10 +1015,7 @@ pub async fn poll_vote(
     options: Vec<i64>,
 ) -> Result<crate::model::PollState, AppError> {
     let client = state.client();
-    state
-        .http()
-        .poll_vote(&client, &message_id, &options)
-        .await
+    state.http().poll_vote(&client, &message_id, &options).await
 }
 
 /// Отметка прочтения: локально сразу, на сервер — `POST …/read`.
@@ -1087,12 +1139,29 @@ pub async fn invite_create(state: State<'_, AppState>) -> Result<CreatedInvite, 
 
 /// Публичная карточка приглашения по коду (M8).
 #[tauri::command]
-pub async fn invite_info(
-    state: State<'_, AppState>,
-    code: String,
-) -> Result<InviteInfo, AppError> {
+pub async fn invite_info(state: State<'_, AppState>, code: String) -> Result<InviteInfo, AppError> {
     let client = state.client();
     state.http().invite_info(&client, &code).await
+}
+
+/// Принимает приглашение существующим пользователем (M15).
+#[tauri::command]
+pub async fn invite_accept(state: State<'_, AppState>, code: String) -> Result<String, AppError> {
+    let client = state.client();
+    state.http().invite_accept(&client, &code).await
+}
+
+/// Создаёт многоразовую ссылку в группу (M15).
+#[tauri::command]
+pub async fn group_invite_create(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<CreatedInvite, AppError> {
+    let client = state.client();
+    state
+        .http()
+        .group_invite_create(&client, &conversation_id)
+        .await
 }
 
 /// Запускает WebSocket-поток.

@@ -10,6 +10,7 @@
     "notification:default",
     "process:default",
     "updater:default",
-    "autostart:default"
+    "autostart:default",
+    "deep-link:default"
   ]
 }

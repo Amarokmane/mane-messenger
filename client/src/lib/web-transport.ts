@@ -41,6 +41,7 @@ import type {
   AuthConfig,
   AuthSession,
   CreatedInvite,
+  InviteConversation,
   InviteInfo,
   ObjectKind,
   ObjectPayload,
@@ -73,11 +74,20 @@ interface ServerConversation {
   kind?: string;
   peer?: ServerPeer | null;
   title?: string | null;
+  avatar_url?: string | null;
   role?: string;
   members_count?: number;
   last_message?: MessageDto | null;
   unread?: number;
   updated_at: number;
+}
+
+/** Публичная карточка группы в `GET /invites/{code}`: сервер отдаёт snake_case. */
+interface ServerInviteConversation {
+  id: string;
+  title?: string | null;
+  members_count?: number;
+  avatar_url?: string | null;
 }
 
 interface ServerAuditEntry {
@@ -185,11 +195,21 @@ function toConversationDto(raw: ServerConversation): ConversationDto {
     kind,
     peer: raw.peer ? toUserDto(raw.peer) : null,
     title: raw.title ?? null,
+    avatar_url: raw.avatar_url ?? null,
     role,
     members_count: raw.members_count ?? (kind === 'direct' ? 2 : 0),
     last_message: raw.last_message ?? null,
     unread: raw.unread ?? 0,
     updated_at: raw.updated_at,
+  };
+}
+
+function toInviteConversation(raw: ServerInviteConversation): InviteConversation {
+  return {
+    id: raw.id,
+    title: raw.title ?? null,
+    membersCount: raw.members_count ?? 0,
+    avatarUrl: raw.avatar_url ?? null,
   };
 }
 
@@ -588,6 +608,43 @@ export class WebTransport implements Transport {
     );
   }
 
+  async uploadGroupAvatar(
+    conversationId: string,
+    bytes: Uint8Array,
+    contentType: string,
+  ): Promise<ConversationDto> {
+    const response = await fetchWithTimeout(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/avatar`,
+      {
+        method: 'PUT',
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'mm',
+          'Content-Type': contentType,
+        },
+        body: bytes as unknown as BodyInit,
+      },
+      FILE_TIMEOUT_MS,
+    );
+
+    if (!response.ok) {
+      throw toIpcError(response.status, await safeText(response));
+    }
+
+    const raw = JSON.parse(await safeText(response)) as {
+      conversation?: ServerConversation;
+    };
+    if (!raw.conversation) throw toIpcError(500, 'Некорректный ответ сервера');
+    return toConversationDto(raw.conversation);
+  }
+
+  async deleteGroupAvatar(conversationId: string): Promise<void> {
+    await this.request<void>(
+      'DELETE',
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/avatar`,
+    );
+  }
+
   async pageMessages(
     conversationId: string,
     options: PageOptions = {},
@@ -919,8 +976,35 @@ export class WebTransport implements Transport {
     return unwrap<CreatedInvite>(raw, 'invite');
   }
 
-  inviteInfo(code: string): Promise<InviteInfo> {
-    return this.request<InviteInfo>('GET', `/api/v1/invites/${encodeURIComponent(code.trim())}`);
+  async inviteInfo(code: string): Promise<InviteInfo> {
+    const raw = await this.request<
+      Omit<InviteInfo, 'conversation'> & { conversation?: ServerInviteConversation | null }
+    >('GET', `/api/v1/invites/${encodeURIComponent(code.trim())}`);
+
+    return {
+      ...raw,
+      conversation: raw.conversation ? toInviteConversation(raw.conversation) : null,
+    };
+  }
+
+  async acceptInvite(code: string): Promise<string> {
+    const raw = await this.request<string | { conversation_id?: string }>(
+      'POST',
+      `/api/v1/invites/${encodeURIComponent(code.trim())}/accept`,
+    );
+    const conversationId = typeof raw === 'string' ? raw : raw.conversation_id;
+    if (!conversationId) {
+      throw new IpcError('internal', 'Сервер не вернул беседу приглашения');
+    }
+    return conversationId;
+  }
+
+  async createGroupInvite(conversationId: string): Promise<CreatedInvite> {
+    const raw = await this.request<CreatedInvite | { invite: CreatedInvite }>(
+      'POST',
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/invites`,
+    );
+    return unwrap<CreatedInvite>(raw, 'invite');
   }
 
   private async resolveUsername(query: string): Promise<UserDto> {
