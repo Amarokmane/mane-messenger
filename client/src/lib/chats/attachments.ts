@@ -1,6 +1,6 @@
 import type { MessageDto } from '../api-types';
 import { transport } from '../transport';
-import type { Attachment, AttachmentKind, Message } from '../types';
+import type { Attachment, AttachmentKind, Message, ObjectKind, ObjectPayload } from '../types';
 
 /**
  * SPEC-FILES §6: лимиты проверяются до загрузки, чтобы не гонять 50 МБ зря.
@@ -326,6 +326,8 @@ export async function sendWithAttachments(
   replyToId: string | null = null,
   forwardIds: string[] = [],
   clientId?: string,
+  kind?: ObjectKind | null,
+  payload?: ObjectPayload | null,
 ): Promise<MessageDto[]> {
   // Вызываем метод на самом транспорте: WebTransport использует `this.request`,
   // при отрыве метода от объекта `this` становится undefined.
@@ -336,6 +338,8 @@ export async function sendWithAttachments(
     replyToId,
     forwardIds,
     clientId,
+    kind ?? undefined,
+    payload ?? null,
   );
   return sentList(raw);
 }

@@ -1,12 +1,14 @@
 <script lang="ts">
   import { onDestroy, tick } from 'svelte';
   import Icon from '../Icon.svelte';
+  import { chats } from '../chats.svelte';
   import { drafts as draftStore, type DraftAttachment } from '../drafts.svelte';
-  import type { Attachment } from '../types';
+  import type { Attachment, ObjectKind, ObjectPayload } from '../types';
   import AttachmentGlyph from './AttachmentGlyph.svelte';
   import AttachmentProgress from './AttachmentProgress.svelte';
   import EmojiPicker from './EmojiPicker.svelte';
   import GifPicker from './GifPicker.svelte';
+  import ObjectDialog, { type ContactChoice } from './ObjectDialog.svelte';
   import { formatSize, uploadFile, validateFile } from './attachments';
   import { replyText, type ReplyView } from './message-meta';
 
@@ -25,6 +27,7 @@
     onSend: (
       text: string,
       attachments: Attachment[],
+      object?: { kind: ObjectKind; payload: ObjectPayload },
     ) => void | boolean | Promise<void | boolean>;
     onTyping?: () => void;
     focusSignal?: number;
@@ -64,6 +67,28 @@
   let emojiButton = $state<HTMLButtonElement | null>(null);
   let pickerPop = $state<HTMLDivElement | null>(null);
   let pickerPos = $state({ left: 8, bottom: 80, width: 360, height: 440 });
+
+  /** Меню «+»: вложения и объекты M9. */
+  let plusOpen = $state(false);
+  let objectKind = $state<ObjectKind | null>(null);
+
+  /** Известные собеседники для карточки контакта. */
+  const contactChoices = $derived.by<ContactChoice[]>(() => {
+    const seen = new Set<string>();
+    const list: ContactChoice[] = [];
+    for (const conversation of chats.conversations) {
+      if (conversation.kind !== 'direct' || !conversation.peerId) continue;
+      if (seen.has(conversation.peerId)) continue;
+      seen.add(conversation.peerId);
+      list.push({
+        id: conversation.peerId,
+        name: conversation.name,
+        username: conversation.username,
+        avatarUrl: conversation.avatarUrl,
+      });
+    }
+    return list.sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+  });
 
   let keySeq = 0;
   const pumping = new WeakSet<DraftAttachment[]>();
@@ -324,6 +349,26 @@
     field?.focus();
   }
 
+  function pickObject(kind: ObjectKind): void {
+    plusOpen = false;
+    objectKind = kind;
+  }
+
+  /** Объект уходит отдельным сообщением; текст черновика остаётся. */
+  async function submitObject(kind: ObjectKind, payload: ObjectPayload): Promise<void> {
+    let ok = true;
+    try {
+      const result = await onSend('', [], { kind, payload });
+      ok = result !== false;
+    } catch {
+      ok = false;
+    }
+    if (ok) {
+      objectKind = null;
+      field?.focus();
+    }
+  }
+
   async function submit(): Promise<void> {
     if (!canSend || sending) return;
 
@@ -571,24 +616,48 @@
       onchange={selectFiles}
       aria-label="Выбрать файл"
     />
-    <button
-      type="button"
-      class="icon-button attach"
-      title="Фото и видео"
-      aria-label="Прикрепить фото или видео"
-      onclick={() => mediaPicker?.click()}
-    >
-      <AttachmentGlyph name="image" size={18} />
-    </button>
-    <button
-      type="button"
-      class="icon-button attach"
-      title="Файл"
-      aria-label="Прикрепить файл"
-      onclick={() => filePicker?.click()}
-    >
-      <AttachmentGlyph name="paperclip" size={18} />
-    </button>
+    <div class="plus">
+      <button
+        type="button"
+        class="icon-button attach"
+        class:active={plusOpen}
+        title="Прикрепить"
+        aria-label="Прикрепить"
+        aria-haspopup="menu"
+        aria-expanded={plusOpen}
+        onclick={() => (plusOpen = !plusOpen)}
+      >
+        <Icon name="plus" size={18} />
+      </button>
+      {#if plusOpen}
+        <div class="plus-menu" role="menu">
+          <button type="button" role="menuitem" onclick={() => { plusOpen = false; mediaPicker?.click(); }}>
+            <AttachmentGlyph name="image" size={16} />
+            <span>Фото и видео</span>
+          </button>
+          <button type="button" role="menuitem" onclick={() => { plusOpen = false; filePicker?.click(); }}>
+            <AttachmentGlyph name="paperclip" size={16} />
+            <span>Файл</span>
+          </button>
+          <button type="button" role="menuitem" onclick={() => pickObject('event')}>
+            <span class="menu-glyph" aria-hidden="true">▤</span>
+            <span>Событие</span>
+          </button>
+          <button type="button" role="menuitem" onclick={() => pickObject('geo')}>
+            <span class="menu-glyph" aria-hidden="true">◉</span>
+            <span>Место</span>
+          </button>
+          <button type="button" role="menuitem" onclick={() => pickObject('poll')}>
+            <span class="menu-glyph" aria-hidden="true">▥</span>
+            <span>Опрос</span>
+          </button>
+          <button type="button" role="menuitem" onclick={() => pickObject('contact')}>
+            <span class="menu-glyph" aria-hidden="true">☺</span>
+            <span>Контакт</span>
+          </button>
+        </div>
+      {/if}
+    </div>
     <button
       bind:this={emojiButton}
       type="button"
@@ -683,6 +752,15 @@
         {/if}
       </div>
     </div>
+  {/if}
+
+  {#if objectKind}
+    <ObjectDialog
+      kind={objectKind}
+      contacts={contactChoices}
+      onsubmit={submitObject}
+      onclose={() => (objectKind = null)}
+    />
   {/if}
 
   <p class="hint">Enter — отправить, Shift+Enter — новая строка</p>
@@ -1045,6 +1123,58 @@
   .icon-button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
+  }
+
+  .plus {
+    position: relative;
+    flex: none;
+  }
+
+  .plus .icon-button.active {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent);
+  }
+
+  .plus-menu {
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: 0;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    min-width: 178px;
+    padding: 5px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+    box-shadow: var(--shadow-menu);
+  }
+
+  .plus-menu button {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 9px;
+    border: none;
+    border-radius: 8px;
+    background: none;
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .plus-menu button:hover {
+    background: color-mix(in srgb, var(--text) 6%, transparent);
+  }
+
+  .menu-glyph {
+    display: inline-flex;
+    justify-content: center;
+    width: 16px;
+    color: var(--muted);
+    font-size: 14px;
   }
 
   .input {

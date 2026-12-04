@@ -7,7 +7,7 @@
   import { layout } from '../layout.svelte';
   import type { DeleteScope } from '../transport';
   import { dayKey, formatDay, formatLastSeen, formatMonthYear } from '../time';
-  import type { Attachment, Message } from '../types';
+  import type { Attachment, Message, ObjectKind, ObjectPayload } from '../types';
   import Composer from './Composer.svelte';
   import ForwardDialog from './ForwardDialog.svelte';
   import GroupMembers from './GroupMembers.svelte';
@@ -269,6 +269,7 @@
   async function sendMessage(
     text: string,
     attachments: Attachment[],
+    object?: { kind: ObjectKind; payload: ObjectPayload },
   ): Promise<boolean> {
     const conversation = chats.active;
     if (!conversation) return false;
@@ -279,7 +280,7 @@
         .map((message) => message.id),
     );
 
-    await chats.send(text, attachments);
+    await chats.send(text, attachments, object);
 
     return !conversation.messages.some(
       (message) => message.status === 'failed' && !failedBefore.has(message.id),

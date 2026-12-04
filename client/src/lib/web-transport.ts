@@ -42,6 +42,9 @@ import type {
   AuthSession,
   CreatedInvite,
   InviteInfo,
+  ObjectKind,
+  ObjectPayload,
+  PollState,
   SettingsView,
   User,
 } from './types';
@@ -614,10 +617,13 @@ export class WebTransport implements Transport {
     replyToId?: string | null,
     forwardIds: string[] = [],
     clientId?: string,
+    objectKind?: ObjectKind,
+    payload?: ObjectPayload | null,
   ): Promise<MessageDto[]> {
-    const kind = attachmentKind(
-      attachmentIds.map((id) => this.attachmentMimes.get(id)),
-    );
+    // Объект M9: `kind` задаёт вызывающий, payload уходит отдельным полем.
+    const kind =
+      objectKind ??
+      attachmentKind(attachmentIds.map((id) => this.attachmentMimes.get(id)));
     const raw = await this.request<MessageDto | { message?: MessageDto; messages?: MessageDto[] }>(
       'POST',
       `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
@@ -626,6 +632,7 @@ export class WebTransport implements Transport {
           client_id: clientId ?? newClientId(),
           body,
           kind,
+          payload: objectKind ? (payload ?? null) : undefined,
           attachment_ids: attachmentIds,
           reply_to_id: replyToId ?? null,
           forward_ids: forwardIds,
@@ -633,6 +640,15 @@ export class WebTransport implements Transport {
       },
     );
     return unwrapMessages(raw);
+  }
+
+  async votePoll(messageId: string, options: number[]): Promise<PollState> {
+    const raw = await this.request<{ poll: PollState }>(
+      'POST',
+      `/api/v1/messages/${encodeURIComponent(messageId)}/vote`,
+      { body: { options } },
+    );
+    return raw.poll;
   }
 
   async markRead(conversationId: string, upTo: string): Promise<void> {

@@ -26,7 +26,11 @@ import type {
   Conversation,
   GroupMember,
   Message,
+  MessageKind,
   MessageStatus,
+  ObjectKind,
+  ObjectPayload,
+  PollState,
   User,
   UserFolder,
 } from './types';
@@ -118,16 +122,53 @@ function timestampOf(message: MessageDto): number {
   return Number.isFinite(value) && value > 0 ? value : Date.now();
 }
 
+function kindOfMessage(kind: string | undefined): MessageKind {
+  switch (kind) {
+    case 'system':
+      return 'system';
+    case 'event':
+    case 'geo':
+    case 'poll':
+    case 'contact':
+    case 'image':
+    case 'video':
+    case 'file':
+      return kind;
+    case 'text':
+    case undefined:
+    case '':
+      return 'text';
+    default:
+      return 'other';
+  }
+}
+
+/** Payload приходит как произвольный JSON: показываем только объектам M9. */
+function objectPayloadOf(
+  kind: MessageKind,
+  payload: unknown,
+): ObjectPayload | null {
+  if (kind !== 'event' && kind !== 'geo' && kind !== 'poll' && kind !== 'contact') {
+    return null;
+  }
+  if (!payload || typeof payload !== 'object') return null;
+  return payload as ObjectPayload;
+}
+
 function toMessage(message: MessageDto, myId: string): Message {
   const deleted = message.deleted === true || message.deleted_at != null;
   const attachments = deleted ? [] : attachmentsOf(message);
+  const kind = kindOfMessage(message.kind);
 
   return {
     id: message.id,
     text: deleted ? '' : (message.body ?? ''),
     sentAt: timestampOf(message),
     own: message.sender_id === myId,
-    kind: message.kind === 'system' ? 'system' : message.kind === 'text' ? 'text' : 'other',
+    kind,
+    payload: deleted ? null : objectPayloadOf(kind, message.payload),
+    poll: deleted ? null : (message.poll ?? null),
+    excerpt: message.excerpt,
     sender: message.sender
       ? {
           id: message.sender.id,
@@ -182,7 +223,18 @@ function attachmentPreview(attachments: Attachment[]): string {
 function previewOf(message: MessageDto, group = false, myId = ''): string {
   if (message.deleted === true || message.deleted_at != null) return DELETED_PREVIEW;
 
-  const body = message.body ?? '';
+  // Неизвестный тип не должен показывать сырой JSON в списке и уведомлении.
+  if (
+    message.kind &&
+    !['text', 'system', 'image', 'video', 'file', 'event', 'geo', 'poll', 'contact'].includes(
+      message.kind,
+    )
+  ) {
+    return 'Неподдерживаемое сообщение';
+  }
+
+  // Сервер уже отдаёт готовую выдержку для объектов: «Событие: …» и т.п.
+  const body = (message.body ?? '').trim() ? (message.body as string) : (message.excerpt ?? '');
   const text = body || attachmentPreview(attachmentsOf(message));
 
   if (!group || message.kind === 'system' || !text) return text;
@@ -192,14 +244,38 @@ function previewOf(message: MessageDto, group = false, myId = ''): string {
   return author ? `${author}: ${text}` : text;
 }
 
+/** Выдержка объекта для превью, пока сервер не пришёл (pending). */
+export function objectPreview(
+  kind: ObjectKind,
+  payload: ObjectPayload | null | undefined,
+): string {
+  if (!payload) return 'Неподдерживаемое сообщение';
+  switch (kind) {
+    case 'event':
+      return `Событие: ${'title' in payload ? payload.title : ''}`;
+    case 'geo': {
+      if (!('lat' in payload)) return 'Геоточка';
+      const label = payload.label?.trim();
+      return `Геоточка: ${label || `${payload.lat}, ${payload.lon}`}`;
+    }
+    case 'poll':
+      return `Опрос: ${'question' in payload ? payload.question : ''}`;
+    case 'contact':
+      return 'Контакт';
+    default:
+      return 'Неподдерживаемое сообщение';
+  }
+}
+
 function messagePreview(message: Message, group = false): string {
   if (message.deleted) return DELETED_PREVIEW;
-  const text = message.text || attachmentPreview(albumOf(message));
-  if (!group || message.kind === 'system' || !text) return text;
-  if (message.own) return `Вы: ${text}`;
-
-  const author = message.sender?.displayName?.trim();
-  return author ? `${author}: ${text}` : text;
+  if (message.kind === 'other') return 'Неподдерживаемое сообщение';
+  if (message.kind === 'event' || message.kind === 'geo' || message.kind === 'poll' || message.kind === 'contact') {
+    return message.excerpt || objectPreview(message.kind, message.payload) || 'Объект';
+  }
+  const text = message.text || (message.excerpt ?? '');
+  if (text) return text;
+  return attachmentPreview(message.attachments ?? []);
 }
 
 /** Превью для конкретной беседы: в группе добавляется автор. */
@@ -348,7 +424,14 @@ class ChatsStore {
   /** Данные неудачной отправки для повторной попытки с тем же `client_id`. */
   private pendingSends = new Map<
     string,
-    { conversationId: string; body: string; attachmentIds: string[]; replyId: string | null }
+    {
+      conversationId: string;
+      body: string;
+      attachmentIds: string[];
+      replyId: string | null;
+      kind: ObjectKind | null;
+      payload: ObjectPayload | null;
+    }
   >();
   private lastState: ConnectionState = 'disconnected';
 
@@ -806,22 +889,30 @@ class ChatsStore {
 
   /**
    * Отправка: текст — подпись, может быть пустым, если есть вложения.
-   * Загрузка к этому моменту завершена, передаются только `attachment_id`.
+   * Объект M9 передаётся третьим аргументом и заменяет текст сообщения.
    */
-  async send(text: string, attachments: Attachment[] = []): Promise<void> {
+  async send(
+    text: string,
+    attachments: Attachment[] = [],
+    object?: { kind: ObjectKind; payload: ObjectPayload } | null,
+  ): Promise<void> {
     const conversation = this.active;
     const body = text.trim();
     const files = attachments.filter(Boolean);
-    if (!conversation || (!body && files.length === 0)) return;
+    if (!conversation || (!body && files.length === 0 && !object)) return;
 
-    const preview = body || attachmentPreview(files);
+    const preview = object
+      ? objectPreview(object.kind, object.payload)
+      : body || attachmentPreview(files);
 
     this.pendingSeq += 1;
     const pending: Message = {
       id: `pending-${this.pendingSeq}`,
-      text: body,
+      text: object ? '' : body,
       sentAt: Date.now(),
       own: true,
+      kind: object?.kind ?? 'text',
+      payload: object?.payload ?? null,
       status: 'sending',
       clientId: newClientId(),
       attachment: files[0] ?? null,
@@ -842,9 +933,11 @@ class ChatsStore {
 
     const payload = {
       conversationId: conversation.id,
-      body,
+      body: object ? '' : body,
       attachmentIds: files.map((item) => item.id),
       replyId,
+      kind: object?.kind ?? null,
+      payload: object?.payload ?? null,
     };
     this.pendingSends.set(pending.id, payload);
 
@@ -864,6 +957,8 @@ class ChatsStore {
       body: message.text,
       attachmentIds: albumOf(message).map((item) => item.id),
       replyId: null,
+      kind: null,
+      payload: null,
     };
 
     if (!message.clientId) message.clientId = newClientId();
@@ -899,6 +994,8 @@ class ChatsStore {
       body: string;
       attachmentIds: string[];
       replyId: string | null;
+      kind: ObjectKind | null;
+      payload: ObjectPayload | null;
     },
   ): Promise<void> {
     try {
@@ -909,6 +1006,8 @@ class ChatsStore {
         payload.replyId,
         [],
         pending.clientId,
+        payload.kind,
+        payload.payload,
       );
       conversation.messages = conversation.messages.filter(
         (message) => message.id !== pending.id,
@@ -962,6 +1061,70 @@ class ChatsStore {
     }
 
     for (const dto of sent) this.upsert(target, toSent(dto, this.myId()));
+  }
+
+  /** Голос по опросу: ответ сервера сразу применяется к сообщению. */
+  async votePoll(messageId: string, options: number[]): Promise<void> {
+    const poll = await transport.votePoll(messageId, options);
+    this.applyPoll(messageId, poll);
+  }
+
+  /** Общий путь для ответа на голос и WS `message.poll`. */
+  private applyPoll(messageId: string, poll: PollState): void {
+    for (const conversation of this.conversations) {
+      const message = conversation.messages.find((item) => item.id === messageId);
+      if (message) {
+        message.poll = poll;
+        return;
+      }
+    }
+  }
+
+  /** Известный профиль по id: контакт в карточке и имя в ответе. */
+  userById(
+    id: string,
+  ): { id: string; name: string; username: string | null; avatarUrl: string | null } | null {
+    if (!id) return null;
+    const me = auth.user;
+    if (me?.id === id) {
+      return {
+        id,
+        name: me.display_name || me.username || 'Вы',
+        username: me.username ?? null,
+        avatarUrl: me.avatar_url ?? null,
+      };
+    }
+
+    for (const conversation of this.conversations) {
+      if (conversation.peerId === id) {
+        return {
+          id,
+          name: conversation.name,
+          username: conversation.username,
+          avatarUrl: conversation.avatarUrl,
+        };
+      }
+      for (const message of conversation.messages) {
+        if (message.sender?.id === id) {
+          return {
+            id,
+            name: message.sender.displayName,
+            username: message.sender.username,
+            avatarUrl: message.sender.avatarUrl,
+          };
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /** Открыть (или создать) direct-беседу по id пользователя. */
+  async openWithId(userId: string): Promise<void> {
+    const dto = await transport.openConversation(userId);
+    this.mergeOne(dto);
+    this.select(dto.id);
+    await this.open(dto.id);
   }
 
   /** Открыть (или создать) чат с найденным пользователем. */
@@ -1139,6 +1302,9 @@ class ChatsStore {
         break;
       case 'message.failed':
         this.onFailed(event.conversation_id, event.id, event.reason);
+        break;
+      case 'message.poll':
+        this.applyPoll(event.id, event.poll);
         break;
       case 'conversation.updated':
         void this.onConversationUpdated(event.id);

@@ -23,6 +23,61 @@ export type IconName =
 
 export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
 
+/** `messages.kind` из контракта §6: текст, вложение, системное или объект M9. */
+export type MessageKind =
+  | 'text'
+  | 'image'
+  | 'video'
+  | 'file'
+  | 'system'
+  | 'event'
+  | 'geo'
+  | 'poll'
+  | 'contact'
+  | 'other';
+
+/** Объекты M9, которые клиент умеет отправлять. */
+export type ObjectKind = 'event' | 'geo' | 'poll' | 'contact';
+
+/** `event` payload (контракт §5 «Сообщения-объекты»). */
+export interface EventPayload {
+  title: string;
+  /** Unix-время начала, мс. */
+  starts_at: number;
+  ends_at: number | null;
+  location: string | null;
+  note: string | null;
+}
+
+/** `geo` payload. */
+export interface GeoPayload {
+  lat: number;
+  lon: number;
+  label: string | null;
+}
+
+/** `poll` payload. */
+export interface PollPayload {
+  question: string;
+  options: string[];
+  multiple: boolean;
+}
+
+/** `contact` payload: только id, имя берётся из известных профилей. */
+export interface ContactPayload {
+  user_id: string;
+}
+
+export type ObjectPayload = EventPayload | GeoPayload | PollPayload | ContactPayload;
+
+/** Агрегат голосов (`poll` в DTO сообщения и WS `message.poll`). */
+export interface PollState {
+  votes: number[];
+  total: number;
+  /** Индексы, выбранные текущим пользователем; пусто — ещё не голосовал. */
+  my_vote: number[];
+}
+
 /** SPEC-FILES §5: `messages.kind` для сообщения с вложением. */
 export type AttachmentKind = 'image' | 'video' | 'file';
 
@@ -116,8 +171,14 @@ export interface Message {
   /** Unix-время отправки, мс. */
   sentAt: number;
   own: boolean;
-  /** `system` — служебная строка группы; у direct практически всегда `text`. */
-  kind?: 'text' | 'system' | 'other';
+  /** `system` — служебная строка группы; старые сообщения без `kind` — текст. */
+  kind?: MessageKind;
+  /** JSON-payload объекта M9; null у текста и вложений. */
+  payload?: ObjectPayload | null;
+  /** Агрегат голосов у опроса; обновляется по WS `message.poll`. */
+  poll?: PollState | null;
+  /** Серверная выдержка для списка чатов и уведомлений. */
+  excerpt?: string;
   /** Публичный профиль автора у чужих сообщений; у direct может отсутствовать. */
   sender?: MessageSender | null;
   status?: MessageStatus;

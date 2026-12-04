@@ -792,14 +792,47 @@ pub async fn message_send(
     reply_to_id: Option<String>,
     forward_ids: Vec<String>,
     client_id: Option<String>,
+    kind: Option<String>,
+    payload: Option<serde_json::Value>,
 ) -> Result<Vec<Message>, AppError> {
-    if text.trim().is_empty() && attachment_ids.is_empty() && forward_ids.is_empty() {
+    let object_kind = match kind.as_deref() {
+        Some("event" | "geo" | "poll" | "contact") => kind.clone(),
+        _ => None,
+    };
+
+    if object_kind.is_some() && payload.is_none() {
+        return Err(AppError::validation("Не хватает данных объекта"));
+    }
+    if object_kind.is_none() && payload.is_some() {
+        return Err(AppError::validation("Payload допустим только у объекта"));
+    }
+    if object_kind.is_none()
+        && text.trim().is_empty()
+        && attachment_ids.is_empty()
+        && forward_ids.is_empty()
+    {
         return Err(AppError::validation("Введите сообщение"));
     }
-
     if text.len() > 4096 {
         return Err(AppError::validation("Сообщение длиннее 4096 байт"));
     }
+
+    // Объект не несёт текст: `body` пустой, payload уходит отдельным JSON.
+    let kind = object_kind.clone().unwrap_or_else(|| "text".to_string());
+    let body = if object_kind.is_some() {
+        String::new()
+    } else {
+        text
+    };
+    let payload_json = payload
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| AppError::validation("Некорректный payload"))?;
+    let message_kind = crate::model::MessageKind::parse(&kind);
+    let parsed_payload: Option<crate::model::ObjectPayload> = payload_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok());
 
     let cache = state.cache()?;
     let client = state.client();
@@ -815,10 +848,12 @@ pub async fn message_send(
         &conversation_id,
         &client_id,
         &me,
-        &text,
+        &body,
         &attachment_ids,
         reply_to_id.as_deref(),
         &forward_ids,
+        &kind,
+        payload_json.as_deref(),
         now,
     )?;
     emit_outbox(&app, &client_id, "sending", None, None);
@@ -829,10 +864,12 @@ pub async fn message_send(
             &client,
             &conversation_id,
             &client_id,
-            &text,
+            &body,
             &attachment_ids,
             reply_to_id.as_deref(),
             &forward_ids,
+            &kind,
+            payload.as_ref(),
         )
         .await
     {
@@ -860,8 +897,8 @@ pub async fn message_send(
                     id: client_id.clone(),
                     conversation_id,
                     sender_id: me,
-                    kind: crate::model::MessageKind::Text,
-                    body: text,
+                    kind: message_kind,
+                    body: body.clone(),
                     client_id,
                     status: MessageStatus::Failed,
                     sent_at: now,
@@ -876,6 +913,8 @@ pub async fn message_send(
                     forward_batch_id: None,
                     sender: None,
                     deleted: false,
+                    payload: parsed_payload.clone(),
+                    poll: None,
                 }]);
             }
 
@@ -883,8 +922,8 @@ pub async fn message_send(
                 id: client_id.clone(),
                 conversation_id,
                 sender_id: me,
-                kind: crate::model::MessageKind::Text,
-                body: text,
+                kind: message_kind,
+                body,
                 client_id,
                 status: MessageStatus::Sending,
                 sent_at: now,
@@ -899,6 +938,8 @@ pub async fn message_send(
                 forward_batch_id: None,
                 sender: None,
                 deleted: false,
+                payload: parsed_payload,
+                poll: None,
             }])
         }
         Err(err) => {
@@ -909,6 +950,20 @@ pub async fn message_send(
             Err(err)
         }
     }
+}
+
+/// `POST /api/v1/messages/{id}/vote`: голос за один или несколько вариантов.
+#[tauri::command]
+pub async fn poll_vote(
+    state: State<'_, AppState>,
+    message_id: String,
+    options: Vec<i64>,
+) -> Result<crate::model::PollState, AppError> {
+    let client = state.client();
+    state
+        .http()
+        .poll_vote(&client, &message_id, &options)
+        .await
 }
 
 /// Отметка прочтения: локально сразу, на сервер — `POST …/read`.

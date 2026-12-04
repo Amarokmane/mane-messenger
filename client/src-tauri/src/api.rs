@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::auth::AppError;
 use crate::model::{
     Attachment, ContactCode, Conversation, CreatedInvite, GroupMember, InviteInfo, Items, Message,
-    MessagePage, PublicUserEnvelope, Session, UserPublic,
+    MessagePage, PollState, PublicUserEnvelope, Session, UserPublic,
 };
 
 /// Таймаут одного запроса: UI не должен ждать дольше.
@@ -486,6 +486,8 @@ impl Http {
         attachment_ids: &[String],
         reply_to_id: Option<&str>,
         forward_ids: &[String],
+        kind: &str,
+        payload: Option<&Value>,
     ) -> Result<Vec<Message>, AppError> {
         let path = format!(
             "/api/v1/conversations/{}/messages",
@@ -494,13 +496,34 @@ impl Http {
         let body = json!({
             "client_id": client_id,
             "body": text,
-            "kind": "text",
+            "kind": kind,
+            "payload": payload,
             "attachment_ids": attachment_ids,
             "reply_to_id": reply_to_id,
             "forward_ids": forward_ids,
         });
         let envelope: MessageEnvelope = self.post_json(client, &path, Some(body)).await?;
         envelope.into_messages()
+    }
+
+    /// `POST /api/v1/messages/{id}/vote`: голос за индексы вариантов.
+    pub async fn poll_vote(
+        &self,
+        client: &Client,
+        message_id: &str,
+        options: &[i64],
+    ) -> Result<PollState, AppError> {
+        let path = format!(
+            "/api/v1/messages/{}/vote",
+            encode_segment(message_id)
+        );
+        let body = json!({ "options": options });
+        #[derive(Deserialize)]
+        struct VoteResponse {
+            poll: PollState,
+        }
+        let response: VoteResponse = self.post_json(client, &path, Some(body)).await?;
+        Ok(response.poll)
     }
 
     pub async fn conversation_read(

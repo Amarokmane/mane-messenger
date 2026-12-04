@@ -1,5 +1,7 @@
 /** Форматы объектов и кадров — контракт §6, §7. Имена полей совпадают с JSON. */
 
+import type { ObjectPayload, PollState } from './types';
+
 export type ConnectionState =
   | 'disconnected'
   | 'connecting'
@@ -107,6 +109,12 @@ export interface MessageDto {
   deleted?: boolean;
   deleted_at?: number | null;
   deleted_by?: string | null;
+  /** M9: JSON-payload объекта (`event|geo|poll|contact`); null у текста. */
+  payload?: ObjectPayload | null;
+  /** M9: агрегат голосов у опроса. */
+  poll?: PollState | null;
+  /** Серверная выдержка: «Событие: …», «Опрос: …» и т.п. */
+  excerpt?: string;
   /** Контракт §6: вложение рядом с текстом; null — обычное сообщение. */
   attachment?: AttachmentDto | null;
   /** Все вложения сообщения; пусто у обычного текста. */
@@ -233,6 +241,7 @@ export type StreamEvent =
   | { t: 'message.delivered'; conversation_id: string; ids: string[] }
   | { t: 'message.read'; conversation_id: string; up_to: string }
   | { t: 'message.failed'; conversation_id: string; id: string; reason: string }
+  | { t: 'message.poll'; id: string; poll: PollState }
   | { t: 'conversation.updated'; id: string }
   | { t: 'presence'; user_id: string; online: boolean }
   | { t: 'typing'; conversation_id: string; user_id: string }

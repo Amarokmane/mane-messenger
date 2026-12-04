@@ -633,6 +633,12 @@ async fn flush_outbox(ctx: &Ctx<'_>) {
                 &entry.attachment_ids,
                 entry.reply_to_id.as_deref(),
                 &entry.forward_ids,
+                &entry.kind,
+                entry
+                    .payload
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .as_ref(),
             )
             .await
         {
@@ -912,6 +918,8 @@ mod tests {
             client_id: "01J8ZQ8Q8Q8Q8Q8Q8Q8Q8Q8Q8Q".to_string(),
             conversation_id: "01J8ZQ8Q8Q8Q8Q8Q8Q8Q8Q8Q8R".to_string(),
             body: "привет".to_string(),
+            kind: "text".to_string(),
+            payload: None,
             attachment_ids: vec!["01A".to_string(), "01B".to_string()],
             reply_to_id: Some("01R".to_string()),
             forward_ids: vec!["01F".to_string()],

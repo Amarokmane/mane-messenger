@@ -68,6 +68,7 @@ pub fn run() {
             commands::group_rename,
             commands::messages_page,
             commands::message_send,
+            commands::poll_vote,
             commands::conversation_read,
             commands::conversation_delete,
             commands::message_delete,

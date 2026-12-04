@@ -118,6 +118,13 @@ pub enum MessageKind {
     #[default]
     Text,
     System,
+    Image,
+    Video,
+    File,
+    Event,
+    Geo,
+    Poll,
+    Contact,
     #[serde(other)]
     Other,
 }
@@ -127,6 +134,13 @@ impl MessageKind {
         match self {
             MessageKind::Text => "text",
             MessageKind::System => "system",
+            MessageKind::Image => "image",
+            MessageKind::Video => "video",
+            MessageKind::File => "file",
+            MessageKind::Event => "event",
+            MessageKind::Geo => "geo",
+            MessageKind::Poll => "poll",
+            MessageKind::Contact => "contact",
             MessageKind::Other => "other",
         }
     }
@@ -135,6 +149,13 @@ impl MessageKind {
         match value {
             "text" => MessageKind::Text,
             "system" => MessageKind::System,
+            "image" => MessageKind::Image,
+            "video" => MessageKind::Video,
+            "file" => MessageKind::File,
+            "event" => MessageKind::Event,
+            "geo" => MessageKind::Geo,
+            "poll" => MessageKind::Poll,
+            "contact" => MessageKind::Contact,
             _ => MessageKind::Other,
         }
     }
@@ -275,8 +296,63 @@ where
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// Сообщение из [[CONTRACT|Контракт]] §6.
+/// Payload сообщения-объекта M9. Сервер валидирует схему, клиент хранит
+/// разобранный вариант: лишние ключи отбрасываются ещё на сервере.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ObjectPayload {
+    Event(EventPayload),
+    Geo(GeoPayload),
+    Poll(PollPayload),
+    Contact(ContactPayload),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventPayload {
+    pub title: String,
+    pub starts_at: i64,
+    #[serde(default)]
+    pub ends_at: Option<i64>,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeoPayload {
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollPayload {
+    pub question: String,
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub multiple: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactPayload {
+    pub user_id: String,
+}
+
+/// Агрегат голосов опроса (`poll` в DTO и WS `message.poll`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PollState {
+    #[serde(default)]
+    pub votes: Vec<i64>,
+    #[serde(default)]
+    pub total: i64,
+    #[serde(default)]
+    pub my_vote: Vec<i64>,
+}
+
+/// Сообщение из [[CONTRACT|Контракт]] §6.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
     pub conversation_id: String,
@@ -319,6 +395,12 @@ pub struct Message {
     /// Удалено «у всех»: тело пустое, показываем «Сообщение удалено».
     #[serde(default)]
     pub deleted: bool,
+    /// M9: JSON-payload объекта; `None` у текста, вложений и системных.
+    #[serde(default)]
+    pub payload: Option<ObjectPayload>,
+    /// M9: агрегат голосов у опроса.
+    #[serde(default)]
+    pub poll: Option<PollState>,
 }
 
 /// Роль участника группы.
@@ -340,7 +422,7 @@ pub struct GroupMember {
 }
 
 /// Беседа из [[CONTRACT|Контракт]] §6.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: String,
     #[serde(default)]
@@ -457,7 +539,7 @@ mod tests {
     #[test]
     fn parses_message_with_unknown_kind() {
         let raw = r#"{"id":"01J","conversation_id":"01C","sender_id":"01S",
-            "kind":"image","body":"","client_id":"01K","status":"sent","sent_at":1}"#;
+            "kind":"reaction","body":"","client_id":"01K","status":"sent","sent_at":1}"#;
         let message: Message = serde_json::from_str(raw).expect("decode");
         assert_eq!(message.kind, MessageKind::Other);
     }

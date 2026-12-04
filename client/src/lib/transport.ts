@@ -36,6 +36,9 @@ import type {
   AuthSession,
   CreatedInvite,
   InviteInfo,
+  ObjectKind,
+  ObjectPayload,
+  PollState,
   SettingsView,
   User,
 } from './types';
@@ -148,7 +151,11 @@ export interface Transport {
     replyToId?: string | null,
     forwardIds?: string[],
     clientId?: string,
+    kind?: ObjectKind,
+    payload?: ObjectPayload | null,
   ): Promise<MessageDto[]>;
+  /** `POST /api/v1/messages/{id}/vote`: заменить свой набор голосов. */
+  votePoll(messageId: string, options: number[]): Promise<PollState>;
   markRead(conversationId: string, upTo: string): Promise<void>;
   deleteConversation(conversationId: string): Promise<void>;
   deleteMessage(messageId: string, scope: DeleteScope): Promise<void>;
@@ -502,6 +509,8 @@ class TauriTransport implements Transport {
     replyToId?: string | null,
     forwardIds: string[] = [],
     clientId?: string,
+    kind?: ObjectKind,
+    payload?: ObjectPayload | null,
   ): Promise<MessageDto[]> {
     const raw = await invoke<
       MessageDto[] | MessageDto | { message: MessageDto; messages?: MessageDto[] }
@@ -515,9 +524,20 @@ class TauriTransport implements Transport {
         forwardIds,
         // Rust-команда принимает client_id: повтор использует тот же ULID.
         clientId: clientId ?? null,
+        // Объект M9: kind/payload уходят как есть, сервер валидирует схему.
+        kind: kind ?? null,
+        payload: payload ?? null,
       },
     );
     return unwrapMessages(raw);
+  }
+
+  async votePoll(messageId: string, options: number[]): Promise<PollState> {
+    const raw = await invoke<PollState | { poll: PollState }>('poll_vote', {
+      messageId,
+      options,
+    });
+    return 'poll' in raw ? raw.poll : raw;
   }
 
   async markRead(conversationId: string, upTo: string): Promise<void> {

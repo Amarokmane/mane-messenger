@@ -5,6 +5,7 @@
   import AttachmentView from './AttachmentView.svelte';
   import AttachmentAlbum from './AttachmentAlbum.svelte';
   import LinkPreview from './LinkPreview.svelte';
+  import MessageObject from './MessageObject.svelte';
   import { albumOf } from './attachments';
   import { firstLink, linkify } from './linkify';
   import { authorNameOf, forwardedFromOf, replyOf, replyText } from './message-meta';
@@ -291,7 +292,12 @@
                   <AttachmentAlbum attachments={album} />
                 </div>
               {/if}
-              {#if item.text}
+              {#if item.kind === 'event' || item.kind === 'geo' || item.kind === 'poll' || item.kind === 'contact'}
+                <MessageObject message={item} />
+              {:else if item.kind === 'other'}
+                <p class="text unsupported">Неподдерживаемое сообщение</p>
+              {/if}
+              {#if item.text && item.kind !== 'other'}
                 <p class="text">
                   {#each linkify(item.text) as segment, index (index)}{#if segment.kind === 'link'}<a class="link" href={segment.url} target="_blank" rel="noopener noreferrer" onclick={(event) => onLinkClick(event, segment.url)}>{segment.text}</a>{:else if segment.kind === 'mention'}<span class="mention">{segment.text}</span>{:else}{segment.text}{/if}{/each}
                 </p>
@@ -343,7 +349,12 @@
             <AttachmentAlbum attachments={albumOf(primary)} />
           </div>
         {/if}
-        {#if primary.text}
+        {#if primary.kind === 'event' || primary.kind === 'geo' || primary.kind === 'poll' || primary.kind === 'contact'}
+          <MessageObject message={primary} />
+        {:else if primary.kind === 'other'}
+          <p class="text unsupported">Неподдерживаемое сообщение</p>
+        {/if}
+        {#if primary.text && primary.kind !== 'other'}
           <p class="text">
             {#each linkify(primary.text) as segment, index (index)}{#if segment.kind === 'link'}<a class="link" href={segment.url} target="_blank" rel="noopener noreferrer" onclick={(event) => onLinkClick(event, segment.url)}>{segment.text}</a>{:else if segment.kind === 'mention'}<span class="mention">{segment.text}</span>{:else}{segment.text}{/if}{/each}
           </p>
@@ -653,7 +664,8 @@
     margin-top: 4px;
   }
 
-  .deleted-text {
+  .deleted-text,
+  .unsupported {
     color: var(--muted);
     font-style: italic;
   }

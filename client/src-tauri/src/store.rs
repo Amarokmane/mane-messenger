@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS messages (
     forward_batch_id  TEXT,
     sender          TEXT,
     deleted          INTEGER NOT NULL DEFAULT 0,
+    payload         TEXT,
+    poll            TEXT,
     state           TEXT NOT NULL DEFAULT 'synced'
 );
 
@@ -66,6 +68,8 @@ CREATE TABLE IF NOT EXISTS outbox (
     client_id       TEXT PRIMARY KEY NOT NULL,
     conversation_id TEXT NOT NULL,
     body            TEXT NOT NULL,
+    kind            TEXT NOT NULL DEFAULT 'text',
+    payload         TEXT,
     attachment_ids  TEXT,
     reply_to_id     TEXT,
     forward_ids     TEXT,
@@ -101,6 +105,10 @@ pub struct OutboxEntry {
     pub client_id: String,
     pub conversation_id: String,
     pub body: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub payload: Option<String>,
     #[serde(default)]
     pub attachment_ids: Vec<String>,
     #[serde(default)]
@@ -484,7 +492,7 @@ impl Cache {
                 "SELECT id, conversation_id, sender_id, kind, body, client_id, sent_at,
                         delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
                         reply_to_id, reply_sender_name, reply_excerpt, reply_deleted,
-                        forwarded_from_name, forward_batch_id, deleted, sender
+                        forwarded_from_name, forward_batch_id, deleted, sender, payload, poll
                  FROM messages WHERE conversation_id = ?1 AND id > ?2
                  ORDER BY id ASC LIMIT ?3",
                 after.unwrap_or_default().to_string(),
@@ -494,7 +502,7 @@ impl Cache {
                 "SELECT id, conversation_id, sender_id, kind, body, client_id, sent_at,
                         delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
                         reply_to_id, reply_sender_name, reply_excerpt, reply_deleted,
-                        forwarded_from_name, forward_batch_id, deleted, sender
+                        forwarded_from_name, forward_batch_id, deleted, sender, payload, poll
                  FROM messages WHERE conversation_id = ?1 AND (?2 IS NULL OR id < ?2)
                  ORDER BY id DESC LIMIT ?3",
                 before.unwrap_or_default().to_string(),
@@ -632,30 +640,34 @@ impl Cache {
         attachment_ids: &[String],
         reply_to_id: Option<&str>,
         forward_ids: &[String],
+        kind: &str,
+        payload: Option<&str>,
         now: i64,
     ) -> Result<(), AppError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_error)?;
 
         tx.execute(
-            "INSERT INTO messages (id, conversation_id, sender_id, kind, body, client_id, sent_at, state)
-             VALUES (?1, ?2, ?3, 'text', ?4, ?1, ?5, 'sending')
+            "INSERT INTO messages (id, conversation_id, sender_id, kind, body, client_id, sent_at, state, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?1, ?6, 'sending', ?7)
              ON CONFLICT(client_id) DO NOTHING",
-            params![client_id, conversation_id, sender_id, body, now],
+            params![client_id, conversation_id, sender_id, kind, body, now, payload],
         )
         .map_err(sql_error)?;
 
         let attachment_ids = serde_json::to_string(attachment_ids).unwrap_or_else(|_| "[]".into());
         let forward_ids = serde_json::to_string(forward_ids).unwrap_or_else(|_| "[]".into());
         tx.execute(
-            "INSERT INTO outbox (client_id, conversation_id, body, attachment_ids, reply_to_id,
-                                 forward_ids, created_at, attempts, last_error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL)
+            "INSERT INTO outbox (client_id, conversation_id, body, kind, payload, attachment_ids,
+                                 reply_to_id, forward_ids, created_at, attempts, last_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, NULL)
              ON CONFLICT(client_id) DO NOTHING",
             params![
                 client_id,
                 conversation_id,
                 body,
+                kind,
+                payload,
                 attachment_ids,
                 reply_to_id,
                 forward_ids,
@@ -688,7 +700,7 @@ impl Cache {
         let mut statement = conn
             .prepare(
                 "SELECT client_id, conversation_id, body, created_at, attempts, last_error,
-                        attachment_ids, reply_to_id, forward_ids
+                        attachment_ids, reply_to_id, forward_ids, kind, payload
                  FROM outbox ORDER BY created_at ASC",
             )
             .map_err(sql_error)?;
@@ -704,6 +716,10 @@ impl Cache {
                     created_at: row.get(3)?,
                     attempts: row.get(4)?,
                     last_error: row.get(5)?,
+                    kind: row
+                        .get::<_, Option<String>>(9)?
+                        .unwrap_or_else(|| "text".into()),
+                    payload: row.get(10)?,
                     attachment_ids: raw_attachment_ids
                         .and_then(|raw| serde_json::from_str(&raw).ok())
                         .unwrap_or_default(),
@@ -894,7 +910,7 @@ fn parse_group_role(value: &str) -> GroupRole {
 }
 
 /// Текущая версия схемы кэша. Инкрементируется при новых миграциях.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 fn open_connection(path: &Path) -> Result<Connection, AppError> {
     Connection::open(path)
@@ -970,6 +986,16 @@ fn migrate(conn: &Connection) -> Result<(), AppError> {
         "members_count INTEGER NOT NULL DEFAULT 0",
     )?;
     add_column(&tx, "messages", "sender", "sender TEXT")?;
+    // v3: объекты M9 в кэше и очереди отправки.
+    add_column(&tx, "messages", "payload", "payload TEXT")?;
+    add_column(&tx, "messages", "poll", "poll TEXT")?;
+    add_column(
+        &tx,
+        "outbox",
+        "kind",
+        "kind TEXT NOT NULL DEFAULT 'text'",
+    )?;
+    add_column(&tx, "outbox", "payload", "payload TEXT")?;
 
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
         .map_err(sql_error)?;
@@ -1070,7 +1096,7 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
 const MESSAGE_COLUMNS: &str = "id, conversation_id, sender_id, kind, body, client_id, sent_at,
      delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
      reply_to_id, reply_sender_name, reply_excerpt, reply_deleted, forwarded_from_name,
-     forward_batch_id, deleted, sender";
+     forward_batch_id, deleted, sender, payload, poll";
 
 fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
     let delivered_at: Option<i64> = row.get(7)?;
@@ -1146,6 +1172,12 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
             .get::<_, Option<String>>(21)?
             .and_then(|raw| serde_json::from_str(&raw).ok()),
         deleted: row.get::<_, Option<i64>>(20)?.unwrap_or(0) != 0,
+        payload: row
+            .get::<_, Option<String>>(22)?
+            .and_then(|raw| serde_json::from_str(&raw).ok()),
+        poll: row
+            .get::<_, Option<String>>(23)?
+            .and_then(|raw| serde_json::from_str(&raw).ok()),
     })
 }
 
@@ -1162,9 +1194,9 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
         "INSERT INTO messages (id, conversation_id, sender_id, kind, body, client_id, sent_at,
                                delivered_at, read_at, failed_at, fail_reason, state, attachment, attachments,
                                reply_to_id, reply_sender_name, reply_excerpt, reply_deleted,
-                               forwarded_from_name, forward_batch_id, deleted, sender)
+                               forwarded_from_name, forward_batch_id, deleted, sender, payload, poll)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'synced', ?12, ?13,
-                 ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                 ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
          ON CONFLICT(id) DO UPDATE SET
              conversation_id = excluded.conversation_id,
              sender_id = excluded.sender_id,
@@ -1186,6 +1218,8 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
              forward_batch_id = excluded.forward_batch_id,
              deleted = excluded.deleted,
              sender = excluded.sender,
+             payload = excluded.payload,
+             poll = excluded.poll,
              state = 'synced'",
         params![
             message.id,
@@ -1229,6 +1263,14 @@ fn upsert_message(conn: &Connection, message: &Message) -> Result<(), AppError> 
                 .sender
                 .as_ref()
                 .and_then(|sender| serde_json::to_string(sender).ok()),
+            message
+                .payload
+                .as_ref()
+                .and_then(|payload| serde_json::to_string(payload).ok()),
+            message
+                .poll
+                .as_ref()
+                .and_then(|poll| serde_json::to_string(poll).ok()),
         ],
     )
     .map_err(sql_error)?;
@@ -1306,6 +1348,8 @@ mod tests {
             forward_batch_id: None,
             sender: None,
             deleted: false,
+            payload: None,
+            poll: None,
         }
     }
 
@@ -1321,6 +1365,8 @@ mod tests {
                 &["01A".into()],
                 Some("01R"),
                 &["01F".into()],
+                "text",
+                None,
                 10,
             )
             .expect("enqueue");
@@ -1361,7 +1407,7 @@ mod tests {
     fn complete_outgoing_replaces_placeholder() {
         let cache = Cache::open_memory();
         cache
-            .enqueue_outgoing("c1", "k1", "me", "hi", &[], None, &[], 10)
+            .enqueue_outgoing("c1", "k1", "me", "hi", &[], None, &[], "text", None, 10)
             .expect("enqueue");
 
         let mut server = message("srv1", "c1", "me", "k1");
@@ -1424,7 +1470,7 @@ mod tests {
             .upsert_message(&message("a1", "c1", "p1", ""))
             .expect("insert");
         cache
-            .enqueue_outgoing("c1", "k9", "me", "x", &[], None, &[], 1)
+            .enqueue_outgoing("c1", "k9", "me", "x", &[], None, &[], "text", None, 1)
             .expect("enqueue");
         assert_eq!(cache.max_message_id().expect("max"), Some("a1".to_string()));
     }
