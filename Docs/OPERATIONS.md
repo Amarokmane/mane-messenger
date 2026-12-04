@@ -320,6 +320,31 @@ docker compose up -d
 
 Теги не перезаписывать: предыдущий образ остаётся на диске, пока новая версия не отработала неделю.
 
+### Android APK
+
+Release-keystore лежит в `C:\Users\Amarok\Documents\Mane\keys\`:
+
+- `mane-release.jks` — ключ `mane`, RSA 4096, SHA-256
+  `19:A7:0F:2A:A3:FF:AC:C8:0C:8A:03:E3:2F:50:AA:A4:AA:FF:45:51:21:D4:A3:51:2D:AE:7A:1E:6E:6B:79:2B`;
+- `keystore-password.txt`, `keystore.env`, `keystore-base64.txt` — не в git.
+
+GitHub → Settings → Secrets and variables → Actions:
+
+| Secret | Значение |
+|---|---|
+| `ANDROID_KEYSTORE_BASE64` | содержимое `keystore-base64.txt` |
+| `ANDROID_KEYSTORE_PASSWORD` | пароль из `keystore-password.txt` |
+| `ANDROID_KEY_ALIAS` | `mane` |
+| `ANDROID_KEY_PASSWORD` | тот же пароль |
+
+По тегу `v*` job `android` собирает подписанный APK, генерирует
+`android.json` и прикладывает оба файла к релизу. Приложение проверяет
+`releases/latest/download/android.json`, скачивает APK, сверяет sha256 и
+запускает системный установщик. Автоустановки нет.
+
+Правила: один и тот же keystore навсегда, `versionCode` только растёт,
+debug- и release-подписи несовместимы, откат версии Android блокирует.
+
 ## 10. Публикация: проброс портов (основной)
 
 Белый статический IP есть, поэтому посредник не нужен: TLS на своём Caddy, трафик идёт напрямую.

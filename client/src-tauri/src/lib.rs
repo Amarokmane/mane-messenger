@@ -3,6 +3,7 @@ mod admin;
 mod android_files;
 #[cfg(target_os = "android")]
 mod android_ui;
+mod android_update;
 mod api;
 mod auth;
 mod commands;
@@ -123,6 +124,9 @@ pub fn run() {
             commands::link_preview,
             commands::open_url,
             commands::set_video_fullscreen,
+            android_update::android_update_check,
+            android_update::android_update_download,
+            android_update::android_update_install,
             commands::conversations_list,
             commands::conversation_open,
             commands::conversation_self,

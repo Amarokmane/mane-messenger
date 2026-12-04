@@ -38,8 +38,29 @@ struct FullscreenArgs {
     enter: bool,
 }
 
+#[derive(Serialize)]
+struct InstallArgs<'a> {
+    path: &'a str,
+}
+
 pub fn set_video_fullscreen(enter: bool) -> Result<(), AppError> {
     handle()?
         .run_mobile_plugin::<()>("setVideoFullscreen", FullscreenArgs { enter })
         .map_err(map)
+}
+
+pub fn install_apk(path: &str) -> Result<(), AppError> {
+    handle()?
+        .run_mobile_plugin::<()>("installApk", InstallArgs { path })
+        .map_err(|err| {
+            let text = err.to_string();
+            if text.contains("install_permission") {
+                AppError::new(
+                    "install_permission",
+                    "Разрешите установку из этого источника и повторите",
+                )
+            } else {
+                AppError::storage(format!("Установщик APK: {text}"))
+            }
+        })
 }

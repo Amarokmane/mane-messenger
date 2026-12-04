@@ -21,8 +21,10 @@
   });
 
   function act(): void {
-    if (updates.state === 'ready') void updates.relaunch();
-    else if (updates.state === 'available') void updates.install();
+    if (updates.state === 'ready') {
+      if (updates.android) void updates.install();
+      else void updates.relaunch();
+    } else if (updates.state === 'available') void updates.install();
   }
 </script>
 
@@ -36,7 +38,11 @@
       disabled={updates.state === 'downloading'}
       onclick={act}
     >
-      {updates.state === 'ready' ? 'Перезапустить' : 'Обновить'}
+      {updates.state === 'ready'
+        ? updates.android
+          ? 'Установить'
+          : 'Перезапустить'
+        : 'Обновить'}
     </button>
     {#if updates.state === 'available'}
       <button

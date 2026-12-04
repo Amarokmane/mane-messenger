@@ -1,5 +1,6 @@
+import { listen } from '@tauri-apps/api/event';
 import type { DownloadEvent, Update } from '@tauri-apps/plugin-updater';
-import { hasTauriBridge } from './ipc';
+import { hasTauriBridge, invoke } from './ipc';
 
 export type UpdateState =
   | 'idle'
@@ -10,7 +11,19 @@ export type UpdateState =
   | 'ready'
   | 'error';
 
+export interface AndroidUpdate {
+  version: string;
+  versionCode: number;
+  url: string;
+  sha256: string;
+  size: number;
+  notes?: string | null;
+}
+
+export type UpdateChannel = 'stable' | 'beta';
+
 const STORAGE_KEY = 'mm.updates';
+const CHANNEL_KEY = 'mm.updates.channel';
 /** Как часто проверяем обновления, пока приложение открыто. */
 const CHECK_INTERVAL_MS = 15 * 60 * 1000;
 /** Не чаще одной проверки за этот интервал — защита от дребезга фокуса. */
@@ -43,6 +56,14 @@ function readPrefs(): StoredPrefs {
     };
   } catch {
     return fallback;
+  }
+}
+
+function readChannel(): UpdateChannel {
+  try {
+    return localStorage.getItem(CHANNEL_KEY) === 'beta' ? 'beta' : 'stable';
+  } catch {
+    return 'stable';
   }
 }
 
@@ -80,6 +101,9 @@ class UpdatesStore {
   state = $state<UpdateState>('idle');
   readonly version = __APP_VERSION__;
   readonly build = __APP_BUILD__;
+  readonly android =
+    typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
+  channel = $state<UpdateChannel>(readChannel());
   availableVersion = $state<string | null>(null);
   notes = $state<string | null>(null);
   progress = $state(0);
@@ -87,11 +111,30 @@ class UpdatesStore {
   lastCheck = $state(0);
 
   private pending: Update | null = null;
+  private pendingAndroid: AndroidUpdate | null = null;
+  private androidPath: string | null = null;
   private relaunchTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
     const prefs = readPrefs();
     this.lastCheck = prefs.lastCheck;
+  }
+
+  get canInstall(): boolean {
+    return this.android && this.pendingAndroid !== null && this.state !== 'downloading';
+  }
+
+  setChannel(channel: UpdateChannel): void {
+    this.channel = channel;
+    try {
+      localStorage.setItem(CHANNEL_KEY, channel);
+    } catch {
+      // приватный режим — канал останется только в памяти
+    }
+    this.availableVersion = null;
+    this.notes = null;
+    this.pendingAndroid = null;
+    this.androidPath = null;
   }
 
   /**
@@ -101,6 +144,7 @@ class UpdatesStore {
   async check(silent = false): Promise<'unsupported' | UpdateState> {
     if (!hasTauriBridge()) return 'unsupported';
     if (this.state === 'checking' || this.state === 'downloading') return this.state;
+    if (this.android) return this.checkAndroid(silent);
 
     this.state = 'checking';
     this.error = null;
@@ -136,9 +180,90 @@ class UpdatesStore {
     }
   }
 
+  private async checkAndroid(silent: boolean): Promise<UpdateState> {
+    this.state = 'checking';
+    this.error = null;
+
+    try {
+      const update = await invoke<AndroidUpdate | null>('android_update_check', {
+        currentVersion: this.version,
+        channel: this.channel,
+      });
+
+      this.lastCheck = Date.now();
+      this.persist();
+      this.androidPath = null;
+
+      if (!update) {
+        this.pendingAndroid = null;
+        this.availableVersion = null;
+        this.notes = null;
+        this.progress = 0;
+        this.state = 'current';
+        return this.state;
+      }
+
+      this.pendingAndroid = update;
+      this.availableVersion = update.version;
+      this.notes = update.notes?.trim() || null;
+      this.progress = 0;
+      this.state = 'available';
+      return this.state;
+    } catch (error) {
+      this.state = silent ? 'idle' : 'error';
+      if (!silent) {
+        this.error = errorMessage(error, 'не удалось проверить обновления Android');
+      }
+      return this.state;
+    }
+  }
+
+  private async installAndroid(): Promise<void> {
+    const update = this.pendingAndroid;
+    if (!update || this.state === 'downloading') return;
+
+    this.state = 'downloading';
+    this.error = null;
+    this.progress = 0;
+
+    let unlisten: (() => void) | null = null;
+    try {
+      unlisten = await listen<{ received: number; total: number }>(
+        'android-update:progress',
+        (event) => {
+          const { received, total } = event.payload;
+          this.progress =
+            total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 0;
+        },
+      );
+
+      const path =
+        this.androidPath ??
+        (await invoke<string>('android_update_download', { update }));
+      this.androidPath = path;
+      this.progress = 100;
+
+      await invoke('android_update_install', { path });
+      this.state = 'ready';
+    } catch (error) {
+      const text = errorMessage(error, 'не удалось установить обновление');
+      this.error = /install_permission/.test(text)
+        ? 'Разрешите установку из этого источника и повторите'
+        : text;
+      this.state = 'error';
+    } finally {
+      unlisten?.();
+    }
+  }
+
   /** Скачивание и установка найденного обновления. */
   async install(): Promise<void> {
-    if (!hasTauriBridge() || !this.pending) return;
+    if (!hasTauriBridge()) return;
+    if (this.android) {
+      await this.installAndroid();
+      return;
+    }
+    if (!this.pending) return;
 
     this.state = 'downloading';
     this.error = null;
@@ -190,7 +315,7 @@ class UpdatesStore {
 
   /** Перезапуск приложения после установки. */
   async relaunch(): Promise<void> {
-    if (!hasTauriBridge()) return;
+    if (!hasTauriBridge() || this.android) return;
     this.cancelRelaunch();
     try {
       const { relaunch } = await import('@tauri-apps/plugin-process');
@@ -240,7 +365,7 @@ class UpdatesStore {
     if (!hasTauriBridge() || import.meta.env.DEV) return;
 
     const state = await this.check(true);
-    if (state === 'available') await this.install();
+    if (state === 'available' && !this.android) await this.install();
   }
 
   /**
@@ -260,7 +385,7 @@ class UpdatesStore {
   private async autoUpdateHidden(): Promise<void> {
     if (Date.now() - this.lastCheck < MIN_CHECK_GAP_MS) return;
     const state = await this.check(true);
-    if (state === 'available') await this.install();
+    if (state === 'available' && !this.android) await this.install();
   }
 
   private async releasePending(): Promise<void> {

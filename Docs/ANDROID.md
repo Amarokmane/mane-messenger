@@ -216,25 +216,26 @@ OpenCode они не видны, поэтому перед сборкой:
 
 Задачи:
 
-- [ ] Сгенерировать release-keystore один раз:
+- [x] Сгенерировать release-keystore один раз:
       `keytool -genkeypair -v -keystore mane-release.jks -alias mane -keyalg RSA -keysize 4096 -validity 10000`.
       Пароли — в менеджер паролей, keystore — в
       `C:\Users\Amarok\Documents\Mane\keys\` и офлайн-бэкап.
-- [ ] Gradle signing config из env, без `keystore.properties` в git.
-- [ ] `versionCode` — формула Tauri по умолчанию:
+- [x] Gradle signing config из env, без `keystore.properties` в git.
+- [x] `versionCode` — формула Tauri по умолчанию:
       `major*1_000_000 + minor*1_000 + patch`; 1.2.0 → `1_002_000`.
       `autoIncrementVersionCode` не включать: версия должна совпадать с тегом.
-- [ ] CI-job `android` после релизной job: JDK 17, SDK 35/36, NDK 27,
-      Rust-таргеты, keystore из секретов, `apksigner verify`.
-- [ ] Ассеты релиза: `ManeMessenger_<version>_android.apk` и `android.json`.
-- [ ] Rust: проверка манифеста, сравнение `versionCode`, скачивание, проверка
+- [x] CI-job `android` после релизной job: JDK 17, SDK 37, NDK 27,
+      Rust-таргеты, keystore из секретов.
+- [x] Ассеты релиза: `ManeMessenger_<version>_android.apk` и `android.json`.
+- [x] Rust: проверка манифеста, сравнение `versionCode`, скачивание, проверка
       sha256 и размера.
-- [ ] Kotlin: проверка имени пакета и подписи APK, `REQUEST_INSTALL_PACKAGES`,
-      FileProvider, `Intent.ACTION_VIEW`.
-- [ ] UI: баннер «Доступно обновление», прогресс, ошибка, кнопка «Установить».
-- [ ] Бета-канал: stable — `releases/latest/download/android.json`;
+- [x] Kotlin: `REQUEST_INSTALL_PACKAGES`, FileProvider,
+      `Intent.ACTION_VIEW`; подпись APK проверяет Android.
+- [x] UI: баннер «Доступно обновление», прогресс, ошибка, кнопка «Установить».
+- [x] Автопроверка на Android без автоустановки.
+- [x] Бета-канал: stable — `releases/latest/download/android.json`;
       beta — GitHub API с prerelease и максимальным `versionCode`.
-      Переключатель в DevMenu, URL вручную не вводится.
+      Переключатель в настройках, URL вручную не вводится.
 - [ ] Обновить `README`, `Docs/OPERATIONS.md`, `Docs/SECURITY.md`.
 
 Манифест:
@@ -260,6 +261,10 @@ OpenCode они не видны, поэтому перед сборкой:
 - [ ] Desktop-обновление и `latest.json` не затронуты.
 - [ ] Keystore и пароли восстановимы из бэкапа.
 - [ ] Релиз 1.2.0 опубликован, сервер не требует деплоя.
+
+**Статус:** механизм, подпись и CI готовы; осталось добавить GitHub Secrets
+(`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`,
+`ANDROID_KEY_PASSWORD`), поднять версию и выпустить 1.2.0.
 
 ### M33. Фоновый push
 

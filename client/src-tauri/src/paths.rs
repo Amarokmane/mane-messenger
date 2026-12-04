@@ -28,6 +28,12 @@ pub fn local_dir() -> PathBuf {
     app_dir("LOCALAPPDATA")
 }
 
+/// Временные файлы: загрузка APK и прочее, что можно потерять.
+#[cfg(not(target_os = "android"))]
+pub fn cache_dir() -> PathBuf {
+    local_dir().join("cache")
+}
+
 #[cfg(not(target_os = "android"))]
 pub fn init(_app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
@@ -42,13 +48,16 @@ mod android {
 
     static DATA: OnceLock<PathBuf> = OnceLock::new();
     static LOCAL: OnceLock<PathBuf> = OnceLock::new();
+    static CACHE: OnceLock<PathBuf> = OnceLock::new();
 
     pub fn init(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         let paths = app.path();
         let data = paths.app_data_dir()?;
         let local = paths.app_local_data_dir()?;
+        let cache = paths.app_cache_dir()?;
         let _ = DATA.set(data);
         let _ = LOCAL.set(local);
+        let _ = CACHE.set(cache);
         Ok(())
     }
 
@@ -65,7 +74,11 @@ mod android {
     pub fn local_dir() -> PathBuf {
         dir(&LOCAL, "ManeMessenger")
     }
+
+    pub fn cache_dir() -> PathBuf {
+        dir(&CACHE, "cache")
+    }
 }
 
 #[cfg(target_os = "android")]
-pub use android::{data_dir, init, local_dir};
+pub use android::{cache_dir, data_dir, init, local_dir};

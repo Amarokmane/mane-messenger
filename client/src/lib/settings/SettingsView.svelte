@@ -13,6 +13,8 @@
 
   /** Автозапуск существует только в десктопном приложении. */
   const isDesktop = hasTauriBridge();
+  const isAndroid =
+    typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
 
   /** Секции аккордеона: одновременно раскрыта максимум одна. */
   type SectionId =
@@ -68,12 +70,16 @@
           ? `Доступна ${updates.availableVersion ?? ''}`
           : updates.state === 'downloading'
             ? updates.progress >= 100
-              ? 'Устанавливаем… приложение перезапустится само'
+              ? updates.android
+                ? 'Запускаем установщик…'
+                : 'Устанавливаем… приложение перезапустится само'
               : `Скачиваем ${updates.progress}%`
             : updates.state === 'ready'
-              ? updates.error
-                ? `Ошибка перезапуска: ${updates.error}. Нажмите «Перезапустить».`
-                : 'Установлено — перезапускаем приложение…'
+              ? updates.android
+                ? 'Установщик открыт. Если установка отменена — нажмите «Установить».'
+                : updates.error
+                  ? `Ошибка перезапуска: ${updates.error}. Нажмите «Перезапустить».`
+                  : 'Установлено — перезапускаем приложение…'
               : updates.state === 'error'
                 ? `Ошибка: ${updates.error ?? 'неизвестно'}`
                 : 'Не проверялось',
@@ -128,7 +134,7 @@
   }
 
   onMount(() => {
-    if (isDesktop) void loadAutostart();
+    if (isDesktop && !isAndroid) void loadAutostart();
   });
 
   let versionClicks = 0;
@@ -328,9 +334,18 @@
                   <button
                     type="button"
                     class="test-btn primary"
-                    onclick={() => void updates.relaunch()}
+                    onclick={() =>
+                      void (updates.android ? updates.install() : updates.relaunch())}
                   >
-                    Перезапустить
+                    {updates.android ? 'Установить' : 'Перезапустить'}
+                  </button>
+                {:else if updates.canInstall}
+                  <button
+                    type="button"
+                    class="test-btn primary"
+                    onclick={() => void updates.install()}
+                  >
+                    Повторить установку
                   </button>
                 {:else if updates.state !== 'downloading'}
                   <button
@@ -344,6 +359,22 @@
                 {/if}
               </div>
             </div>
+            {#if updates.android}
+              <div class="row">
+                <span class="label">Бета-канал</span>
+                <div class="update-side">
+                  <Toggle
+                    checked={updates.channel === 'beta'}
+                    label="Бета-канал"
+                    onchange={(value) => {
+                      updates.setChannel(value ? 'beta' : 'stable');
+                      void updates.check();
+                    }}
+                  />
+                </div>
+              </div>
+              <p class="hint">Prerelease-сборки GitHub. Автоустановки нет.</p>
+            {/if}
             {#if updates.state === 'downloading'}
               <div
                 class="progress"
@@ -386,7 +417,7 @@
       </h2>
       <div id="settings-about" class="section-body" hidden={openSection !== 'about'}>
         <div class="rows">
-          {#if isDesktop}
+          {#if isDesktop && !isAndroid}
             <div class="row">
               <span class="label">Запускать при входе в Windows</span>
               <Toggle
