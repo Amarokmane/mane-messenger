@@ -174,6 +174,7 @@ class NotificationsStore {
         options: {
           title: options.title,
           body: options.body,
+          icon: 'ic_notification',
           extra: options.key ? { actionKey: options.key } : {},
         },
       });

@@ -5,7 +5,7 @@
 
 services:
   mm:
-    image: mm:1.2.2
+    image: mm:1.2.3
     container_name: mm
     restart: unless-stopped
     ports:
