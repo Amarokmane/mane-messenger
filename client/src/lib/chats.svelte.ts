@@ -272,9 +272,23 @@ function previewOf(message: MessageDto, group = false, myId = ''): string {
 
   // Сервер уже отдаёт готовую выдержку для объектов: «Событие: …» и т.п.
   const body = (message.body ?? '').trim() ? (message.body as string) : (message.excerpt ?? '');
-  const text = body || attachmentPreview(attachmentsOf(message));
+  let text = body || attachmentPreview(attachmentsOf(message));
+  if (!text && message.kind === 'sticker') text = 'Стикер';
+  if (
+    !text &&
+    (message.kind === 'event' ||
+      message.kind === 'geo' ||
+      message.kind === 'poll' ||
+      message.kind === 'contact')
+  ) {
+    text = objectPreview(
+      message.kind as ObjectKind,
+      message.payload as ObjectPayload | null | undefined,
+    );
+  }
+  if (!text) text = 'Сообщение';
 
-  if (!group || message.kind === 'system' || !text) return text;
+  if (!group || message.kind === 'system') return text;
   if (message.sender_id === myId) return `Вы: ${text}`;
 
   const author = message.sender?.display_name?.trim();
