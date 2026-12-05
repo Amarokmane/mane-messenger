@@ -16,7 +16,8 @@ desktop и web.
 Сроки в днях не оцениваются. Этап закрывается только по критериям приёмки.
 Пока этап не пройден, следующий не начинается.
 
-**Статус:** M29–M32 закрыты; M31 — 1.2.2. Следующий этап — M33 (push).
+**Статус:** M29–M32 закрыты; M31 — 1.2.3. Следующий этап — M33:
+FCM push, план в [[PUSH|Push (FCM)]].
 
 ## 1. Решения
 
@@ -269,18 +270,26 @@ OpenCode они не видны, поэтому перед сборкой:
 **Цель:** уведомления приходят при закрытом приложении. Отдельный релиз
 **1.3.0**.
 
-Сначала решение: **UnifiedPush + ntfy на VPS** или **FCM**. Критерии выбора:
-без Google или минимум кода; наличие Play Services на телефоне; стоимость
-эксплуатации; приватность.
+**Решение 2026-12-05: FCM (Firebase Cloud Messaging).** UnifiedPush/ntfy и
+foreground-service отклонены. Подробный план, схема, инструкция по Google и
+секретам — [[PUSH|Push (FCM)]].
+
+Коротко:
+
+- FCM data-only передаёт только `conversation_id`/`message_id`;
+- текст забирается с нашего сервера по device push token;
+- Google Play и Play Console не нужны, достаточно APK + Play Services.
 
 Задачи:
 
-- [ ] Сервер: регистрация устройства, хранение endpoint/токена, отправка при
-      новом сообщении, mute и упоминания, удаление при logout.
-- [ ] Контракт: новые endpoints и таблицы, версия v19.
-- [ ] Android: приём push, системное уведомление, deep link в чат, дедупликация,
-      обновление токена.
-- [ ] Не использовать Web Push/VAPID: в Android WebView Push API нет.
+- [ ] Google: Firebase project, Android package, `google-services.json`,
+      service account `Firebase Cloud Messaging API Admin`.
+- [ ] Сервер: `push_devices`, endpoints регистрации/удаления/чтения превью,
+      FCM HTTP v1, OAuth2, mute/упоминания, очистка невалидных токенов.
+- [ ] Контракт v19.
+- [ ] Android: Firebase Messaging, `onNewToken`, `onMessageReceived`,
+      device push token, системное уведомление, deep link в чат, дедупликация.
+- [ ] CI: `GOOGLE_SERVICES_JSON_BASE64`, сборка APK с `google-services.json`.
 - [ ] Проверить killed app, Doze, несколько устройств, отзыв сессии.
 
 **Критерии:**
@@ -290,6 +299,7 @@ OpenCode они не видны, поэтому перед сборкой:
 - [ ] Mute подавляет push, упоминание — нет.
 - [ ] Повторных уведомлений нет.
 - [ ] Logout и отзыв сессии удаляют устройство.
+- [ ] В Google не уходит текст сообщения.
 - [ ] Сервер задеплоен, релиз 1.3.0 опубликован.
 
 ## 5. Версии и релизы
