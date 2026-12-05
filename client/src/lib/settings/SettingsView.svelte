@@ -227,7 +227,10 @@
             {:else if notifications.permission === 'unsupported'}
               <p class="hint">Уведомления недоступны в этом окружении</p>
             {/if}
-            <p class="hint">Уведомления показывает система — звук и баннеры настраиваются в параметрах Windows</p>
+            <p class="hint">
+              Уведомления показывает система — звук и баннеры настраиваются в
+              параметрах {isAndroid ? 'Android' : 'Windows'}
+            </p>
             <div class="row">
               <span class="label" class:dim={!notifications.enabled}>Звук уведомлений</span>
               <Toggle

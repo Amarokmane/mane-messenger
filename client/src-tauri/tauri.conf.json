@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Mane Messenger",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "identifier": "com.amarokmane.manemessenger",
   "build": {
     "frontendDist": "../dist",
@@ -50,7 +50,13 @@
     "deep-link": {
       "desktop": {
         "schemes": ["mane"]
-      }
+      },
+      "mobile": [
+        {
+          "scheme": ["mane"],
+          "host": "invite"
+        }
+      ]
     },
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDIxN0EzNjM2NUFGMEVDNzgKUldSNDdQQmFOalo2SWVwM29jbC9kbHhVRWI4b1p5VWY5OWxXclZqZHJQL3VpVEZxVUUyWFQzT0gK",

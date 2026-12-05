@@ -1,5 +1,6 @@
 import { auth } from './auth.svelte';
 import { chats } from './chats.svelte';
+import { connection } from './connection.svelte';
 
 /**
  * Обновление по возврату к окну: `visibilitychange` (вкладка стала видимой)
@@ -19,6 +20,10 @@ export function initFocusRefresh(): () => void {
     lastAt = Date.now();
     void chats.refresh();
     void auth.refresh();
+    // После сна Android сокет мог умереть; поднимаем поток заново.
+    if (auth.state === 'authenticated' && connection.state === 'offline') {
+      void chats.retry();
+    }
   }
 
   function schedule(): void {
